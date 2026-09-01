@@ -52,6 +52,7 @@ type lifetimeStats struct {
 type swarmTotals struct {
 	uploaded, downloaded  uint64
 	p2pChunks, httpChunks int
+	lastSeen              time.Time
 }
 
 // P2PRuntimeSample 是 P2P 统计的分钟级快照。
@@ -137,9 +138,10 @@ func (l *lifetimeStats) recordConnect(udpAttempt, udpSuccess, udpTimeout, tcpAtt
 // downloaded 是混合进度（可能包含 HTTP 兜底），P2P 下载字节由已验证 credit 记录。
 func (l *lifetimeStats) recordSwarmAnnouncement(fileKey string, nodeID uint32, uploaded, downloaded uint64, p2pChunks, httpChunks int) {
 	key := fmt.Sprintf("%s|%d", fileKey, nodeID)
+	now := time.Now()
 	l.swarmMu.Lock()
 	prev := l.swarmSeen[key]
-	cur := swarmTotals{uploaded: uploaded, downloaded: downloaded, p2pChunks: p2pChunks, httpChunks: httpChunks}
+	cur := swarmTotals{uploaded: uploaded, downloaded: downloaded, p2pChunks: p2pChunks, httpChunks: httpChunks, lastSeen: now}
 	if cur.uploaded < prev.uploaded {
 		cur.uploaded = prev.uploaded
 	}
@@ -181,6 +183,18 @@ func (l *lifetimeStats) samplesSnapshot() []P2PRuntimeSample {
 	out := make([]P2PRuntimeSample, len(l.samples))
 	copy(out, l.samples)
 	return out
+}
+
+// cleanupSwarmSeen 清理超过 1 小时未更新的 swarmSeen 条目。
+func (l *lifetimeStats) cleanupSwarmSeen() {
+	l.swarmMu.Lock()
+	cutoff := time.Now().Add(-1 * time.Hour)
+	for k, v := range l.swarmSeen {
+		if v.lastSeen.Before(cutoff) {
+			delete(l.swarmSeen, k)
+		}
+	}
+	l.swarmMu.Unlock()
 }
 
 type p2pCounterView struct {

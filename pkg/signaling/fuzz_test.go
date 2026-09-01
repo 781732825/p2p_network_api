@@ -20,6 +20,6 @@ func FuzzDecodeCands(f *testing.F) {
 	f.Add([]byte{255, 0, 4})
 	f.Fuzz(func(t *testing.T, b []byte) {
 		r := wire.NewRd(b)
-		_ = decodeCands(r)
+		_, _ = decodeCandsStrict(r)
 	})
 }

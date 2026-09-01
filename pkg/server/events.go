@@ -40,17 +40,6 @@ type eventLog struct {
 	sequence *atomic.Uint64
 }
 
-func newEventLog(max int, runID ...string) *eventLog {
-	if max <= 0 {
-		max = 1000
-	}
-	id := ""
-	if len(runID) > 0 {
-		id = runID[0]
-	}
-	return &eventLog{ring: make([]Event, 0, max), max: max, runID: id, sequence: &atomic.Uint64{}}
-}
-
 func newLifetimeEventLog(max int, runID string, sequence *atomic.Uint64) *eventLog {
 	if sequence == nil {
 		sequence = &atomic.Uint64{}

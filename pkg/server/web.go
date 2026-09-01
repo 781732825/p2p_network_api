@@ -187,8 +187,9 @@ type loginGuard struct {
 }
 
 type loginFail struct {
-	count int
-	until time.Time
+	count    int
+	until    time.Time
+	lastFail time.Time
 }
 
 func newLoginGuard() *loginGuard {
@@ -215,6 +216,7 @@ func (g *loginGuard) fail(ip string) {
 		f = &loginFail{}
 		g.fails[ip] = f
 	}
+	f.lastFail = time.Now()
 	f.count++
 	if f.count >= lockThreshold {
 		f.until = time.Now().Add(lockWindow)
@@ -226,6 +228,18 @@ func (g *loginGuard) success(ip string) {
 	g.mu.Lock()
 	delete(g.fails, ip)
 	g.mu.Unlock()
+}
+
+// cleanup 定期清除未再尝试且锁定期已过的失败记录，防止长期运行无界增长。
+func (g *loginGuard) cleanup() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	for ip, f := range g.fails {
+		if now.Sub(f.lastFail) > 10*time.Minute {
+			delete(g.fails, ip)
+		}
+	}
 }
 
 func clientIP(r *http.Request) string {

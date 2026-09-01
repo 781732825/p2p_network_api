@@ -643,22 +643,6 @@ func displayName(url, outputPath string) string {
 	return ""
 }
 
-// probeRangeSupport 探测 HTTP 源是否支持 Range 分块请求。
-func probeRangeSupport(url string) bool {
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return false
-	}
-	req.Header.Set("Range", "bytes=0-0")
-	resp, err := httpChunkClient.Do(req)
-	if err != nil {
-		return false
-	}
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	resp.Body.Close()
-	return resp.StatusCode == http.StatusPartialContent
-}
-
 // httpDownloadWhole 单请求全量下载（服务器不支持 Range 时）：流式写盘，
 // 顺带计算块哈希与整包 SHA256，完成后登记 swarm（同分块下载路径）。
 func httpDownloadWhole(ctx context.Context, task *DownloadTask, nodeID uint32, limits *Limits) error {

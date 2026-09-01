@@ -49,6 +49,37 @@ func TestLifetimeStatsMonotonicAnnouncementAndView(t *testing.T) {
 	}
 }
 
+func TestSwarmSeenCleanupRemovesStaleEntries(t *testing.T) {
+	l := newLifetimeStats()
+	l.recordSwarmAnnouncement("fileA", 1, 100, 900, 3, 2)
+	l.recordSwarmAnnouncement("fileB", 2, 50, 400, 1, 1)
+	// 强制把一条记录标记为过期（直接改 lastSeen）
+	l.swarmMu.Lock()
+	for k, v := range l.swarmSeen {
+		if k == "fileA|1" {
+			v.lastSeen = time.Now().Add(-2 * time.Hour)
+			l.swarmSeen[k] = v
+		}
+	}
+	l.swarmMu.Unlock()
+	l.cleanupSwarmSeen()
+	l.swarmMu.Lock()
+	_, hasStale := l.swarmSeen["fileA|1"]
+	_, hasFresh := l.swarmSeen["fileB|2"]
+	l.swarmMu.Unlock()
+	if hasStale {
+		t.Fatal("stale swarmSeen entry was not cleaned up")
+	}
+	if !hasFresh {
+		t.Fatal("fresh swarmSeen entry was incorrectly removed")
+	}
+	// 清理后再次累计：fileA 水位归零重新起步（100+50 已计入，清理后新增 150 全额再计）
+	l.recordSwarmAnnouncement("fileA", 1, 150, 1000, 4, 3)
+	if got := l.p2pUploadBytes.Load(); got != 300 {
+		t.Fatalf("upload after cleanup=%d, want 300", got)
+	}
+}
+
 func TestEventStructuredSnapshotCompatibility(t *testing.T) {
 	seq := &atomic.Uint64{}
 	el := newLifetimeEventLog(4, "run-1", seq)

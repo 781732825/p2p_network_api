@@ -765,10 +765,8 @@ func (s *Server) swarmCredit(w http.ResponseWriter, r *http.Request, group strin
 	s.swarmRegistry.creditSeen[key] = creditRecord{at: now, accepted: accepted}
 	close(ready)
 	s.swarmRegistry.mu.Unlock()
-	writeJSON(w, map[string]any{"ok": accepted, "accepted": accepted})
+writeJSON(w, map[string]any{"ok": accepted, "accepted": accepted})
 }
-
-func (s *Server) swarmAnnounceLegacyCreditDisabled(w http.ResponseWriter) {}
 
 func validFileKey(v string) bool {
 	if len(v) != 64 {

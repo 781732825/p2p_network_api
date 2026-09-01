@@ -52,6 +52,8 @@ type Client struct {
 	reportPriv []byte
 	secret     atomic.Value // 信令 HMAC 密钥（非空时所有信令携带安全信封）
 	clockOff   atomic.Int64 // 服务器时钟偏移（秒）：服务器时间 - 本机时间，签名/信封时间戳统一校正
+
+	logf func(string, ...any)
 }
 
 type pendingCall struct {
@@ -61,9 +63,16 @@ type pendingCall struct {
 }
 
 func NewClient(ep *endpoint.Endpoint, server *net.UDPAddr) *Client {
-	c := &Client{ep: ep, server: server, pending: make(map[uint32]*pendingCall), hbStop: make(chan struct{})}
+	c := &Client{ep: ep, server: server, pending: make(map[uint32]*pendingCall), hbStop: make(chan struct{}), logf: func(string, ...any) {}}
 	ep.SetSignalingHandler(c.route)
 	return c
+}
+
+// SetLogf 设置日志回调（默认静默丢弃）。
+func (c *Client) SetLogf(f func(string, ...any)) {
+	if f != nil {
+		c.logf = f
+	}
 }
 
 // SwarmConnectReq swarm 连接请求（免设备 KEY 验证，用 GroupKey HMAC 鉴权）。
@@ -244,7 +253,9 @@ func (c *Client) notify(typ uint16, payload []byte) {
 	pkt = pkt[:wire.HeaderSz]
 	wire.PutHeader(pkt, wire.TypeSignaling)
 	pkt = append(pkt, wire.MarshalSign(&frame, nil)...)
-	c.ep.WriteTo(pkt, c.server)
+	if err := c.ep.WriteTo(pkt, c.server); err != nil {
+		c.logf("信令发送失败: type=%d err=%v", typ, err)
+	}
 }
 
 func serverErr(rsp *wire.SignFrame) error {
@@ -576,11 +587,6 @@ func encodeCands(w *wire.Buf, cands []wire.Cand) {
 		w.U8(typ)
 		w.Raw(wire.AppendCand(nil, &c))
 	}
-}
-
-func decodeCands(r *wire.Rd) []wire.Cand {
-	out, _ := decodeCandsStrict(r)
-	return out
 }
 
 func decodeCandsStrict(r *wire.Rd) ([]wire.Cand, error) {

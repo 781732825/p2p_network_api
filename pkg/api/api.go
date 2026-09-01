@@ -167,9 +167,13 @@ func StartNode(cfg Config) (*Node, error) {
 		}
 		n.logf("提示：本机无 IPv6 栈，仅 IPv4")
 	}
-	// 大缓冲：突发在途数据不因内核接收缓冲溢出而丢弃（Windows 默认较小）
-	conn.SetReadBuffer(4 << 20)
-	conn.SetWriteBuffer(4 << 20)
+// 大缓冲：突发在途数据不因内核接收缓冲溢出而丢弃（Windows 默认较小）
+		if err := conn.SetReadBuffer(4 << 20); err != nil {
+			n.logf("警告: 设置 UDP 读缓冲失败: %v", err)
+		}
+		if err := conn.SetWriteBuffer(4 << 20); err != nil {
+			n.logf("警告: 设置 UDP 写缓冲失败: %v", err)
+		}
 	var pc net.PacketConn = conn
 	if cfg.LossOut > 0 || cfg.LossIn > 0 || cfg.Delay > 0 {
 		pc = lossy.Wrap(conn, cfg.LossOut, cfg.LossIn, cfg.Delay)
@@ -209,6 +213,7 @@ func StartNode(cfg Config) (*Node, error) {
 	salt, _ := hexDecode(st.Salt)
 
 	n.sigc = signaling.NewClient(n.ep, serverAddr)
+	n.sigc.SetLogf(cfg.Logf)
 	n.sigc.OnPunchReqWithNonce(n.handlePunchReqWithNonce)
 	privKey := n.priv
 	n.sigc.SetSigner(func(ts uint64) []byte {
@@ -752,11 +757,6 @@ func (n *Node) watchLink(sess *session.Session, peerID uint32, key string) {
 		return
 	}
 	n.logf("自动重连放弃（已尝试 %d 次）-> 设备 %d", max, peerID)
-}
-
-// handlePunchReq 应答方向：服务器通知有授权连接进来。
-func (n *Node) handlePunchReq(ctrlID uint32, ctrlPublic *net.UDPAddr, ctrlNAT uint8, cands []wire.Cand, isSwarm bool) {
-	n.handlePunchReqWithNonce(ctrlID, ctrlPublic, ctrlNAT, nil, cands, isSwarm)
 }
 
 func (n *Node) handlePunchReqWithNonce(ctrlID uint32, ctrlPublic *net.UDPAddr, ctrlNAT uint8, challenge []byte, cands []wire.Cand, isSwarm bool) {

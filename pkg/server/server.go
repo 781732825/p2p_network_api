@@ -282,9 +282,13 @@ func (s *Server) serve(fc *FileConfig) (restart bool, err error) {
 		}
 		s.logf("提示：本机无 IPv6 栈，仅监听 IPv4")
 	}
-	s.main = main
-	main.SetReadBuffer(4 << 20)
-	main.SetWriteBuffer(1 << 20)
+s.main = main
+		if err := main.SetReadBuffer(4 << 20); err != nil {
+			s.logf("警告: 设置 UDP 读缓冲失败: %v", err)
+		}
+		if err := main.SetWriteBuffer(1 << 20); err != nil {
+			s.logf("警告: 设置 UDP 写缓冲失败: %v", err)
+		}
 	port := main.LocalAddr().(*net.UDPAddr).Port
 	s.logf("信令服务器监听 UDP :%d（双栈 IPv4+IPv6，副端口 :%d 用于 NAT 检测）", port, port+1)
 	s.addEvent(Event{
@@ -730,7 +734,9 @@ func (s *Server) respond(from *net.UDPConn, req *wire.SignFrame, typ uint16, pay
 	pkt = pkt[:wire.HeaderSz]
 	wire.PutHeader(pkt, wire.TypeSignaling)
 	pkt = append(pkt, wire.MarshalSign(&rsp, nil)...)
-	from.WriteToUDP(pkt, addr)
+	if _, err := from.WriteToUDP(pkt, addr); err != nil {
+		s.logf("信令响应发送失败: type=%d addr=%s err=%v", typ, addr, err)
+	}
 }
 
 func errPayload(msg string) []byte { return wire.NewBuf(4).Str(msg).Bytes() }
@@ -1485,6 +1491,8 @@ func (s *Server) gcLoop() {
 			}
 			s.connectAuthMu.Unlock()
 			s.rl.cleanup(10 * time.Minute)
+			s.lifetime.cleanupSwarmSeen()
+			s.loginGuard.cleanup()
 		case <-s.closed:
 			return
 		}
