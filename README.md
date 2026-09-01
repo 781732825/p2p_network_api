@@ -1,8 +1,8 @@
 # P2P 通信框架
 
-Go 编写的跨平台 P2P 通信框架：类向日葵的身份 ID + KEY 验证模型，验证通过后**完全脱离服务器**点对点通信。数据优先承载于 UDP（UDP 打洞失败自动回退 TCP 直连），信令使用 UDP；内置自研可靠传输层（对标 TCP 语义）、端到端加密、大文件断点续传、内置 Web 管理台。
+Go 编写的跨平台 P2P 通信框架：类向日葵的身份 ID + KEY 验证模型，验证通过后**完全脱离服务器**点对点通信。数据优先承载于 UDP（UDP 打洞失败自动回退 TCP 直连），信令使用 UDP；内置自研可靠传输层（对标 TCP 语义）、端到端加密、大文件断点续传、内置 Web 管理台、swarm 群组 P2P 加速下载。
 
-> 设计文档：[DESIGN.md](DESIGN.md)。平台重点：**Windows / Linux**（Android 延后）。
+> 设计文档：[DESIGN.md](DESIGN.md)。二次开发接口：[API.md](API.md)。开发维护：[DEVELOPMENT.md](DEVELOPMENT.md)。协议字节级：[PROTOCOL.md](PROTOCOL.md)。平台重点：**Windows / Linux**（Android 延后）。
 
 ## 交付物（只有两个程序）
 
