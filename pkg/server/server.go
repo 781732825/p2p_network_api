@@ -715,14 +715,7 @@ func (s *Server) handle(b []byte, addr *net.UDPAddr, from *net.UDPConn) {
 			return
 		}
 		s.notifyPunchAck(key)
-		ev := Event{Kind: "connect", Text: "收到 PUNCH_ACK", Status: "ack", Result: "received", ActorAddr: addr.String(), TargetID: auth.targetID, TargetAddr: auth.targetAddr}
-		s.mu.Lock()
-		if actor := s.lookupByAddrLocked(addr); actor != nil {
-			ev.ActorID = actor.rec.ID
-			ev.ActorName = actor.rec.Name
-		}
-		s.mu.Unlock()
-		s.addEvent(ev)
+		// PUNCH_ACK 是打洞过程内部确认，不产生前端事件噪声。
 
 	case wire.SigConnectReportReq:
 		s.onConnectReport(sf, addr, from)
@@ -1414,11 +1407,13 @@ func (s *Server) sendPunchReq(targetID uint32, devAddr, ctrlAddr *net.UDPAddr, c
 		wire.PutHeader(pkt, wire.TypeSignaling)
 		pkt = append(pkt, wire.MarshalSign(&sf, nil)...)
 		_, err := s.main.WriteToUDP(pkt, devAddr)
-		s.addEvent(Event{
-			Kind: "connect", Text: fmt.Sprintf("发送 PUNCH_REQ: 目标 %d", targetID),
-			Status: "sent", Result: "punch_requested", TargetID: targetID,
-			ActorAddr: ctrlAddr.String(), TargetAddr: devAddr.String(),
-		})
+		if i == 0 { // 打洞协调过程内部重传只记录一次，避免事件刷屏
+			s.addEvent(Event{
+				Kind: "connect", Text: fmt.Sprintf("打洞协调: 目标 %d", targetID),
+				Status: "sent", Result: "punch_requested", TargetID: targetID,
+				ActorAddr: ctrlAddr.String(), TargetAddr: devAddr.String(),
+			})
+		}
 		if err != nil {
 			s.logf("PUNCH_REQ 发送失败: target=%d addr=%s err=%v", targetID, devAddr, err)
 		}
