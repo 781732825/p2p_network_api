@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -318,9 +319,10 @@ s.main = main
 			s.logf("警告：第二IP %s 不是合法 IPv4", fc.IP2)
 		}
 	}
-	go s.gcLoop()
-	// Lifetime sampling is independent of the legacy metrics endpoint.
-	go s.metricsLoop()
+go s.gcLoop()
+		// Lifetime sampling is independent of the legacy metrics endpoint.
+		go s.metricsLoop()
+		go s.cleanupLoop()
 
 	// Web 管理台
 	if fc.WebEnabled && !s.cfg.WebDisabled {
@@ -416,23 +418,34 @@ func (s *Server) replayOK(ts int64, nonce []byte) (ok, stale bool) {
 	return true, false
 }
 
-// metricsLoop 每分钟采样一次在线/注册/连接指标。
+// metricsLoop 按配置的采样间隔采集在线/注册/连接指标与 P2P 统计样本。
+// 间隔与开关动态生效（无需重启）：关闭指标采样或采样间隔修改即时生效。
 func (s *Server) metricsLoop() {
-	t := time.NewTicker(time.Minute)
-	defer t.Stop()
 	s.sample()
 	for {
+		interval := time.Duration(s.conf().MetricsInterval) * time.Minute
+		if interval <= 0 {
+			interval = time.Minute
+		}
+		t := time.NewTimer(interval)
 		select {
 		case <-t.C:
 			s.sample()
 		case <-s.closed:
+			t.Stop()
 			return
 		}
 	}
 }
 
 func (s *Server) sample() {
+	if s.lifetime == nil || !s.conf().MetricsEnabled {
+		// 指标采样关闭时既不记录 legacy 指标也不记录 P2P 统计样本。
+		return
+	}
 	now := time.Now()
+	s.metrics.SetMax(s.conf().MetricsMax)
+	s.lifetime.SetMax(s.conf().MetricsMax)
 	up, down := s.swarmRegistry.totals()
 	s.mu.Lock()
 	online, registered := 0, len(s.devices)
@@ -442,7 +455,7 @@ func (s *Server) sample() {
 		}
 	}
 	s.mu.Unlock()
-	if s.metrics != nil && s.conf().MetricsEnabled {
+	if s.metrics != nil {
 		s.metrics.add(MetricSample{
 			Time:       now.Format(time.RFC3339),
 			Online:     online,
@@ -452,10 +465,7 @@ func (s *Server) sample() {
 			SwarmDown:  down,
 		})
 	}
-	if s.lifetime != nil {
-
-		s.lifetime.addSample(s.lifetime.currentSample(now))
-	}
+	s.lifetime.addSample(s.lifetime.currentSample(now))
 }
 
 // tcpObserveLoop 接收客户端 TCP 观测拨入：4 字节设备 ID，记录其公网 TCP 映射。
@@ -1497,6 +1507,56 @@ func (s *Server) gcLoop() {
 			return
 		}
 	}
+}
+
+// cleanupLoop 按配置的定时清理间隔释放服务器内存中的可回收数据。
+func (s *Server) cleanupLoop() {
+	for {
+		interval := time.Duration(s.conf().MemoryCleanupHours) * time.Hour
+		if interval <= 0 {
+			interval = 24 * time.Hour
+		}
+		t := time.NewTimer(interval)
+		select {
+		case <-t.C:
+			if s.conf().MemoryCleanupEnabled {
+				s.cleanupMemory()
+			}
+		case <-s.closed:
+			t.Stop()
+			return
+		}
+	}
+}
+
+// cleanupMemory 立即释放服务器上不需要的数据，减轻内存占用。
+func (s *Server) cleanupMemory() {
+	// 清理抗重放 nonce 表
+	s.replayMu.Lock()
+	s.replaySeen = make(map[string]time.Time)
+	s.replayMu.Unlock()
+	// 清理打洞 ACK 等待表
+	s.mu.Lock()
+	s.punchAcks = make(map[string]chan struct{})
+	// 清理过期挑战
+	for k := range s.chalsByKey {
+		delete(s.chalsByKey, k)
+	}
+	s.mu.Unlock()
+	// 清理连接授权记录
+	s.connectAuthMu.Lock()
+	s.connectAuth = make(map[string]*connectAuth)
+	s.connectAuthMu.Unlock()
+	// 清理登录失败记录
+	s.loginGuard.cleanup()
+	// 清理速率限制器
+	s.rl.cleanup(0)
+	// 清理 swarm 登记（含 presence 组归属）
+	s.swarmRegistry.clear()
+	// 主动触发 GC 回收
+	runtime.GC()
+	s.addEvent(Event{Kind: "system", Text: "内存清理完成", Status: "completed", Result: "memory_cleaned"})
+	s.logf("内存清理完成")
 }
 
 // ---------- 编解码（与 signaling 包对齐） ----------

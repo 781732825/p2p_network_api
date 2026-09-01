@@ -54,6 +54,7 @@ func (s *Server) startWeb() error {
 	mux.HandleFunc("/api/swarm/clear", s.auth(s.apiSwarmClear))
 	mux.HandleFunc("/api/config", s.auth(s.apiConfig))
 	mux.HandleFunc("/api/config/save", s.auth(s.apiConfigSave))
+	mux.HandleFunc("/api/cleanup", s.auth(s.apiCleanup))
 	mux.HandleFunc("/api/restart", s.auth(s.apiRestart))
 
 	// 超时加固：登录/群组查询等公开端点可被慢速连接（slowloris）长期占用
@@ -759,6 +760,26 @@ func (s *Server) apiConfigSave(w http.ResponseWriter, r *http.Request) {
 	}
 	// 开启安全开关但未填密钥：自动生成（客户端自动获取，无需配置）
 	fc.ensureAPISecret()
+	// 采样间隔与保留条数保护
+	if fc.MetricsInterval < 1 {
+		fc.MetricsInterval = 1
+	}
+	if fc.MetricsInterval > 1440 {
+		fc.MetricsInterval = 1440
+	}
+	if fc.MetricsMax < 10 {
+		fc.MetricsMax = 10
+	}
+	if fc.MetricsMax > 100000 {
+		fc.MetricsMax = 100000
+	}
+	// 定时清理间隔保护
+	if fc.MemoryCleanupHours < 1 {
+		fc.MemoryCleanupHours = 1
+	}
+	if fc.MemoryCleanupHours > 720 {
+		fc.MemoryCleanupHours = 720
+	}
 	s.fcPtr.Store(&fc) // 原子替换：UDP 收包循环无锁读配置
 	err := SaveConfigFile(s.cfg.ConfigPath, &fc)
 	s.mu.Unlock()
@@ -769,6 +790,15 @@ func (s *Server) apiConfigSave(w http.ResponseWriter, r *http.Request) {
 	// 上传清零周期以保存时刻为新锚点：从设置生效时开始统计
 	ResetUploadCycleAnchor()
 	s.addEvent(Event{Kind: "manage", Text: "配置已更新，等待重启生效", Status: "completed", Result: "config_updated"})
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func (s *Server) apiCleanup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
+	s.cleanupMemory()
 	writeJSON(w, map[string]bool{"ok": true})
 }
 

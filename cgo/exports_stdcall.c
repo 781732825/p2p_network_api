@@ -50,6 +50,10 @@ P2PEX int p2p_send_with_ack(long long h, char *data, int len, int timeoutMs) {
 	return p2p_send_with_ack_impl(h, data, len, timeoutMs);
 }
 
+P2PEX int p2p_broadcast_message(long long node, char *data, int len) {
+	return p2p_broadcast_message_impl(node, data, len);
+}
+
 P2PEX long long p2p_send_file(long long h, char *path) {
 	return p2p_send_file_impl(h, path);
 }

@@ -21,8 +21,9 @@ type FileConfig struct {
 	AdminPassword   string   `json:"admin_password"`    // 管理台密码的 SHA-256 hex（旧版明文加载时自动迁移）
 	EventMax        int      `json:"event_max"`         // 事件历史保留条数
 	MaxDevices      int      `json:"max_devices"`       // 注册设备数上限（0 = 不限）
-	MetricsEnabled  bool     `json:"metrics_enabled"`   // 指标时序采样开关
-	MetricsMax      int      `json:"metrics_max"`       // 指标采样保留条数（每分钟一条，1440≈24h）
+	MetricsEnabled  bool     `json:"metrics_enabled"`    // 指标时序采样开关（关闭后 P2P 统计页不再新增样本）
+	MetricsInterval int      `json:"metrics_interval_min"` // 采样间隔（分钟，1~1440，默认 1）
+	MetricsMax      int      `json:"metrics_max"`        // 指标采样保留条数（默认 1440）
 	SwarmGroupKeys  []string `json:"swarm_group_keys"`  // swarm 群组密钥白名单（留空 = 开放模式，鉴权由客户端完成）
 	MinAPIVer       uint32   `json:"min_api_version"`   // 客户端最低 API 协议版本（低于则拒绝注册）
 	MinVerMsg       string   `json:"min_ver_msg"`       // 低版本拒绝时返回的错误信息
@@ -33,27 +34,32 @@ type FileConfig struct {
 	SigReplay       bool     `json:"sig_replay"`        // 信令防重放（时间窗+nonce；需信封，开启任一开关客户端即自动携带）
 	SigReplayMin    int      `json:"sig_replay_min"`    // 防重放时间窗（分钟）
 	APISecret       string   `json:"api_secret"`        // 信令 HMAC 密钥（留空时开启安全开关自动生成；客户端自动获取，无需手工配置）
+	MemoryCleanupEnabled bool `json:"memory_cleanup_enabled"` // 定时清理内存开关
+	MemoryCleanupHours int   `json:"memory_cleanup_hours"`   // 自动清理间隔（小时，1~720，默认 24）
 }
 
 // defaultConfig 默认配置。
 func defaultConfig() *FileConfig {
 	return &FileConfig{
-		Port:            9000,
-		TCPObserve:      true,
-		IP2:             "",
-		WebEnabled:      true,
-		WebPort:         9100,
-		AdminPassword:   "admin123",
-		EventMax:        1000,
-		MaxDevices:      0,
-		MetricsEnabled:  true,
-		MetricsMax:      1440,
-		SwarmGroupKeys:  nil,
-		MinAPIVer:       1,
-		MinVerMsg:       "版本号过低，请升级版本。升级地址：http://www.baidu.com",
-		UploadReset:     "daily",
-		UploadResetDays: 0, // 由 upload_reset 迁移：daily → 1
-		SigReplayMin:    1440,
+		Port:                9000,
+		TCPObserve:          true,
+		IP2:                 "",
+		WebEnabled:          true,
+		WebPort:             9100,
+		AdminPassword:       "admin123",
+		EventMax:            1000,
+		MaxDevices:          0,
+		MetricsEnabled:      true,
+		MetricsInterval:     1,
+		MetricsMax:          1440,
+		SwarmGroupKeys:      nil,
+		MinAPIVer:           1,
+		MinVerMsg:           "版本号过低，请升级版本。升级地址：http://www.baidu.com",
+		UploadReset:         "daily",
+		UploadResetDays:     0, // 由 upload_reset 迁移：daily → 1
+		SigReplayMin:        1440,
+		MemoryCleanupEnabled: false,
+		MemoryCleanupHours:   24,
 	}
 }
 

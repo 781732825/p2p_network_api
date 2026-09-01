@@ -40,6 +40,7 @@ type lifetimeStats struct {
 	connectMu sync.Mutex
 	sampleMu  sync.Mutex
 	samples   []P2PRuntimeSample
+	samplesMax int // P2P 统计样本保留上限（默认 1440，可由配置动态调整）
 
 	// 设备公告携带的是单调累计值，保留 lifetime 水位以跨内部重启去重。
 	swarmMu   sync.Mutex
@@ -82,10 +83,11 @@ type P2PRuntimeSample struct {
 
 func newLifetimeStats() *lifetimeStats {
 	return &lifetimeStats{
-		startedAt: time.Now(),
-		runID:     hex.EncodeToString(secure.RandomBytes(8)),
-		samples:   make([]P2PRuntimeSample, 0, 1440),
-		swarmSeen: make(map[string]swarmTotals),
+		startedAt:  time.Now(),
+		runID:      hex.EncodeToString(secure.RandomBytes(8)),
+		samples:    make([]P2PRuntimeSample, 0, 1440),
+		samplesMax: 1440,
+		swarmSeen:  make(map[string]swarmTotals),
 	}
 }
 
@@ -171,8 +173,21 @@ func (l *lifetimeStats) recordSwarmCredit(bytes uint64) {
 func (l *lifetimeStats) addSample(s P2PRuntimeSample) {
 	l.sampleMu.Lock()
 	l.samples = append(l.samples, s)
-	if len(l.samples) > 1440 {
-		l.samples = l.samples[len(l.samples)-1440:]
+	if len(l.samples) > l.samplesMax {
+		l.samples = l.samples[len(l.samples)-l.samplesMax:]
+	}
+	l.sampleMu.Unlock()
+}
+
+// SetMax 动态调整 P2P 统计样本保留上限（与指标保留条数一致）。
+func (l *lifetimeStats) SetMax(n int) {
+	l.sampleMu.Lock()
+	if n <= 0 {
+		n = 1440
+	}
+	l.samplesMax = n
+	if len(l.samples) > l.samplesMax {
+		l.samples = l.samples[len(l.samples)-l.samplesMax:]
 	}
 	l.sampleMu.Unlock()
 }

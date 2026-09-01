@@ -44,3 +44,16 @@ func (m *metricsLog) all() []MetricSample {
 	copy(out, m.ring)
 	return out
 }
+
+// SetMax 动态调整容量上限（保留最新 max 条）。
+func (m *metricsLog) SetMax(n int) {
+	m.mu.Lock()
+	if n <= 0 {
+		n = 1440
+	}
+	m.max = n
+	if len(m.ring) > m.max {
+		m.ring = m.ring[len(m.ring)-m.max:]
+	}
+	m.mu.Unlock()
+}

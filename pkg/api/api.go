@@ -369,6 +369,32 @@ func (n *Node) NATType() uint8 { return n.natType }
 // OnSession 注册连入会话回调。
 func (n *Node) OnSession(fn func(*session.Session)) { n.onSession = fn }
 
+// BroadcastMessage 向当前所有已建立会话的连接群发消息（传输级可靠）。
+// 返回发送成功数；无活动会话返回 0。
+func (n *Node) BroadcastMessage(data []byte) (int, error) {
+	n.sessMu.Lock()
+	sessions := make([]*session.Session, 0, len(n.sessSet))
+	for s := range n.sessSet {
+		sessions = append(sessions, s)
+	}
+	n.sessMu.Unlock()
+	if len(sessions) == 0 {
+		return 0, nil
+	}
+	var sent int
+	var firstErr error
+	for _, s := range sessions {
+		if err := s.SendMessage(data); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		sent++
+	}
+	return sent, firstErr
+}
+
 var defaultAPISecret atomic.Value // string：DLL 等外部宿主在启动前注入的信令 HMAC 密钥
 
 // SetDefaultAPISecret 设置后续 StartNode 的默认信令 HMAC 密钥（须在启动节点前调用）。

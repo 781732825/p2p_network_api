@@ -244,6 +244,7 @@ func (r *swarmRegistry) clear() {
 	r.files = make(map[string]*swarmFile)
 	r.creditSeen = make(map[string]creditRecord)
 	r.groupCredit = make(map[string]groupCreditTotals)
+	r.presence = make(map[uint32]map[string]struct{})
 }
 
 func (r *swarmRegistry) addGroupCredit(group string, seederID uint32, bytes uint64) {

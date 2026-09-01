@@ -88,6 +88,7 @@ int P2P_CALL p2p_node_nat(int64_t node);             /* NAT 类型代码（见 w
 int64_t P2P_CALL p2p_connect(int64_t node, const char *peerId, const char *key); /* 同步阻塞 ≤15s+10s；<0 失败 */
 int P2P_CALL p2p_send(int64_t session, const char *data, int len);   /* 传输级可靠 */
 int P2P_CALL p2p_send_with_ack(int64_t session, const char *data, int len, int timeout_ms); /* 应用级确认 */
+int P2P_CALL p2p_broadcast_message(int64_t node, const char *data, int len); /* 向全部已建立会话群发；返回成功数，无会话=0，坏句柄<0 */
 int64_t P2P_CALL p2p_send_file(int64_t session, const char *path);       /* 异步；返回文件 ID */
 int64_t P2P_CALL p2p_download_file(int64_t node, const char *url, const char *groupKey, const char *outputPath);
 int64_t P2P_CALL p2p_download_file_sha(int64_t node, const char *url, const char *groupKey,

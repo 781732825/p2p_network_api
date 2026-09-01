@@ -540,6 +540,25 @@ func p2p_send_with_ack_impl(h C.longlong, data *C.char, length C.int, timeoutMs 
 	return 0
 }
 
+// p2p_broadcast_message 向本节点当前所有已建立会话的连接群发消息（传输级可靠）。
+// 返回发送成功数；无活动会话返回 0；节点句柄无效返回 -1。
+//
+//export p2p_broadcast_message_impl
+func p2p_broadcast_message_impl(nodeH C.longlong, data *C.char, length C.int) C.int {
+	regMu.Lock()
+	n := nodes[int64(nodeH)]
+	regMu.Unlock()
+	if n == nil || n.node == nil {
+		return -1
+	}
+	payload := C.GoBytes(unsafe.Pointer(data), length)
+	sent, err := n.node.BroadcastMessage(payload)
+	if err != nil {
+		return -1
+	}
+	return C.int(sent)
+}
+
 // p2p_download_file 发起 P2P 加速下载（异步）。
 // url = HTTP 源地址；groupKey = 群组密钥；outputPath = 输出文件。
 // 进度通过 P2P_EV_FILE_PROGRESS / P2P_EV_FILE_DONE 事件回报。

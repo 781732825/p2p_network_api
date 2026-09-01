@@ -137,6 +137,7 @@ body.dark .copyable:hover{background:#16233f}
 <button class="btn btn-outline-light btn-sm" @click="darkMode=!darkMode" :title="darkMode?'切换亮色':'切换暗色'">{{ darkMode?'☀️':'🌙' }}</button>
 <button class="btn btn-outline-light btn-sm" @click="paused=!paused" :title="paused?'恢复自动刷新':'暂停自动刷新'">{{ paused?'▶':'⏸' }}</button>
 <button class="btn btn-outline-light btn-sm" @click="refresh()" title="手动刷新">🔄</button>
+<button class="btn btn-outline-light btn-sm" @click="doCleanup" :disabled="busy" title="清理内存：释放服务器缓存数据，减轻长时间运行的内存占用">🧹 清理内存</button>
 <button class="btn btn-outline-light btn-sm" @click="doRestart" :disabled="busy">重启</button>
 <button class="btn btn-outline-warning btn-sm" @click="doLogout">退出</button></div></nav>
 <div v-if="toast" class="copy-toast">{{ toast }}</div>
@@ -260,7 +261,7 @@ body.dark .copyable:hover{background:#16233f}
 <div v-if="tab==='events'" class="card p-3">
 <div class="d-flex gap-2 mb-2 flex-wrap"><input v-model="evSearch" class="form-control form-control-sm" style="width:240px" placeholder="搜索事件（关键词 / 设备 ID）...">
 <select v-model="evFilter" class="form-select form-select-sm w-auto"><option value="">全部类型</option><option v-for="k in evKinds" :key="k" :value="k">{{ k }}</option></select><select v-model="evStatus" class="form-select form-select-sm w-auto"><option value="">全部结果</option><option v-for="s in evStatuses" :key="s" :value="s">{{ eventStatusLabel(s) }}</option></select>
-<button class="btn btn-sm btn-outline-secondary" @click="refresh">刷新</button></div>
+<button class="btn btn-sm btn-outline-secondary" @click="refresh">刷新</button><button class="btn btn-sm btn-outline-secondary ms-auto" @click="downloadEvents">📥 转存</button></div>
 <div class="table-responsive" style="max-height:500px;overflow-y:auto"><table class="table table-sm table-hover mb-0 event-table"><thead><tr><th style="min-width:130px">时间</th><th style="min-width:56px">类型</th><th style="min-width:140px">发起方 → 对端</th><th>描述</th><th style="min-width:50px">结果</th><th style="min-width:48px">承载</th><th style="min-width:130px">地址</th><th style="min-width:60px">群组</th></tr></thead><tbody><template v-for="(e,i) in evPaged" :key="eventKey(e,i)"><tr class="event-row" @click="toggleEventExpand(eventKey(e,i))"><td class="ev-time">{{ fmtTime(eventTime(e)) }}</td><td><span class="ev-kind" :class="'k-'+eventKind(e)">{{ eventKind(e) }}</span></td><td class="small">{{ eventParty(e) }}</td><td class="small" style="max-width:320px;white-space:normal">{{ eventAction(e) }}</td><td><span class="ev-kind" :class="eventStatusClass(e)">{{ eventStatusLabel(eventStatus(e)) }}</span></td><td>{{ eventTransport(e) }}</td><td class="mono small">{{ eventAddress(e) }}</td><td>{{ eventGroup(e) }}</td></tr><tr v-if="expandedEvents[eventKey(e,i)]"><td colspan="8"><div class="event-detail"><div class="fw-bold mb-1">结构化详情</div>{{ eventDetail(e) }}</div></td></tr></template></tbody></table></div>
 <div class="pager"><span>共 {{ evFiltered.length }} 条</span>
 <button class="btn btn-sm btn-outline-secondary" :disabled="evPage<=1" @click="evPage--">上一页</button>
@@ -310,9 +311,14 @@ body.dark .copyable:hover{background:#16233f}
 <div class="row g-2">
 <div class="col-sm-6"><label class="form-label">设备上限（0 = 不限）</label><input v-model.number="cfg.max_devices" type="number" class="form-control form-control-sm"></div>
 <div class="col-sm-6"><label class="form-label">事件保留条数</label><input v-model.number="cfg.event_max" type="number" class="form-control form-control-sm"></div>
-<div class="col-sm-6"><label class="form-label">指标采样</label><div class="form-check form-switch mt-2"><input v-model="cfg.metrics_enabled" type="checkbox" class="form-check-input"></div></div>
-<div class="col-sm-6"><label class="form-label">指标保留条数（每分钟一条）</label><input v-model.number="cfg.metrics_max" type="number" class="form-control form-control-sm"></div>
-</div></div>
+<div class="col-sm-6"><label class="form-label">指标采样</label><div class="form-check form-switch mt-2"><input v-model="cfg.metrics_enabled" type="checkbox" class="form-check-input"></div>
+<div class="form-text text-muted">关闭后 P2P 统计页不再新增样本。</div></div>
+<div class="col-sm-6"><label class="form-label">采样间隔（分钟）</label><input v-model.number="cfg.metrics_interval_min" type="number" min="1" max="1440" class="form-control form-control-sm"></div>
+<div class="col-sm-6"><label class="form-label">指标保留条数</label><input v-model.number="cfg.metrics_max" type="number" min="10" max="100000" class="form-control form-control-sm"></div>
+<div class="col-sm-6"><label class="form-label">定时清理内存</label><div class="form-check form-switch mt-2"><input v-model="cfg.memory_cleanup_enabled" type="checkbox" class="form-check-input"></div></div>
+<div class="col-sm-6" v-if="cfg.memory_cleanup_enabled"><label class="form-label">清理间隔（小时）</label><input v-model.number="cfg.memory_cleanup_hours" type="number" min="1" max="720" class="form-control form-control-sm"></div>
+</div>
+<div class="form-text text-muted mt-2">定时清理在服务器后台按间隔释放缓存数据，减轻长期运行的内存占用；导航栏“🧹 清理内存”按钮可立即手动触发一次。</div></div>
 </div>
 	</div>
 	</div>
@@ -378,6 +384,7 @@ const doUnban=async d=>{await api('/api/device/unban',{method:'POST',body:JSON.s
 const doDelete=async d=>{if(!confirm('删除设备 '+d.id+'？'))return;await api('/api/device/delete',{method:'POST',body:JSON.stringify({id:d.id})});refresh()};
 const doDeleteSwarm=async f=>{if(!confirm('删除 swarm 登记 '+(f.manifest.name||f.file_key.slice(0,16))+'？删除后该文件的下载者将回退 HTTP 源。'))return;await api('/api/swarm/delete',{method:'POST',body:JSON.stringify({file_key:f.file_key})}).catch(e=>{});refresh()};
 const doClearSwarm=async()=>{if(!confirm('清空全部 swarm 登记？所有共享文件的下载者将回退各自的 HTTP 源。'))return;await api('/api/swarm/clear',{method:'POST'}).catch(e=>{});refresh()};
+const doCleanup=async()=>{if(!confirm('确认清理内存？将释放服务器缓存的临时数据（不影响已注册设备与在线连接）。'))return;busy.value=true;try{await api('/api/cleanup',{method:'POST'});toast.value='内存清理完成';setTimeout(()=>toast.value='',2000)}catch(e){alert('清理失败')}busy.value=false;refresh()};
 const doSwitchTab=t=>{tab.value=t;refresh();if(t==='metrics')setTimeout(drawCharts,200)};
 const toggleExpand=k=>{expanded.value[k]=!expanded.value[k]};
 const devShares=id=>{const out=[];for(const f of sharedFiles.value){for(const p of(f.peers||[])){if(p.node_id===id){out.push({k:f.file_key,name:displayName(f)+'（'+p.chunk_count+'/'+f.total_chunks+' 块）'})}}}
@@ -406,6 +413,20 @@ const eventAddress=e=>{const actor=eventTextValue(eventValue(e,['actor_addr','so
 const eventGroup=e=>eventTextValue(eventValue(e,['group','group_name','群组'],'-'));
 const eventKey=(e,i)=>String(eventTime(e)||'')+'-'+i;
 const eventDetail=e=>{const detail=eventValue(e,['details','detail','data','meta'],'');if(detail!==''&&detail!==null)return typeof detail==='string'?detail:JSON.stringify(detail,null,2);return JSON.stringify(e,null,2)};
+const downloadEvents=()=>{
+  if(!events.value.length){alert('暂无事件可转存');return}
+  const rows=['# P2P 信令服务器事件日志','# 字段：时间 | 类型 | 结果 | 发起方→对端 | 描述 | 承载 | 地址 | 群组',''];
+  for(const e of events.value){
+    rows.push([fmtTime(eventTime(e)),eventKind(e),eventStatusLabel(eventStatus(e)),eventParty(e),eventAction(e),eventTransport(e),eventAddress(e),eventGroup(e)].join(' | '));
+  }
+  const blob=new Blob([rows.join('\n')+'\n'],{type:'text/plain;charset=utf-8'});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');
+  const d=events.value[events.value.length-1],n=events.value[0];
+  const d1=(eventTime(d)||'').replace(/[-: ]/g,'').slice(0,8),d2=(eventTime(n)||'').replace(/[-: ]/g,'').slice(0,8);
+  a.href=url;a.download='events-'+(d1||d2)+'-'+(d2||d1)+'.log';
+  document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url);
+};
 const toggleEventExpand=k=>{expandedEvents.value[k]=!expandedEvents.value[k]};
 const devTotalPages=computed(()=>Math.max(1,Math.ceil(filteredDevices.value.length/PAGE)));
 const devPaged=computed(()=>{if(devPage.value>devTotalPages.value)devPage.value=devTotalPages.value;return filteredDevices.value.slice((devPage.value-1)*PAGE,devPage.value*PAGE)});
@@ -469,6 +490,6 @@ if(groupQuery.value){await refreshGroup();setInterval(refreshGroup,5000);return}
 if(token.value)await refresh();setInterval(()=>{if(token.value&&!paused.value)refresh()},5000)});
 watch(tab,v=>{if(v==='metrics')setTimeout(drawCharts,200)});
 watch(darkMode,v=>{localStorage.setItem('p2p_dark',v?'1':'0');document.body.classList.toggle('dark',v)});
-return{token,password,loginErr,busy,tab,tabList,ov,devices,events,sharedFiles,cfg,connTotal,swarmUpload,samples,devSearch,devStatus,evFilter,evStatus,evSearch,fileSearch,fileGroup,swarmKeysStr,expanded,expandedEvents,devDetail,darkMode,paused,p2pUptimeSec,devPage,filePage,evPage,devTotalPages,fileTotalPages,evTotalPages,devSort,groupQuery,groupData,gTab,gDevPage,gFilePage,gDevSearch,gFileSearch,gDevSort,gTotals,gStatCards,gTotalRows,gP2PStats,gP2PStatRows,gP2PSamples,gDevFiltered,gDevTotalPages,gDevPaged,gFileFiltered,gFileTotalPages,gFilePaged,toast,copyVal,evKinds,evStatuses,p2pStats,p2pSamples,p2pCounterCards,login,doLogout,doRestart,doSaveConfig,doKick,doUnban,doDelete,doDeleteSwarm,doClearSwarm,doSwitchTab,toggleExpand,toggleEventExpand,devShares,devEvents,refresh,statCards,filteredDevices,devPaged,filteredEvents,evPaged,devFiltered:filteredDevices,evFiltered:filteredEvents,fileFiltered,filePaged,fileGroups,drawCharts,chartHover,chartLeave,refreshGroup,fmtTime,fmtBytes,fmtRate,fmtUptime,relTime,shortNat,fileName,displayName,bitmapPct,chunkHolders,cellColor,eventTime,eventKind,eventAction,eventParty,eventStatus,eventStatusLabel,eventStatusClass,eventTransport,eventAddress,eventGroup,eventKey,eventDetail};
+return{token,password,loginErr,busy,tab,tabList,ov,devices,events,sharedFiles,cfg,connTotal,swarmUpload,samples,devSearch,devStatus,evFilter,evStatus,evSearch,fileSearch,fileGroup,swarmKeysStr,expanded,expandedEvents,devDetail,darkMode,paused,p2pUptimeSec,devPage,filePage,evPage,devTotalPages,fileTotalPages,evTotalPages,devSort,groupQuery,groupData,gTab,gDevPage,gFilePage,gDevSearch,gFileSearch,gDevSort,gTotals,gStatCards,gTotalRows,gP2PStats,gP2PStatRows,gP2PSamples,gDevFiltered,gDevTotalPages,gDevPaged,gFileFiltered,gFileTotalPages,gFilePaged,toast,copyVal,evKinds,evStatuses,p2pStats,p2pSamples,p2pCounterCards,login,doLogout,doRestart,doSaveConfig,doKick,doUnban,doDelete,doDeleteSwarm,doClearSwarm,doCleanup,doSwitchTab,toggleExpand,toggleEventExpand,devShares,devEvents,refresh,statCards,filteredDevices,devPaged,filteredEvents,evPaged,devFiltered:filteredDevices,evFiltered:filteredEvents,fileFiltered,filePaged,fileGroups,drawCharts,chartHover,chartLeave,refreshGroup,fmtTime,fmtBytes,fmtRate,fmtUptime,relTime,shortNat,fileName,displayName,bitmapPct,chunkHolders,cellColor,eventTime,eventKind,eventAction,eventParty,eventStatus,eventStatusLabel,eventStatusClass,eventTransport,eventAddress,eventGroup,eventKey,eventDetail,downloadEvents};
 }}).mount('#app');
 </script></div></body></html>
