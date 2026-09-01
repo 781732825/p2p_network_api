@@ -1,0 +1,642 @@
+// Package session 实现加密 P2P 会话：握手（发起/应答）、多通道可靠传输、
+// 消息分帧与两级确认、大文件传输（断点续传）。
+package session
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"p2p/pkg/endpoint"
+	"p2p/pkg/rudp"
+	"p2p/pkg/secure"
+	"p2p/pkg/wire"
+)
+
+// ErrSessionClosed 本端主动关闭。
+var ErrSessionClosed = errors.New("p2p: session closed")
+
+// Params 会话参数。
+type Params struct {
+	MTU               int
+	DownloadDir       string
+	Logf              func(string, ...any)
+	HeartbeatInterval time.Duration // 默认 5s
+	DeadTimeout       time.Duration // 默认 15s
+	LatencyMode       bool          // 低延迟模式：不做拥塞收敛（内网/专线建议开启）
+
+	// RateLimit 会话内流量限速钩子（文件传输收发方向；nil = 不限速）。
+	// upload=true 为发送方向，n 为本次字节数（同步阻塞直到配额可用）。
+	RateLimit func(upload bool, n int)
+}
+
+func (p *Params) fill() {
+	if p.MTU <= 0 {
+		p.MTU = rudp.DefaultMTU
+	}
+	if p.HeartbeatInterval <= 0 {
+		p.HeartbeatInterval = 5 * time.Second
+	}
+	if p.DeadTimeout <= 0 {
+		p.DeadTimeout = 15 * time.Second
+	}
+}
+
+// Channel 常量。
+const (
+	ChanControl uint16 = 0 // 双向控制/消息通道
+)
+
+// HandshakeTimeout 单次握手总时长。
+const HandshakeTimeout = 12 * time.Second
+
+// swarm chunk requests use fileKey(32B) + chunkIndex(4B LE).
+const (
+	swarmFileKeySize         = 32
+	swarmChunkIndexSize      = 4
+	swarmChunkReqSize        = swarmFileKeySize + swarmChunkIndexSize
+	swarmChunkLenSize        = 4
+	swarmChunkRespHeaderSize = swarmChunkReqSize + swarmChunkLenSize
+)
+
+// FileProgress 文件传输进度。
+type FileProgress struct {
+	FileID uint16
+	Name   string
+	Done   int64
+	Total  int64
+	Speed  float64 // 字节/秒
+}
+
+// FileResult 文件传输结果。
+type FileResult struct {
+	FileID uint16
+	Name   string
+	OK     bool
+	Err    string
+}
+
+// Session 一条已建立的加密 P2P 会话。
+type Session struct {
+	id        uint32
+	initiator bool
+	tr        endpoint.PacketTransport
+	mode      string
+	remote    net.Addr
+	p         Params
+
+	sendCipher *secure.Cipher // 本端发送方向
+	sendMu     sync.Mutex
+	recvCipher *secure.Cipher // 本端接收方向
+
+	connsMu sync.Mutex
+	conns   map[uint16]*rudp.Conn
+	nextCh  uint16
+
+	startedAt time.Time
+	lastRecv  atomic.Int64
+	ticker    *time.Ticker
+	closed    chan struct{}
+	closeErr  atomic.Value
+	closeOnce sync.Once
+
+	// ---- 应用回调（经 callbacks.go 的导出方法设置，cbMu 保护） ----
+	cbMu           sync.RWMutex
+	onMessage      func(data []byte)
+	onMessageSent  func(data []byte, err error)
+	onFileProgress func(FileProgress)
+	onFileDone     func(FileResult)
+	onFileRequest  func(FileRequest) bool
+	onClosed       []func(error) // 多播：api 层与 cgo/DLL 层各自注册，互不覆盖
+
+	// ---- 控制通道 / 文件状态 ----
+	fmu           sync.Mutex
+	pendingAcks   map[uint32]chan error
+	pendingResult map[uint16]chan FileResult
+	resumeCh      map[uint16]chan int64
+	readers       map[uint16]bool
+	finished      map[uint16]bool // 已结束（成功/失败）的接收通道（防 FIN 重传重复回调）
+	sendFiles     map[uint16]*fileSend
+	swarmProvider SwarmFileProvider
+	swarmReqMu    sync.Mutex             // swarm 块请求等待表锁
+	swarmReqWait  map[string]chan []byte // 键=请求前缀(fileKey32+idx4)，并发请求互不串扰
+	ctrlSend      chan []byte
+	dispCh        chan func()
+	badPkt        atomic.Uint64
+	msgID         atomic.Uint32
+}
+
+func newSession(id uint32, initiator bool, tr endpoint.PacketTransport, remote net.Addr,
+	kSend, kRecv *secure.Cipher, p Params) *Session {
+	p.fill()
+	if tr.Mode() == "tcp" {
+		// TCP 自带保活：心跳降频，死链检测相应放宽
+		//（此前这段在 Session 创建之后执行，修改的是局部拷贝，从未生效）
+		if p.HeartbeatInterval < 15*time.Second {
+			p.HeartbeatInterval = 15 * time.Second
+		}
+		if p.DeadTimeout < 45*time.Second {
+			p.DeadTimeout = 45 * time.Second
+		}
+	}
+	s := &Session{
+		id:            id,
+		initiator:     initiator,
+		tr:            tr,
+		mode:          tr.Mode(),
+		remote:        remote,
+		p:             p,
+		sendCipher:    kSend,
+		recvCipher:    kRecv,
+		conns:         make(map[uint16]*rudp.Conn),
+		closed:        make(chan struct{}),
+		pendingAcks:   make(map[uint32]chan error),
+		pendingResult: make(map[uint16]chan FileResult),
+		resumeCh:      make(map[uint16]chan int64),
+		readers:       make(map[uint16]bool),
+		finished:      make(map[uint16]bool),
+		sendFiles:     make(map[uint16]*fileSend),
+		ctrlSend:      make(chan []byte, 256),
+		dispCh:        make(chan func(), 512),
+	}
+	if initiator {
+		s.nextCh = 2 // 发起方占用偶数文件通道
+	} else {
+		s.nextCh = 1 // 应答方占用奇数文件通道
+	}
+	s.startedAt = time.Now()
+	s.lastRecv.Store(time.Now().UnixNano())
+	s.ticker = time.NewTicker(10 * time.Millisecond)
+	go s.tickLoop()
+	go s.controlLoop()
+	go s.controlWriter()
+	go s.dispatchLoop()
+	return s
+}
+
+// dispatchLoop 在独立协程中串行执行用户回调：
+// 即使回调阻塞（如在回调里 SendMessage），协议栈读循环也不会停摆，
+// 从而杜绝"回调内发包 → 窗口满 → 读停 → ACK 不来 → 窗口永不打开"的死锁。
+func (s *Session) dispatchLoop() {
+	for {
+		select {
+		case fn := <-s.dispCh:
+			fn()
+		case <-s.closed:
+			return
+		}
+	}
+}
+
+// dispatch 投递一个用户回调。
+func (s *Session) dispatch(fn func()) {
+	select {
+	case s.dispCh <- fn:
+	case <-s.closed:
+	}
+}
+
+// controlWriter 独立发送控制通道的回执类帧（ACK/结果/续传偏移），
+// 保证 controlLoop 的读取永不因发送窗口阻塞而停摆。
+func (s *Session) controlWriter() {
+	c := s.getConn(ChanControl)
+	if c == nil {
+		return // 会话已关闭
+	}
+	for {
+		select {
+		case b := <-s.ctrlSend:
+			c.Write(b)
+		case <-s.closed:
+			return
+		}
+	}
+}
+
+// ID 返回会话 ID。
+func (s *Session) ID() uint32 { return s.id }
+
+// Remote 返回对端地址。
+func (s *Session) Remote() net.Addr { return s.remote }
+
+// Transport 返回承载协议（"udp" / "tcp"，TCP 为打洞回退模式）。
+func (s *Session) Transport() string { return s.mode }
+
+func (s *Session) logf(f string, a ...any) {
+	if s.p.Logf != nil {
+		s.p.Logf("[会话%d] "+f, append([]any{s.id}, a...)...)
+	}
+}
+
+// ---------- 通道管理 ----------
+
+func (s *Session) getConn(ch uint16) *rudp.Conn {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	c := s.conns[ch]
+	if c == nil {
+		p := rudp.DefaultParams()
+		p.MTU = s.p.MTU
+		if s.mode == "tcp" {
+			// 流载体：TCP 已保证可靠，RUDP 只做排序/确认/窗口
+			p.StreamMode = true
+		}
+		if s.p.LatencyMode {
+			p.LatencyMode = true
+			p.RTOMin = 100 * time.Millisecond
+			p.RTOMax = time.Second
+		}
+		c = rudp.NewConn(ch, p, s.frameOut)
+		s.conns[ch] = c
+	}
+	// 关闭竞态防护：shutdown 快照 conns 之后新建的 conn 不会被关闭，
+	// 其发送泵 goroutine 会随会话引用链泄漏——发现已关闭立即回收
+	select {
+	case <-s.closed:
+		delete(s.conns, ch)
+		c.Close()
+		return nil
+	default:
+	}
+	return c
+}
+
+func (s *Session) lookupConn(ch uint16) *rudp.Conn {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	return s.conns[ch]
+}
+
+// allocChannel 分配本端拥有的文件通道号（发起方偶数、应答方奇数，避免冲突）。
+func (s *Session) allocChannel() uint16 {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	ch := s.nextCh
+	s.nextCh += 2
+	return ch
+}
+
+// pktPool 出站包缓冲池（大于 64KB 的缓冲不归还，避免池被大帧占满）。
+var pktPool = sync.Pool{New: func() any { b := make([]byte, 0, 2048); return &b }}
+
+func (s *Session) getPkt() *[]byte { return pktPool.Get().(*[]byte) }
+func (s *Session) putPkt(bp *[]byte) {
+	if cap(*bp) <= 64<<10 {
+		*bp = (*bp)[:0]
+		pktPool.Put(bp)
+	}
+}
+
+// frameOut rudp 帧出口：加密 + 外层封装 + socket 发送（池化，稳态零分配）。
+// 包布局: [wire头4][sessID4][ctr8][rudp帧 || GCM tag]，AAD = buf[4:16]。
+func (s *Session) frameOut(f rudp.Frame) {
+	bp := s.getPkt()
+	buf := (*bp)[:0]
+	buf = append(buf, 0, 0, 0, 0)
+	wire.PutHeader(buf, wire.TypeData)
+	buf = binary.LittleEndian.AppendUint32(buf, s.id)
+	buf = binary.LittleEndian.AppendUint32(buf, 0)
+	buf = binary.LittleEndian.AppendUint32(buf, 0)
+	buf = rudp.AppendFrame(buf, &f)
+	s.sendMu.Lock()
+	ctr := s.sendCipher.BumpCtr()
+	binary.LittleEndian.PutUint64(buf[8:16], ctr)
+	sealed := s.sendCipher.SealInto(buf[16:16], ctr, buf[16:], buf[4:16])
+	s.sendMu.Unlock()
+	s.tr.WriteTo(buf[:16+len(sealed)], s.remote)
+	*bp = buf
+	s.putPkt(bp)
+}
+
+// sendBeat 发送心跳（兼保活 NAT 映射）。
+func (s *Session) sendBeat() {
+	bp := s.getPkt()
+	buf := (*bp)[:0]
+	buf = append(buf, 0, 0, 0, 0)
+	wire.PutHeader(buf, wire.TypeBeat)
+	buf = binary.LittleEndian.AppendUint32(buf, s.id)
+	buf = binary.LittleEndian.AppendUint32(buf, 0)
+	buf = binary.LittleEndian.AppendUint32(buf, 0)
+	s.sendMu.Lock()
+	ctr := s.sendCipher.BumpCtr()
+	binary.LittleEndian.PutUint64(buf[8:16], ctr)
+	sealed := s.sendCipher.SealInto(buf[16:16], ctr, nil, buf[4:16])
+	s.sendMu.Unlock()
+	s.tr.WriteTo(buf[:16+len(sealed)], s.remote)
+	*bp = buf
+	s.putPkt(bp)
+}
+
+// sendEncrypted 发送握手确认包（HS3/HS4）。
+func (s *Session) sendEncrypted(typ byte, plaintext []byte) {
+	bp := s.getPkt()
+	buf := (*bp)[:0]
+	buf = append(buf, 0, 0, 0, 0)
+	wire.PutHeader(buf, typ)
+	buf = binary.LittleEndian.AppendUint32(buf, s.id)
+	buf = binary.LittleEndian.AppendUint32(buf, 0)
+	buf = binary.LittleEndian.AppendUint32(buf, 0)
+	s.sendMu.Lock()
+	ctr := s.sendCipher.BumpCtr()
+	binary.LittleEndian.PutUint64(buf[8:16], ctr)
+	sealed := s.sendCipher.SealInto(buf[16:16], ctr, plaintext, buf[4:16])
+	s.sendMu.Unlock()
+	s.tr.WriteTo(buf[:16+len(sealed)], s.remote)
+	*bp = buf
+	s.putPkt(bp)
+}
+
+// ---------- 收包 ----------
+
+// Incoming 实现 endpoint.DataSink。
+func (s *Session) Incoming(sessID uint32, ctr uint64, typ byte, aad, body []byte, addr net.Addr) {
+	select {
+	case <-s.closed:
+		return
+	default:
+	}
+	pt, err := s.recvCipher.Open(ctr, body, aad)
+	if err != nil {
+		// 采样限流：公网被扫描时不刷爆日志
+		if n := s.badPkt.Add(1); n == 1 || n%1000 == 0 {
+			s.logf("丢弃伪造/损坏包(累计 %d): %v", n, err)
+		}
+		return
+	}
+	s.lastRecv.Store(time.Now().UnixNano())
+	if typ == wire.TypeBeat {
+		return
+	}
+	f, err := rudp.UnmarshalFrameStrict(pt, s.p.MTU)
+	if err != nil {
+		s.logf("坏帧: %v", err)
+		return
+	}
+	now := time.Now()
+	if rudp.IsPureAck(f) {
+		if c := s.lookupConn(f.Channel); c != nil {
+			c.HandleAck(f.Ack, f.Sack, f.Wnd, now)
+		}
+		return
+	}
+	c := s.getConn(f.Channel)
+	if c == nil {
+		return // 会话已关闭（conn 已回收）
+	}
+	c.HandleFrame(f, now)
+	c.HandleAck(f.Ack, f.Sack, f.Wnd, now)
+	// 对端发起的文件通道：启动接收协程（对端通道奇偶性与本端相反）
+	s.connsMu.Lock()
+	parity := s.nextCh % 2
+	s.connsMu.Unlock()
+	if f.Channel != ChanControl && f.Channel%2 != parity {
+		s.ensureFileReader(f.Channel)
+	}
+}
+
+// ---------- 心跳与死链检测 ----------
+
+func (s *Session) tickLoop() {
+	lastBeat := time.Now()
+	for {
+		select {
+		case now := <-s.ticker.C:
+			if now.Sub(lastBeat) >= s.p.HeartbeatInterval {
+				lastBeat = now
+				s.sendBeat()
+			}
+			last := time.Unix(0, s.lastRecv.Load())
+			if now.Sub(last) > s.p.DeadTimeout {
+				s.shutdown(errors.New("p2p: 对端无响应超时（" + s.p.DeadTimeout.String() + " 未收到任何包）"))
+				return
+			}
+			s.connsMu.Lock()
+			conns := make([]*rudp.Conn, 0, len(s.conns))
+			for _, c := range s.conns {
+				conns = append(conns, c)
+			}
+			s.connsMu.Unlock()
+			for _, c := range conns {
+				c.Tick(now)
+			}
+		case <-s.closed:
+			return
+		}
+	}
+}
+
+// ---------- 关闭 ----------
+
+// Close 主动关闭会话（尽力通知对端）。
+func (s *Session) Close() { s.shutdown(ErrSessionClosed) }
+
+func (s *Session) shutdown(err error) {
+	s.closeOnce.Do(func() {
+		if err == nil {
+			err = ErrSessionClosed
+		}
+		s.closeErr.Store(err)
+		s.sendBye() // 尽力通知
+		close(s.closed)
+		s.ticker.Stop()
+		s.connsMu.Lock()
+		conns := make([]*rudp.Conn, 0, len(s.conns))
+		for _, c := range s.conns {
+			conns = append(conns, c)
+		}
+		s.connsMu.Unlock()
+		for _, c := range conns {
+			c.Close()
+		}
+		s.tr.RemoveSink(s.id)
+		// 唤醒所有等待者
+		s.fmu.Lock()
+		for id, ch := range s.pendingAcks {
+			select {
+			case ch <- err:
+			default:
+			}
+			delete(s.pendingAcks, id)
+		}
+		for ch16, ch := range s.pendingResult {
+			select {
+			case ch <- FileResult{FileID: ch16, Err: "session closed"}:
+			default:
+			}
+			delete(s.pendingResult, ch16)
+		}
+		s.fmu.Unlock()
+		s.logf("会话关闭: %v", err)
+		for _, cb := range s.getOnClosedList() {
+			cb := cb
+			go cb(err)
+		}
+	})
+}
+
+// UnfinishedFiles 返回未完成传输的文件本地路径（供断线重连后自动续传）。
+func (s *Session) UnfinishedFiles() []string {
+	s.fmu.Lock()
+	defer s.fmu.Unlock()
+	var out []string
+	for _, sf := range s.sendFiles {
+		if !sf.done && sf.path != "" {
+			out = append(out, sf.path)
+		}
+	}
+	return out
+}
+
+// Err 返回会话结束原因（未结束时返回 nil）。
+func (s *Session) Err() error {
+	if v, ok := s.closeErr.Load().(error); ok {
+		return v
+	}
+	return nil
+}
+
+// Done 返回会话结束信号。
+func (s *Session) Done() <-chan struct{} { return s.closed }
+
+// sendBye 尽力而为的 BYE（不可靠，对端超时兜底）。
+func (s *Session) sendBye() {
+	f := FrameCtrl{Type: CtrlBye}
+	cc := s.getConn(ChanControl)
+	if cc == nil {
+		return
+	}
+	cc.WriteFlush(marshalCtrl(&f), nil)
+}
+
+// serveSwarmChunk 处理 swarm 块请求：读本地文件、发响应。
+func (s *Session) serveSwarmChunk(payload []byte) {
+	fileKey, chunkIndex, ok := parseSwarmChunkRequest(payload)
+	if !ok {
+		return
+	}
+	provider := s.getSwarmProvider()
+	if provider == nil {
+		return
+	}
+	data, err := provider(fileKey, chunkIndex)
+	if err != nil {
+		data = nil // 不可用
+	}
+	if uint64(len(data)) > uint64(ctrlFrameMax-swarmChunkRespHeaderSize) {
+		s.logf("swarm chunk resp too large: %d", len(data))
+		data = nil
+	}
+	// 响应 = 原始请求(36B) + dataLen(4B) + data
+	resp := make([]byte, swarmChunkRespHeaderSize+len(data))
+	copy(resp, payload)
+	binary.LittleEndian.PutUint32(resp[swarmChunkReqSize:], uint32(len(data)))
+	copy(resp[swarmChunkRespHeaderSize:], data)
+
+	c := s.getConn(ChanControl)
+	if c == nil {
+		return // 会话已关闭：丢弃响应（请求方超时兜底）
+	}
+	if _, err := c.Write(marshalCtrl(&FrameCtrl{
+		Type:    CtrlSwarmChunkResp,
+		Payload: resp,
+	})); err != nil {
+		s.logf("swarm chunk resp write: %v", err)
+	}
+}
+
+func parseSwarmChunkRequest(payload []byte) (fileKey string, chunkIndex int, ok bool) {
+	if len(payload) != swarmChunkReqSize {
+		return "", 0, false
+	}
+	rawChunkIndex := binary.LittleEndian.Uint32(payload[swarmFileKeySize:])
+	if uint64(rawChunkIndex) > uint64(^uint(0)>>1) {
+		return "", 0, false
+	}
+	return fmt.Sprintf("%x", payload[:swarmFileKeySize]), int(rawChunkIndex), true
+}
+
+// RequestSwarmChunkContext 向对端请求一个块，支持调用方取消。
+func (s *Session) RequestSwarmChunkContext(ctx context.Context, fileKey string, chunkIndex int, timeout time.Duration) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fk, err := hex.DecodeString(fileKey)
+	if err != nil || len(fk) != swarmFileKeySize {
+		return nil, fmt.Errorf("bad file key")
+	}
+	if chunkIndex < 0 || uint64(chunkIndex) > uint64(^uint32(0)) {
+		return nil, fmt.Errorf("bad chunk index")
+	}
+	req := make([]byte, swarmChunkReqSize)
+	copy(req, fk)
+	binary.LittleEndian.PutUint32(req[swarmFileKeySize:], uint32(chunkIndex))
+
+	key := string(req)
+	respCh := make(chan []byte, 1)
+	s.swarmReqMu.Lock()
+	if s.swarmReqWait == nil {
+		s.swarmReqWait = make(map[string]chan []byte)
+	}
+	s.swarmReqWait[key] = respCh
+	s.swarmReqMu.Unlock()
+	defer func() {
+		s.swarmReqMu.Lock()
+		delete(s.swarmReqWait, key)
+		s.swarmReqMu.Unlock()
+	}()
+
+	c := s.getConn(ChanControl)
+	if c == nil {
+		return nil, fmt.Errorf("p2p: session closed")
+	}
+	f := FrameCtrl{Type: CtrlSwarmChunkReq, Payload: req}
+	if _, err := c.Write(marshalCtrl(&f)); err != nil {
+		return nil, err
+	}
+
+	select {
+	case data := <-respCh:
+		return data, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(timeout):
+		return nil, fmt.Errorf("swarm chunk %d timeout", chunkIndex)
+	case <-s.closed:
+		return nil, fmt.Errorf("session closed")
+	}
+}
+
+// RequestSwarmChunk 向对端请求一个块（兼容旧 API，无显式取消）。
+func (s *Session) RequestSwarmChunk(fileKey string, chunkIndex int, timeout time.Duration) ([]byte, error) {
+	return s.RequestSwarmChunkContext(context.Background(), fileKey, chunkIndex, timeout)
+}
+
+// deliverSwarmChunkResp 按请求前缀投递 swarm 块响应（控制帧分发协程调用）。
+func (s *Session) deliverSwarmChunkResp(resp []byte) {
+	if len(resp) < swarmChunkRespHeaderSize {
+		return
+	}
+	rawDataLen := binary.LittleEndian.Uint32(resp[swarmChunkReqSize:])
+	if uint64(rawDataLen) > uint64(ctrlFrameMax-swarmChunkRespHeaderSize) {
+		return
+	}
+	dataLen := int(rawDataLen)
+	if len(resp) != swarmChunkRespHeaderSize+dataLen {
+		return
+	}
+	s.swarmReqMu.Lock()
+	if ch, ok := s.swarmReqWait[string(resp[:swarmChunkReqSize])]; ok {
+		delete(s.swarmReqWait, string(resp[:swarmChunkReqSize]))
+		select {
+		case ch <- resp[swarmChunkRespHeaderSize:]:
+		default:
+		}
+	}
+	s.swarmReqMu.Unlock()
+}

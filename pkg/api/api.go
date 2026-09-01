@@ -1,0 +1,986 @@
+// Package api 是 P2P 框架的高层门面：单一 Node 模型。
+// StartNode 自动注册/登录并完成 NAT 检测；Connect 输入对方 ID+KEY 即自动打洞建连。
+package api
+
+import (
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"p2p/pkg/endpoint"
+	"p2p/pkg/lossy"
+	"p2p/pkg/natdisco"
+	"p2p/pkg/secure"
+	"p2p/pkg/session"
+	"p2p/pkg/signaling"
+	"p2p/pkg/swarm"
+	"p2p/pkg/tcpunch"
+	"p2p/pkg/wire"
+)
+
+// Config 节点配置。
+type Config struct {
+	Server      string // 信令服务器 host:port
+	Name        string // 设备名（注册用）
+	DownloadDir string // 接收文件的保存目录
+	MTU         int
+
+	// 新注册时生成的 KEY 长度（4~8，默认 8）。已导入/已存在身份时无效。
+	// 默认从 6 提升到 8：6 位 KEY 熵仅 ~29.7 bit，捕获打洞/握手包可离线爆破；
+	// 8 位（~40 bit）显著提高成本且不影响协议兼容（派生算法不变）。
+	KeyLength int
+
+	// DeviceKey 设备唯一标识文本（MAC/机器码/序列号等任意稳定内容，可选）。
+	// 非空时身份由它确定性派生：同一文本永远得到同一 ID/KEY（服务器重启、
+	// 换机重装后重新注册即恢复原身份）。留空则每次启动随机生成一次性身份。
+	// 安全提示：低熵文本（如纯 MAC）可被穷举，重要场景请用足够独特的组合。
+	DeviceKey string
+
+	// APISecret 信令 HMAC 密钥（可选）：服务器开启 sig_secure 时的初始密钥。
+	// 通常无需设置——客户端启动时自动从 /api/security 获取服务器安全配置
+	//（含最新密钥与时钟），密钥不符时由服务器错误应答自动下发并重试，
+	// 全程对用户和开发者无感。仅当 HTTP 管理端口不可达时作为兜底。
+	APISecret string
+
+	// 弱网模拟（测试/实验用）
+	LossOut float64       // 发送丢包率 0~1
+	LossIn  float64       // 接收丢包率 0~1
+	Delay   time.Duration // 附加随机延迟
+
+	// 拥塞策略：false（默认）= 类 TCP 公平；true = 低延迟模式（不做收敛，内网/专线）
+	LatencyMode bool
+
+	// TCP 打洞回退：UDP 打洞失败时自动尝试 TCP 直连（默认开启）
+	TCPPunchTimeout time.Duration // 默认 10s
+	// 测试/专用网络用：跳过 UDP 打洞阶段，直接走 TCP（UDP 已知被封时可省去等待）
+	DisableUDPPunch bool
+	// swarm tracker HTTP 地址（默认从 Server 地址推导 host + :9100）
+	TrackerURL string
+
+	// 断线自动重连（仅对 Connect 发起的会话生效）
+	AutoReconnect     bool
+	ReconnectAttempts int           // 默认 3
+	ReconnectBackoff  time.Duration // 首次退避，逐次翻倍，默认 2s
+
+	PunchTimeout time.Duration // 打洞总时限，默认 15s
+	Logf         func(string, ...any)
+}
+
+// PunchError 打洞失败（附完整诊断报告，含 TCP 回退结果）。
+type PunchError struct {
+	Report    *natdisco.Report
+	TCPReport *tcpunch.Report
+}
+
+func (e *PunchError) Error() string {
+	msg := "p2p: 打洞失败（UDP 与 TCP 均未成功）\n" + e.Report.String()
+	if e.TCPReport != nil {
+		msg += "\n" + e.TCPReport.String()
+	}
+	return msg
+}
+
+// Node 一个 P2P 节点（既是被连端也是发起端）。
+type Node struct {
+	cfg  Config
+	ep   *endpoint.Endpoint
+	sigc *signaling.Client
+	hub  *session.HSHub
+
+	id   atomic.Uint32
+	key  string
+	priv []byte
+	pub  []byte
+	st   nodeState
+
+	natType    uint8
+	localPort  int
+	swarmKeys  []string
+	swarmMu    sync.Mutex
+	swarmFiles map[string]*swarmShare
+	sessCount  atomic.Int32
+	limits     *swarm.Limits // 节点级限速：同进程多 Node 互不影响
+	limitsMu   sync.Mutex
+
+	onSession func(*session.Session)
+
+	mu        sync.Mutex
+	punchers  map[*natdisco.Puncher]bool
+	punchReqs map[string]struct{}
+	tcpStops  map[chan struct{}]*sync.Once
+	sessMu    sync.Mutex
+	sessSet   map[*session.Session]struct{}
+	closed    chan struct{}
+	closeOnce sync.Once // Close 幂等：双线程并发 p2p_node_stop 不得双重 close
+	logf      func(string, ...any)
+
+	dlMu    sync.Mutex
+	dlTasks map[*swarm.DownloadTask]struct{} // 进行中的下载任务（Close 时统一取消）
+}
+
+// nodeState 持久化的节点身份。
+type nodeState struct {
+	ID   uint32 `json:"id"`
+	Key  string `json:"key"`
+	Salt string `json:"salt"`
+	Pub  string `json:"pub"`
+	Priv string `json:"priv"`
+	Name string `json:"name"`
+}
+
+// StartNode 启动节点：加载或注册身份、登录上线、NAT 检测、开始接受连入。
+func StartNode(cfg Config) (*Node, error) {
+	if cfg.Server == "" {
+		return nil, errors.New("p2p: server address required")
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = func(string, ...any) {}
+	}
+	if cfg.PunchTimeout <= 0 {
+		cfg.PunchTimeout = 15 * time.Second
+	}
+	if cfg.MTU <= 0 {
+		cfg.MTU = 1200
+	}
+	n := &Node{cfg: cfg, hub: session.NewHSHub(), punchers: make(map[*natdisco.Puncher]bool), punchReqs: make(map[string]struct{}), tcpStops: make(map[chan struct{}]*sync.Once), sessSet: make(map[*session.Session]struct{}), swarmFiles: make(map[string]*swarmShare), dlTasks: make(map[*swarm.DownloadTask]struct{}), closed: make(chan struct{}), logf: cfg.Logf}
+
+	serverAddr, err := net.ResolveUDPAddr("udp", cfg.Server)
+	if err != nil {
+		return nil, fmt.Errorf("p2p: bad server addr: %w", err)
+	}
+	// 双栈监听（IPv6 + IPv4 映射同端口）；本机无 IPv6 栈时回退 udp4
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{})
+	if err != nil {
+		conn, err = net.ListenUDP("udp4", &net.UDPAddr{})
+		if err != nil {
+			return nil, err
+		}
+		n.logf("提示：本机无 IPv6 栈，仅 IPv4")
+	}
+	// 大缓冲：突发在途数据不因内核接收缓冲溢出而丢弃（Windows 默认较小）
+	conn.SetReadBuffer(4 << 20)
+	conn.SetWriteBuffer(4 << 20)
+	var pc net.PacketConn = conn
+	if cfg.LossOut > 0 || cfg.LossIn > 0 || cfg.Delay > 0 {
+		pc = lossy.Wrap(conn, cfg.LossOut, cfg.LossIn, cfg.Delay)
+	}
+	n.limits = swarm.NewLimits(0, 0)
+	n.ep = endpoint.New(pc)
+	n.hub.Bind(n.ep)
+
+	// 身份：默认每次启动生成新一次性身份；提供 DeviceKey 时由它确定性派生
+	//（同文本 → 同 ID/KEY，服务器重启后重新注册即恢复原身份）
+	var st nodeState
+	keyLen := cfg.KeyLength
+	if keyLen == 0 {
+		keyLen = 8
+	}
+	if cfg.DeviceKey != "" {
+		st = deriveDeviceIdentity(cfg.DeviceKey, keyLen)
+		n.logf("使用设备标识派生身份（DeviceKey 长度 %d）", len(cfg.DeviceKey))
+	} else {
+		st.Key = secure.GenerateKey(keyLen)
+		st.Salt = hex.EncodeToString(secure.RandomBytes(16))
+		st.Pub, st.Priv = secureHexKeypair()
+	}
+	st.Name = cfg.Name
+	if st.Name == "" {
+		if hn, hnErr := os.Hostname(); hnErr == nil && strings.TrimSpace(hn) != "" {
+			st.Name = strings.TrimSpace(hn)
+		} else {
+			st.Name = "node"
+		}
+	}
+	n.st = st
+	n.id.Store(st.ID)
+	n.key = st.Key
+	n.pub, _ = hexDecode(st.Pub)
+	n.priv, _ = hexDecode(st.Priv)
+	salt, _ := hexDecode(st.Salt)
+
+	n.sigc = signaling.NewClient(n.ep, serverAddr)
+	n.sigc.OnPunchReqWithNonce(n.handlePunchReqWithNonce)
+	privKey := n.priv
+	n.sigc.SetSigner(func(ts uint64) []byte {
+		return secure.BeatSig(privKey, n.id.Load(), ts)
+	})
+
+	proofHash := secure.KeyProofHash(n.key, salt)
+	// 手工注入的密钥仅作初始值/HTTP 不可达时的兜底：服务器开启 sig_secure 时，
+	// 密钥与时钟以服务器下发为准（/api/security 自动获取，或信令 SEC 错误应答兜底），
+	// 全程无需 p2p_设API密钥。
+	if cfg.APISecret == "" {
+		cfg.APISecret = getDefaultAPISecret()
+	}
+	n.sigc.SetAPISecret(cfg.APISecret)
+	n.refreshSecurity()
+
+	// 注册（同公钥重复注册幂等沿用原 ID；服务器重启后重新注册即恢复身份）
+	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, "", runtime.GOOS, runtime.GOARCH, "1")
+	if err != nil {
+		n.ep.Close()
+		return nil, fmt.Errorf("p2p: register: %w", err)
+	}
+	n.id.Store(id)
+	st.ID = id
+	n.logf("注册成功: ID=%d", id)
+
+	n.st = st // 注册后 ID 才最终确定，此处统一落定
+	n.sigc.SetReportIdentity(n.id.Load(), n.priv)
+
+	// 登录上线（携带本机候选：UDP 局域网 + TCP 局域网）
+	n.localPort = 0
+	if la, ok := n.ep.LocalAddr().(*net.UDPAddr); ok {
+		n.localPort = la.Port
+	}
+	cands := localCands(n.localPort)
+	ts := uint64(n.sigc.NowUnix())
+	sig := secure.LoginSig(n.priv, n.id.Load(), ts)
+	public, _, err := n.sigc.Login(n.id.Load(), ts, sig, wire.NATUnknown, cands)
+	if err != nil {
+		n.ep.Close()
+		return nil, fmt.Errorf("p2p: login: %w", err)
+	}
+	n.logf("已上线，服务器观测公网地址: %s", public)
+	n.sigc.SetCandidateProvider(func() []wire.Cand { return localCands(n.localPort) })
+	n.sigc.StartHeartbeat(n.id.Load())
+
+	// TCP 公网映射观测：从打洞端口拨服务器 TCP，服务器记录映射（TCP 回退候选）
+	go n.tcpObserve(serverAddr)
+
+	// NAT 类型检测
+	n.natType = natdisco.DetectNAT(n.sigc, n.logf)
+	n.sigc.SetNATClass(n.natType)
+	n.logf("本机 NAT 类型: %s", wire.NATName(n.natType))
+
+	// 重连监督：服务器重启（内存状态清空）或网络闪断后，周期性重新注册/登录
+	// 恢复在线身份；身份恢复后自动重新申报全部共享文件（swarm 数据自愈）
+	go n.reconnectLoop()
+
+	return n, nil
+}
+
+// apiHTTP 管理/公开 HTTP 接口统一客户端（带超时：此前裸 http.Get 无超时，
+// 服务器 Web 端口挂起会拖死 StartNode 与重连循环）。
+var apiHTTP = &http.Client{Timeout: 10 * time.Second}
+
+// refreshSecurity 从服务器获取信令安全配置并自动应用（失败保持现状，
+// 后续可由信令 SEC 错误应答兜底自适应）：
+//   - sig_secure 开启：密钥以服务器下发为准（api_secret 轮换/变更后客户端无感跟随）；
+//   - 关闭：清除信封（避免信封尾部被业务层当作载荷）；
+//   - server_now：校正时钟偏移，登录/心跳签名与安全信封时间戳统一走服务器时钟。
+func (n *Node) refreshSecurity() {
+	resp, err := apiHTTP.Get(n.trackerURL() + "/api/security")
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	var sec struct {
+		Enabled   bool   `json:"enabled"`
+		WindowMin int    `json:"window_min"`
+		Secret    string `json:"secret"`
+		ServerNow int64  `json:"server_now"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&sec); err != nil {
+		return
+	}
+	if sec.Enabled {
+		if sec.Secret != "" {
+			n.sigc.SetAPISecret(sec.Secret)
+		}
+	} else {
+		n.sigc.SetAPISecret("")
+	}
+	if sec.ServerNow > 0 {
+		n.sigc.SetClockOffset(sec.ServerNow - time.Now().Unix())
+	}
+}
+
+// reconnectLoop 周期性向服务器重新注册/登录（同公钥重复注册幂等沿用原 ID；
+// 服务器重启过则获得新 ID），并在身份恢复后重新申报共享文件。
+func (n *Node) reconnectLoop() {
+	t := time.NewTicker(60 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.closed:
+			return
+		case <-t.C:
+			if n.relogin() {
+				n.reannounceAll()
+			}
+		}
+	}
+}
+
+// relogin 重新注册+登录。返回 true 表示身份有变化（服务器曾重启/失联），需要重新申报。
+func (n *Node) relogin() bool {
+	ts := uint64(n.sigc.NowUnix())
+	cands := localCands(n.localPort)
+	// 先探活登录：服务器记得我们 → 静默成功，不刷任何事件
+	if _, _, err := n.sigc.Login(n.id.Load(), ts, secure.LoginSig(n.priv, n.id.Load(), ts), n.natType, cands); err == nil {
+		return false
+	}
+	// 登录失败：服务器可能重启过（设备表清空）→ 重新注册（同公钥幂等，deriveID 恢复原 ID）
+	salt, _ := hex.DecodeString(n.st.Salt)
+	proofHash := secure.KeyProofHash(n.st.Key, salt)
+	newID, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, n.st.Name, "", runtime.GOOS, runtime.GOARCH, "1")
+	if err != nil {
+		return false
+	}
+	ts2 := uint64(n.sigc.NowUnix())
+	if _, _, err := n.sigc.Login(newID, ts2, secure.LoginSig(n.priv, newID, ts2), n.natType, cands); err != nil {
+		n.refreshSecurity() // 服务器安全配置可能已变化
+		return false
+	}
+	if newID != n.id.Load() {
+		n.logf("服务器状态已重置：身份由 %d 恢复为 %d（KEY 不变），共享文件将重新申报", n.id.Load(), newID)
+		n.id.Store(newID)
+		n.st.ID = newID
+		n.sigc.SetReportIdentity(newID, n.priv)
+	}
+	return true // 经历过失联 → 重新申报共享
+}
+
+// ID 返回本机数字 ID。
+func (n *Node) ID() uint32 { return n.id.Load() }
+
+// Key 返回本机 KEY（展示给可信用户）。
+func (n *Node) Key() string { return n.key }
+
+// NATType 返回检测到的 NAT 类型（wire.NATxxx）。
+func (n *Node) NATType() uint8 { return n.natType }
+
+// OnSession 注册连入会话回调。
+func (n *Node) OnSession(fn func(*session.Session)) { n.onSession = fn }
+
+var defaultAPISecret atomic.Value // string：DLL 等外部宿主在启动前注入的信令 HMAC 密钥
+
+// SetDefaultAPISecret 设置后续 StartNode 的默认信令 HMAC 密钥（须在启动节点前调用）。
+func SetDefaultAPISecret(secret string) { defaultAPISecret.Store(secret) }
+
+func getDefaultAPISecret() string {
+	if v, ok := defaultAPISecret.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+// trackerURL 返回 swarm tracker HTTP 地址（p2pserver Web 端口）。
+// 约定：Web 端口 = 服务器地址的 host + config.json 中 web_port（默认 9100）。
+// 调用方可通过 Config.TrackerURL 覆盖。
+func (n *Node) trackerURL() string {
+	if n.cfg.TrackerURL != "" {
+		return n.cfg.TrackerURL
+	}
+	// 默认：host + 9100（web_port）
+	host := n.cfg.Server
+	for i, c := range host {
+		if c == ':' {
+			host = host[:i]
+			break
+		}
+	}
+	return "http://" + host + ":9100"
+}
+
+// ExportIdentity 导出节点当前身份信息（JSON，含 ID/KEY/密钥对），仅返回到内存，
+// 框架自身不写任何文件。身份为一次性临时身份：每次启动自动注册获得新 ID/KEY。
+func (n *Node) ExportIdentity() []byte {
+	data, _ := jsonMarshal(n.st)
+	return data
+}
+
+func (n *Node) sessParams() session.Params {
+	return session.Params{
+		MTU:         n.cfg.MTU,
+		DownloadDir: n.cfg.DownloadDir,
+		LatencyMode: n.cfg.LatencyMode,
+		Logf:        n.logf,
+		// 会话文件传输（SendFile/接收）统一走节点限速器：
+		// swarm 块服务/下载另有自己的 WaitUpload/WaitDownload，本钩子只覆盖此前无限速的文件传输路径
+		RateLimit: func(upload bool, bytes int) {
+			if upload {
+				n.getLimits().WaitUpload(bytes)
+			} else {
+				n.getLimits().WaitDownload(bytes)
+			}
+		},
+	}
+}
+
+// Connect 发起连接：输入对方 ID + KEY，自动验证、打洞、握手。
+// 打洞失败时 err 为 *PunchError（含详细报告）。
+func (n *Node) Connect(peerID uint32, key string) (*session.Session, *natdisco.Report, error) {
+	return n.connect(peerID, key, true)
+}
+
+func (n *Node) reportConnect(challenge []byte, targetID uint32, isSwarm bool, udpAttempt, udpSuccess, udpTimeout, tcpAttempt, tcpSuccess, tcpTimeout, sessionSuccess bool, transport string, started time.Time) {
+	if n.sigc == nil {
+		return
+	}
+	duration := uint64(time.Since(started).Milliseconds())
+	requestID := hex.EncodeToString(secure.RandomBytes(8))
+	go func() {
+		if err := n.sigc.ReportConnect(challenge, targetID, isSwarm, udpAttempt, udpSuccess, udpTimeout, tcpAttempt, tcpSuccess, tcpTimeout, sessionSuccess, transport, duration, requestID); err != nil {
+			n.logf("连接结果上报失败: target=%d err=%v", targetID, err)
+		}
+	}()
+}
+
+// watchLink 的内部重连必须传 false——否则每次重连都会多拉起一个监视协程，
+// 协程数量随断线次数指数增长（且重复触发续传）。
+func (n *Node) connect(peerID uint32, key string, autoWatch bool) (*session.Session, *natdisco.Report, error) {
+	started := time.Now()
+	online, salt, challenge, err := n.sigc.ConnectChallenge(peerID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("p2p: connect %d: %w", peerID, err)
+	}
+	if !online {
+		return nil, nil, fmt.Errorf("p2p: 设备 %d 不在线", peerID)
+	}
+	nonce := secure.RandomBytes(16)
+	proofHash := secure.KeyProofHash(key, salt)
+	proof := secure.KeyProof(proofHash, joinProofMsg(challenge, peerID, nonce))
+	devNAT, cands, err := n.sigc.ConnectReq(peerID, proof, nonce, challenge)
+	if err != nil {
+		return nil, nil, fmt.Errorf("p2p: connect %d: %w", peerID, err)
+	}
+	var reportOnce sync.Once
+	udpAttempt := !n.cfg.DisableUDPPunch
+	udpSuccess, udpTimeout := false, false
+	tcpAttempt, tcpSuccess, tcpTimedOut := false, false, false
+	sessionSuccess, transport := false, ""
+	defer func() {
+		reportOnce.Do(func() {
+			n.reportConnect(challenge, peerID, false, udpAttempt, udpSuccess, udpTimeout, tcpAttempt, tcpSuccess, tcpTimedOut, sessionSuccess, transport, started)
+		})
+	}()
+	n.logf("KEY 验证通过，开始打洞 -> 设备 %d（对端NAT: %s）", peerID, wire.NATName(devNAT))
+	udpCands, tcpCands := splitCands(cands)
+
+	// 阶段一：UDP 打洞（DisableUDPPunch 时跳过，直走 TCP 回退）
+	var report *natdisco.Report
+	var addr net.Addr
+	if !n.cfg.DisableUDPPunch {
+		punchKey := secure.PunchKeyForChallenge(key, challenge)
+		puncher := natdisco.Start(n.ep, punchKey, addrsOf(udpCands), n.natType, devNAT, n.cfg.PunchTimeout)
+		if !n.addPuncher(puncher) {
+			puncher.Stop()
+			udpTimeout = true
+			return nil, report, errors.New("p2p: node closed")
+		}
+		defer n.removePuncher(puncher)
+		addr, report = puncher.Wait()
+		puncher.Stop()
+		udpSuccess = addr != nil && report != nil && report.Success
+		udpTimeout = addr == nil
+	} else {
+		report = &natdisco.Report{MyNAT: n.natType, PeerNAT: devNAT,
+			Outcome: "已按配置跳过 UDP 打洞"}
+	}
+	if addr != nil {
+		sess, err := session.InitiateWithChallenge(n.hub, n.ep, addr, key, challenge, n.sessParams())
+		if err != nil {
+			return nil, report, err
+		}
+		n.trackSession(sess)
+		sessionSuccess = true
+		transport = "udp"
+		if autoWatch && n.cfg.AutoReconnect {
+			go n.watchLink(sess, peerID, key)
+		}
+		return sess, report, nil
+	}
+
+	// 阶段二：TCP 打洞回退（对用户无感知）
+	n.logf("UDP 打洞未成功，自动尝试 TCP 直连 ...")
+	tcpTimeout := n.cfg.TCPPunchTimeout
+	if tcpTimeout <= 0 {
+		tcpTimeout = 10 * time.Second
+	}
+	conn, tcpRep := tcpunch.Dial(tcpAddrs(tcpCands), tcpTimeout, n.closed, n.logf)
+	tcpAttempt = true
+	if tcpRep != nil {
+		tcpSuccess = tcpRep.Success
+		tcpTimedOut = !tcpRep.Success
+	}
+	if conn == nil {
+		return nil, report, &PunchError{Report: report, TCPReport: tcpRep}
+	}
+	sep := endpoint.NewStreamEndpoint(conn)
+	sep.SetHSHandler(func(typ byte, body []byte, addr net.Addr) {
+		n.hub.DispatchT(sep, typ, body, addr)
+	})
+	n.logf("TCP 通路就绪，开始握手（本端 %s 对端 %s）", sep.LocalAddr(), conn.RemoteAddr())
+	sess, err := session.InitiateWithChallenge(n.hub, sep, conn.RemoteAddr(), key, challenge, n.sessParams())
+	if err != nil {
+		sep.Close()
+		report.Outcome += "；UDP 失败后 TCP 通路已建立但握手未完成（KEY 不匹配？）"
+		return nil, report, err
+	}
+	go func() { <-sess.Done(); sep.Close() }() // 流端点随会话存活
+	report.Outcome += "；UDP 打洞失败，已自动回退 TCP 直连"
+	n.logf("TCP 直连成功（TCP 模式会话）")
+	n.trackSession(sess)
+	sessionSuccess = true
+	transport = "tcp"
+	if autoWatch && n.cfg.AutoReconnect {
+		go n.watchLink(sess, peerID, key)
+	}
+	return sess, report, nil
+}
+
+// splitCands 按承载协议拆分候选。
+func splitCands(cands []wire.Cand) (udp []net.UDPAddr, tcp []*net.TCPAddr) {
+	for _, c := range cands {
+		if c.Addr.IP == nil {
+			continue
+		}
+		if c.Proto == wire.ProtoTCP {
+			tcp = append(tcp, &net.TCPAddr{IP: c.Addr.IP, Port: c.Addr.Port})
+		} else {
+			udp = append(udp, c.Addr)
+		}
+	}
+	return
+}
+
+func addrsOf(cands []net.UDPAddr) []net.UDPAddr { return cands }
+
+func tcpAddrs(cands []*net.TCPAddr) []*net.TCPAddr { return cands }
+
+// localCands 本机候选：UDP 局域网 + TCP 局域网（同端口异协议）。
+func localCands(port int) []wire.Cand {
+	var out []wire.Cand
+	for _, a := range natdisco.LocalCandidates(port) {
+		out = append(out, wire.Cand{Addr: a, Proto: wire.ProtoUDP})
+		out = append(out, wire.Cand{Addr: a, Proto: wire.ProtoTCP})
+	}
+	return out
+}
+
+// tcpObserve 向服务器 TCP 观测端口拨入，上报本机 ID，
+// 服务器记录该连接的源地址作为本机 TCP 公网映射候选。
+func (n *Node) tcpObserve(serverAddr *net.UDPAddr) {
+	d := net.Dialer{Timeout: 3 * time.Second}
+	if la, ok := n.ep.LocalAddr().(*net.UDPAddr); ok && la.Port > 0 {
+		d.LocalAddr = &net.TCPAddr{Port: la.Port}
+	}
+	conn, err := d.Dial("tcp", serverAddr.String())
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], n.id.Load())
+	conn.Write(buf[:])
+}
+
+func (n *Node) addPuncher(p *natdisco.Puncher) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	select {
+	case <-n.closed:
+		return false
+	default:
+	}
+	n.punchers[p] = true
+	return true
+}
+
+func (n *Node) removePuncher(p *natdisco.Puncher) {
+	n.mu.Lock()
+	delete(n.punchers, p)
+	n.mu.Unlock()
+}
+
+func (n *Node) trackSession(sess *session.Session) {
+	n.sessMu.Lock()
+	n.sessSet[sess] = struct{}{}
+	n.sessMu.Unlock()
+	n.sessCount.Add(1) // 此前从未写入，SessionCount() 恒为 0
+	// swarm 块服务：所有会话统一接线到本机供应注册表（n.swarmFiles）。
+	// 此前只有"主动连接 peer"一侧接线，且供应注册表无人写入——P2P 拉块从未真正工作。
+	sess.SetSwarmProvider(n.serveSwarmChunk)
+	sess.OnClosed(func(err error) {
+		n.sessMu.Lock()
+		delete(n.sessSet, sess)
+		n.sessMu.Unlock()
+		n.sessCount.Add(-1)
+	})
+}
+
+// AppendSwarmGroupKey 追加信任的 swarm 群组密钥（自动去重）。
+// 参与（下载/分享）某群组时由框架自动调用；应用也可手动注入。
+// 新增密钥后立即向 tracker 申报群组归属，管理台设备表“群组”列即时可见。
+func (n *Node) AppendSwarmGroupKey(key string) {
+	if key == "" {
+		return
+	}
+	n.swarmMu.Lock()
+	for _, k := range n.swarmKeys {
+		if k == key {
+			n.swarmMu.Unlock()
+			return
+		}
+	}
+	n.swarmKeys = append(n.swarmKeys, key)
+	n.swarmMu.Unlock()
+	n.announcePresence(key)
+}
+
+// announcePresence 向 tracker 申报本节点在群组中的存在（异步，失败静默：
+// 服务器重启后由 reconnectLoop 的重新申报兜底）。
+func (n *Node) announcePresence(key string) {
+	if key == "" || n.id.Load() == 0 {
+		return
+	}
+	if tc := swarm.NewTrackerClient(n.trackerURL(), key); tc != nil {
+		go tc.Presence(n.id.Load(), key)
+	}
+}
+
+// serveSwarmChunk 按本机供应注册表读取一个块（swarm 做种）。
+// 上传限速与上传量公告在此统一生效（主动连接与入站两条 provider 路径共用）。
+func (n *Node) serveSwarmChunk(fileKey string, chunkIndex int) ([]byte, error) {
+	n.swarmMu.Lock()
+	sh := n.swarmFiles[fileKey]
+	n.swarmMu.Unlock()
+	if sh == nil || sh.Path == "" {
+		return nil, fmt.Errorf("file not shared: %s", fileKey[:min(16, len(fileKey))])
+	}
+	f, err := os.Open(sh.Path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	// 块大小按登记清单的值（与块哈希的切分边界一致）；0 = 默认 256KB
+	chunkSize := sh.ChunkSize
+	if chunkSize <= 0 {
+		chunkSize = swarm.DefaultChunkSize
+	}
+	data := make([]byte, chunkSize)
+	off := int64(chunkIndex) * chunkSize
+	rn, err := f.ReadAt(data, off)
+	if err != nil && rn == 0 {
+		return nil, fmt.Errorf("read chunk %d: %w", chunkIndex, err)
+	}
+	data = data[:rn]
+
+	// 上传限速
+	n.getLimits().WaitUpload(rn)
+
+	// 上传量公告（节流：每累计 256KB 公告一次；群组取登记值）
+	if tc := swarm.NewTrackerClient(n.trackerURL(), sh.Group); tc != nil {
+		n.swarmMu.Lock()
+		sh.UploadedPending += uint64(rn)
+		announceIt := sh.UploadedPending >= uint64(chunkSize)
+		pending := sh.UploadedPending
+		if announceIt {
+			sh.UploadedPending = 0
+		}
+		totalUp := sh.TotalUploaded + pending
+		if announceIt {
+			sh.TotalUploaded = totalUp
+		}
+		n.swarmMu.Unlock()
+		if announceIt {
+			bm := fullBitmap(len(sh.Manifest.ChunkHashes))
+			go tc.AnnounceEx(fileKey, n.id.Load(), bm, totalUp, 0, 0, 0)
+		}
+	}
+	return data, nil
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// watchLink 发起会话的断线自动重连：指数退避重试，重连成功后自动续传未完成文件。
+func (n *Node) watchLink(sess *session.Session, peerID uint32, key string) {
+	<-sess.Done()
+	if sess.Err() == session.ErrSessionClosed {
+		return // 本端主动关闭，不重连
+	}
+	max := n.cfg.ReconnectAttempts
+	if max <= 0 {
+		max = 3
+	}
+	backoff := n.cfg.ReconnectBackoff
+	if backoff <= 0 {
+		backoff = 2 * time.Second
+	}
+	for i := 1; i <= max; i++ {
+		select {
+		case <-time.After(backoff):
+		case <-n.closed:
+			return
+		}
+		backoff *= 2
+		n.logf("自动重连 (%d/%d) -> 设备 %d ...", i, max, peerID)
+		// autoWatch=false：本函数接管新会话的监视，避免协程指数复制
+		sess2, _, err := n.connect(peerID, key, false)
+		if err != nil {
+			n.logf("自动重连失败: %v", err)
+			continue
+		}
+		for _, path := range sess.UnfinishedFiles() {
+			n.logf("自动续传文件: %s", path)
+			if _, err := sess2.SendFile(path); err != nil {
+				n.logf("续传启动失败: %v", err)
+			}
+		}
+		// trackSession 已在 connect 内完成（此前此处重复注册，OnClosed 多播下会双重清理）
+		if n.onSession != nil {
+			n.onSession(sess2)
+		}
+		go n.watchLink(sess2, peerID, key)
+		return
+	}
+	n.logf("自动重连放弃（已尝试 %d 次）-> 设备 %d", max, peerID)
+}
+
+// handlePunchReq 应答方向：服务器通知有授权连接进来。
+func (n *Node) handlePunchReq(ctrlID uint32, ctrlPublic *net.UDPAddr, ctrlNAT uint8, cands []wire.Cand, isSwarm bool) {
+	n.handlePunchReqWithNonce(ctrlID, ctrlPublic, ctrlNAT, nil, cands, isSwarm)
+}
+
+func (n *Node) handlePunchReqWithNonce(ctrlID uint32, ctrlPublic *net.UDPAddr, ctrlNAT uint8, challenge []byte, cands []wire.Cand, isSwarm bool) {
+	requestKey := string(challenge)
+	if requestKey == "" {
+		requestKey = fmt.Sprintf("legacy:%d:%s", ctrlID, ctrlPublic)
+	}
+	n.mu.Lock()
+	if _, exists := n.punchReqs[requestKey]; exists {
+		n.mu.Unlock()
+		return
+	}
+	n.punchReqs[requestKey] = struct{}{}
+	n.mu.Unlock()
+
+	go func() {
+		defer func() {
+			n.mu.Lock()
+			delete(n.punchReqs, requestKey)
+			n.mu.Unlock()
+		}()
+
+		authKeys := []string{n.key}
+		if isSwarm {
+			n.swarmMu.Lock()
+			if len(n.swarmKeys) > 0 {
+				authKeys = append([]string(nil), n.swarmKeys...)
+			}
+			n.swarmMu.Unlock()
+		}
+		udpCands, _ := splitCands(cands)
+		n.logf("收到连接请求: 发起方 %s（NAT: %s, swarm=%v）", ctrlPublic, wire.NATName(ctrlNAT), isSwarm)
+
+		var punchers []*natdisco.Puncher
+		for _, k := range authKeys {
+			punchKey := secure.PunchKey(k)
+			if len(challenge) > 0 {
+				punchKey = secure.PunchKeyForChallenge(k, challenge)
+			}
+			p := natdisco.Start(n.ep, punchKey, udpCands, n.natType, ctrlNAT, n.cfg.PunchTimeout)
+			n.mu.Lock()
+			n.punchers[p] = true
+			n.mu.Unlock()
+			punchers = append(punchers, p)
+		}
+		defer func() {
+			for _, p := range punchers {
+				p.Stop()
+				n.mu.Lock()
+				delete(n.punchers, p)
+				n.mu.Unlock()
+				go func(p *natdisco.Puncher) {
+					if _, rep := p.Wait(); rep != nil {
+						n.logf("打洞应答统计: %s", rep.String())
+					}
+				}(p)
+			}
+		}()
+
+		tcpTimeout := n.cfg.TCPPunchTimeout
+		if tcpTimeout <= 0 {
+			tcpTimeout = 10 * time.Second
+		}
+		tcpStop := make(chan struct{})
+		stopOnce := &sync.Once{}
+		n.mu.Lock()
+		n.tcpStops[tcpStop] = stopOnce
+		n.mu.Unlock()
+		stop := func() { stopOnce.Do(func() { close(tcpStop) }) }
+		defer func() {
+			n.mu.Lock()
+			delete(n.tcpStops, tcpStop)
+			n.mu.Unlock()
+			stop()
+		}()
+		tcpConnCh := make(chan *endpoint.StreamEndpoint, 1)
+		var tcpEndpoints []*endpoint.StreamEndpoint
+		var keptTCP *endpoint.StreamEndpoint
+		defer func() {
+			for _, tr := range tcpEndpoints {
+				if tr != keptTCP {
+					tr.Close()
+				}
+			}
+		}()
+		hsID, hsCh := n.hub.Listen()
+		defer n.hub.Unlisten(hsID)
+		reportDone := make(chan *natdisco.Report, 1)
+		go func() {
+			_, report := punchers[0].Wait()
+			reportDone <- report
+		}()
+		go func() {
+			conn, tcpReport := tcpunch.Listen(n.localPort, n.cfg.PunchTimeout+tcpTimeout+5*time.Second, tcpStop, n.logf)
+			if conn == nil {
+				if tcpReport != nil {
+					n.logf("TCP 阶段未就绪: %s", tcpReport.Outcome)
+				}
+				return
+			}
+			tr := endpoint.NewStreamEndpoint(conn)
+			tr.SetHSHandler(func(typ byte, body []byte, addr net.Addr) {
+				n.hub.DispatchT(tr, typ, body, addr)
+			})
+			select {
+			case tcpConnCh <- tr:
+			case <-tcpStop:
+				tr.Close()
+			}
+		}()
+
+		deadline := time.Now().Add(n.cfg.PunchTimeout + tcpTimeout + 5*time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case <-n.closed:
+				return
+			case tr := <-tcpConnCh:
+				if tr != nil {
+					tcpEndpoints = append(tcpEndpoints, tr)
+				}
+			case ev := <-hsCh:
+				if ev.Type != wire.TypeHS1 {
+					continue
+				}
+				tr := ev.Tr
+				if tr == nil {
+					tr = n.ep
+				}
+				if sep, ok := tr.(*endpoint.StreamEndpoint); ok {
+					found := false
+					for _, existing := range tcpEndpoints {
+						if existing == sep {
+							found = true
+							break
+						}
+					}
+					if !found {
+						tcpEndpoints = append(tcpEndpoints, sep)
+					}
+				}
+				var s *session.Session
+				var err error
+				for _, k := range authKeys {
+					if len(challenge) > 0 {
+						s, err = session.RespondWithChallenge(n.hub, tr, ev.Body, ev.Addr, k, challenge, n.sessParams())
+					} else {
+						s, err = session.Respond(n.hub, tr, ev.Body, ev.Addr, k, n.sessParams())
+					}
+					if err == nil {
+						break
+					}
+				}
+				if err != nil {
+					n.logf("握手失败（来自 %s）: %v", ev.Addr, err)
+					continue
+				}
+				if sep, ok := tr.(*endpoint.StreamEndpoint); ok {
+					keptTCP = sep
+					go func() { <-s.Done(); sep.Close() }()
+				}
+				n.trackSession(s)
+				if n.onSession != nil {
+					n.onSession(s)
+				}
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		select {
+		case report := <-reportDone:
+			if report != nil && !report.Success {
+				n.logf("与发起方 %s 的打洞失败（含 TCP 回退）", ctrlPublic)
+			}
+		default:
+		}
+	}()
+}
+
+func (n *Node) Close() {
+	n.closeOnce.Do(func() {
+		close(n.closed)
+
+		// 停止心跳协程（此前 hbStop 从未关闭，Close 后协程与 10s ticker 常驻泄漏）
+		n.sigc.StopHeartbeat()
+
+		// 取消进行中的下载任务（写盘协程随之退出）
+		n.dlMu.Lock()
+		for tk := range n.dlTasks {
+			tk.Cancel()
+		}
+		n.dlMu.Unlock()
+
+		n.sessMu.Lock()
+		sessions := make([]*session.Session, 0, len(n.sessSet))
+		for s := range n.sessSet {
+			sessions = append(sessions, s)
+		}
+		n.sessMu.Unlock()
+		for _, s := range sessions {
+			s.Close()
+		}
+		time.Sleep(100 * time.Millisecond) // 给 BYE 留出发送窗口
+
+		n.mu.Lock()
+		for p := range n.punchers {
+			p.Stop()
+		}
+		for ch, stop := range n.tcpStops {
+			stop.Do(func() { close(ch) })
+		}
+		n.punchers = make(map[*natdisco.Puncher]bool)
+		n.tcpStops = make(map[chan struct{}]*sync.Once)
+		n.mu.Unlock()
+		n.ep.Close()
+	})
+}
+
+// ---------- 小工具 ----------
+
+// joinProofMsg 与服务器约定的证明消息布局：challenge(16) || targetID(LE u32) || nonce(16)。
+func joinProofMsg(challenge []byte, targetID uint32, nonce []byte) []byte {
+	msg := make([]byte, 0, 16+4+16)
+	msg = append(msg, challenge...)
+	msg = append(msg, byte(targetID), byte(targetID>>8), byte(targetID>>16), byte(targetID>>24))
+	msg = append(msg, nonce...)
+	return msg
+}

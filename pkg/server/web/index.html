@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P2P 信令服务器管理台</title>
+<link href="/assets/bootstrap.css" rel="stylesheet">
+<style>
+body{background:#f0f2f5;font-size:.875rem;font-family:system-ui,sans-serif}
+.navbar{box-shadow:0 1px 4px rgba(0,0,0,.15)}
+.card{border:none;box-shadow:0 1px 3px rgba(0,0,0,.06);margin-bottom:1rem;border-radius:.5rem}
+.stat-card h2{font-weight:700;margin:0;font-size:1.8rem}
+.stat-card .label{font-size:.78rem;color:#8892a0;text-transform:uppercase;letter-spacing:.5px}
+.stat-icon{font-size:1.8rem;opacity:.7}
+.table th{font-weight:600;font-size:.75rem;color:#8892a0;text-transform:uppercase;border-bottom:2px solid #e8ecf0}
+.table td{vertical-align:middle;font-size:.85rem}
+.copyable{cursor:pointer}
+.copyable:hover{background:#eef4ff}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:4px}
+.dot-on{background:#22c55e}.dot-off{background:#94a3b8}
+.badge-sm{font-size:.7rem}
+.nav-tabs .nav-link{color:#8892a0;border:none;border-bottom:2px solid transparent}
+.nav-tabs .nav-link.active{color:#0d6efd;border-bottom:2px solid #0d6efd;font-weight:600}
+.ev-item{border-bottom:1px solid #f5f5f5;padding:.5rem 0;display:flex;align-items:center;gap:.5rem}
+.ev-time{color:#aaa;font-size:.75rem;font-family:monospace;min-width:140px}
+.ev-kind{font-size:.68rem;padding:.15em .5em;border-radius:.3em;font-weight:600;min-width:55px;text-align:center}
+.k-register{background:#dbeafe;color:#1d4ed8}.k-login{background:#d1fae5;color:#059669}
+.k-connect{background:#fef3c7;color:#b45309}.k-keyfail{background:#fee2e2;color:#dc2626}
+.k-manage{background:#e0e7ff;color:#4338ca}.k-system{background:#f1f5f9;color:#64748b}
+.chart-wrap{position:relative;height:220px}canvas{max-width:100%;cursor:crosshair}
+.login-bg{background:linear-gradient(135deg,#667eea,#764ba2);min-height:100vh}
+.mono{font-family:Consolas,monospace;font-size:.8rem}
+.empty-state{text-align:center;padding:2rem;color:#aaa}.empty-state .icon{font-size:2.5rem}
+.config-section{border-left:3px solid #0d6efd;padding-left:1rem;margin-bottom:1.5rem}
+.config-section h6{color:#0d6efd;font-weight:600;font-size:.8rem;text-transform:uppercase}
+.form-label{font-size:.8rem;font-weight:500;color:#555;margin-bottom:.25rem}
+.chunk-cell{width:14px;height:14px;margin:1px;border-radius:2px;display:inline-block;cursor:default}
+.group-card{border-radius:.5rem;background:#f8fafc;border:1px solid #e8ecf0}
+.group-active{border-color:#0d6efd;background:#eff6ff}
+.dev-detail{background:#f8fafc;border:1px solid #e8ecf0;border-radius:.5rem;padding:1rem;margin-bottom:1rem}
+.stats-value{font-size:1.15rem;font-weight:700}.event-table{min-width:980px}.event-row{cursor:pointer}.event-row:hover{background:#f6f9ff}
+.event-detail{background:#f8fafc;padding:.75rem;white-space:pre-wrap;word-break:break-word;font-size:.75rem;max-height:260px;overflow:auto}
+.status-success{background:#dcfce7;color:#15803d}.status-failure{background:#fee2e2;color:#b91c1c}.status-timeout{background:#fef3c7;color:#b45309}.status-pending{background:#dbeafe;color:#1d4ed8}.status-unknown{background:#f1f5f9;color:#64748b}
+tbody tr.dev-row{cursor:pointer}
+tbody tr.dev-row:hover{background:#f6f9ff}
+.pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:.75rem;font-size:.8rem;color:#666}
+.copy-toast{position:fixed;top:60px;left:50%;transform:translateX(-50%);z-index:2000;
+background:#16a34a;color:#fff;padding:.5rem 1.2rem;border-radius:.4rem;font-size:.85rem;
+box-shadow:0 4px 12px rgba(0,0,0,.25)}
+body.dark{background:#0f1420;color:#c9d2e3}
+body.dark .navbar{background:#161d2e!important}
+body.dark .card,body.dark .group-card,body.dark .dev-detail{background:#161d2e;color:#c9d2e3;box-shadow:0 1px 3px rgba(0,0,0,.4)}
+body.dark .stat-card .label{color:#7c89a3}
+body.dark .table th{color:#7c89a3;border-color:#243049}
+body.dark .table td{color:#c9d2e3}
+body.dark .form-control,body.dark .form-select{background:#0f1420;color:#c9d2e3;border-color:#243049}
+body.dark .form-label,body.dark h6,body.dark .fw-bold,body.dark .navbar-brand{color:#dbe4f5}
+body.dark .ev-item{border-color:#1c2537}
+body.dark .event-row:hover{background:#141d30}
+body.dark .event-detail{background:#0f1420}
+body.dark .ev-kind.k-system{background:#1c2537;color:#8fa3c8}
+body.dark .group-card,body.dark .dev-detail{border-color:#243049}
+body.dark .group-active{background:#12233f;border-color:#3b82f6}
+body.dark tbody tr.dev-row:hover{background:#141d30}
+body.dark .bg-light{background:#1c2537!important;color:#c9d2e3!important}
+body.dark .border,body.dark .border-top,body.dark .border-bottom{border-color:#243049!important}
+body.dark .text-muted{color:#7c89a3!important}
+body.dark .config-section h6{color:#5b9dff}
+body.dark .config-section{border-color:#3b82f6}
+body.dark .btn-outline-secondary{color:#9db1d1;border-color:#3a4a6b}
+body.dark .chart-wrap canvas{background:#0f1420}
+body.dark .copyable:hover{background:#16233f}
+</style>
+</head>
+<body class=""><div id="app">
+<!-- 复制成功提示（3 秒自动消失） -->
+<div v-if="toast" class="copy-toast">{{ toast }}</div>
+
+<!-- ═══════ 群组查询视图（?qz=群组名，免登录，仅本群组数据，无配置/重启） ═══════ -->
+<div v-if="groupQuery" class="container-fluid px-4 py-3">
+<nav class="navbar navbar-dark bg-dark px-4 py-2 mb-3 sticky-top">
+<span class="navbar-brand fw-bold">群组「{{ groupQuery }}」</span>
+<div class="d-flex gap-2 align-items-center"><span class="badge bg-success">{{ gTotals.online||0 }} 在线</span>
+<button class="btn btn-outline-light btn-sm" @click="darkMode=!darkMode">{{ darkMode?'☀️':'🌙' }}</button>
+<button class="btn btn-outline-light btn-sm" @click="refreshGroup()">🔄</button></div></nav>
+<div class="row g-3 mb-3">
+<div class="col-md-2" v-for="c in gStatCards" :key="c.label"><div class="card p-3 stat-card">
+<div class="d-flex justify-content-between"><div><div class="label">{{ c.label }}</div><h2 :class="c.color||''">{{ c.value }}</h2></div><div class="stat-icon">{{ c.icon }}</div></div></div></div></div>
+<ul class="nav nav-tabs mb-0"><li class="nav-item"><a class="nav-link" :class="{active:gTab==='devices'}" href="#" @click.prevent="gTab='devices'">👤 成员设备</a></li>
+<li class="nav-item"><a class="nav-link" :class="{active:gTab==='files'}" href="#" @click.prevent="gTab='files'">📁 共享文件</a></li><li class="nav-item"><a class="nav-link" :class="{active:gTab==='p2p'}" href="#" @click.prevent="gTab='p2p'">📊 P2P统计</a></li></ul>
+<div v-if="gTab==='devices'" class="card p-3">
+<div class="d-flex gap-2 mb-2"><input v-model="gDevSearch" class="form-control form-control-sm" style="width:220px" placeholder="搜索 ID / 名称...">
+<select v-model="gDevSort" class="form-select form-select-sm w-auto"><option value="">默认排序</option><option value="up">按当前群组 P2P上传降序</option></select>
+<button class="btn btn-sm btn-outline-secondary" @click="refreshGroup()">刷新</button></div>
+<table class="table table-sm table-hover mb-0"><thead><tr><th>ID</th><th>名称</th><th>当前群组 P2P上传</th><th>状态</th></tr></thead>
+<tbody><tr v-for="d in gDevPaged" :key="d.id"><td class="fw-bold copyable" @click="copyVal(d.id,'身份ID')">{{ d.id }}</td>
+<td class="copyable" @click="copyVal(d.name||'', '名称')">{{ d.name||'未命名' }}</td>
+<td class="copyable" @click="copyVal(fmtBytes(d.uploaded||0), '累计上传')">{{ fmtBytes(d.uploaded||0) }}</td>
+<td><span class="dot" :class="d.online?'dot-on':'dot-off'"></span>{{ d.online?'在线':'离线' }}</td></tr></tbody></table>
+<div v-if="!gDevFiltered.length" class="empty-state small">暂无成员</div>
+<div class="pager"><span>共 {{ gDevSearch? gDevFiltered.length : (groupData.devices_total||0) }} 条</span>
+<button class="btn btn-sm btn-outline-secondary" :disabled="gDevPage<=1" @click="gDevPage--">上一页</button>
+<span>{{ gDevPage }} / {{ gDevTotalPages }}</span>
+<button class="btn btn-sm btn-outline-secondary" :disabled="gDevPage>=gDevTotalPages" @click="gDevPage++">下一页</button></div></div>
+<div v-if="gTab==='files'" class="card p-3">
+<div class="d-flex gap-2 mb-2"><input v-model="gFileSearch" class="form-control form-control-sm" style="width:220px" placeholder="搜索 文件名 / SHA256...">
+<button class="btn btn-sm btn-outline-secondary" @click="refreshGroup()">刷新</button></div>
+<table class="table table-sm table-hover mb-0"><thead><tr><th>文件名</th><th>大小</th><th>块数</th><th>节点数</th><th>P2P上传</th><th>SHA256</th></tr></thead>
+<tbody><tr v-for="f in gFilePaged" :key="f.sha256"><td class="copyable" @click="copyVal(f.name||'', '文件名')">{{ f.name||'-' }}</td>
+<td>{{ fmtBytes(f.size) }}</td><td>{{ f.chunks }}</td><td>{{ f.peers }}</td><td>{{ fmtBytes(f.uploaded) }}</td>
+<td class="mono small copyable" @click="copyVal(f.sha256,'SHA256')">{{ f.sha256.slice(0,16) }}…</td></tr></tbody></table>
+<div v-if="!gFileFiltered.length" class="empty-state small">暂无共享文件</div>
+<div class="pager"><span>共 {{ gFileFiltered.length }} 条</span>
+<button class="btn btn-sm btn-outline-secondary" :disabled="gFilePage<=1" @click="gFilePage--">上一页</button>
+<span>{{ gFilePage }} / {{ gFileTotalPages }}</span>
+<button class="btn btn-sm btn-outline-secondary" :disabled="gFilePage>=gFileTotalPages" @click="gFilePage++">下一页</button></div></div>
+<div v-if="gTab==='p2p'" class="card p-3">
+<div class="d-flex justify-content-between align-items-start mb-3"><div><h5 class="mb-1">P2P统计</h5><div class="text-muted small">仅展示当前群组数据，不含服务器全局统计。</div></div><button class="btn btn-sm btn-outline-secondary" @click="refreshGroup()">刷新</button></div>
+<div class="small text-muted mb-2">群组汇总（来源：groupData.totals）</div>
+<div class="row g-2 mb-3"><div class="col-sm-6 col-lg" v-for="r in gTotalRows" :key="r.label"><div class="group-card p-2"><div class="text-muted small">{{ r.label }}</div><div class="stats-value">{{ r.value }}</div></div></div></div>
+<template v-if="gP2PStats">
+<div class="small text-muted mb-2">群组 P2P 明细（来源：groupData.p2p_stats）</div>
+<div class="row g-2 mb-3"><div class="col-sm-6 col-lg-3" v-for="r in gP2PStatRows" :key="r.label"><div class="group-card p-2"><div class="text-muted small">{{ r.label }}</div><div class="stats-value">{{ r.value }}</div></div></div></div>
+<div v-if="gP2PSamples.length" class="table-responsive"><table class="table table-sm table-hover mb-0"><thead><tr><th>时间</th><th>P2P上传</th><th>P2P下载</th><th>P2P块</th><th>HTTP兜底块</th></tr></thead><tbody><tr v-for="(s,i) in gP2PSamples" :key="i"><td>{{ fmtTime(s.time) }}</td><td>{{ fmtBytes(s.p2p_upload_bytes||0) }}</td><td>{{ fmtBytes(s.p2p_download_bytes||0) }}</td><td>{{ s.p2p_chunks||0 }}</td><td>{{ s.http_chunks||0 }}</td></tr></tbody></table></div>
+<div v-else class="text-muted small">暂无群组 P2P 样本。</div>
+</template>
+<div v-else class="text-muted small">该群组暂无额外 P2P 统计字段。</div>
+</div>
+<div class="text-muted small mt-2">仅展示该群组的成员设备与共享文件（不含 KEY 及其他群组数据），数据每 5 秒自动刷新。<template v-if="groupData.upload_reset_days>0">累计上传每 {{ groupData.upload_reset_days }} 天清零，下次清零：<span class="fw-bold">{{ groupData.upload_next_reset }}</span>。</template><template v-else>累计上传未开启定期清零。</template></div>
+</div>
+
+<!-- ═══════ 管理台（登录后） ═══════ -->
+<div v-else-if="token">
+<nav class="navbar navbar-dark bg-dark px-4 py-2 sticky-top"><span class="navbar-brand fw-bold">P2P 管理台</span>
+<div class="d-flex gap-2 align-items-center"><span class="badge bg-success">{{ ov.online||0 }} 在线</span>
+<span class="badge bg-secondary">{{ ov.total||0 }} 设备</span>
+<button class="btn btn-outline-light btn-sm" @click="darkMode=!darkMode" :title="darkMode?'切换亮色':'切换暗色'">{{ darkMode?'☀️':'🌙' }}</button>
+<button class="btn btn-outline-light btn-sm" @click="paused=!paused" :title="paused?'恢复自动刷新':'暂停自动刷新'">{{ paused?'▶':'⏸' }}</button>
+<button class="btn btn-outline-light btn-sm" @click="refresh()" title="手动刷新">🔄</button>
+<button class="btn btn-outline-light btn-sm" @click="doRestart" :disabled="busy">重启</button>
+<button class="btn btn-outline-warning btn-sm" @click="doLogout">退出</button></div></nav>
+<div v-if="toast" class="copy-toast">{{ toast }}</div>
+<div class="container-fluid px-4 py-3">
+<div class="row g-3 mb-3"><div class="col-md-2" v-for="c in statCards" :key="c.label">
+<div class="card p-3 stat-card"><div class="d-flex justify-content-between"><div><div class="label">{{ c.label }}</div><h2 :class="c.color||''">{{ c.value }}</h2></div><div class="stat-icon">{{ c.icon }}</div></div></div></div></div>
+<ul class="nav nav-tabs mb-0"><li v-for="t in tabList" :key="t.id" class="nav-item">
+<a class="nav-link cursor" :class="{active:tab===t.id}" href="#" @click.prevent="doSwitchTab(t.id)">{{ t.icon }} {{ t.label }}</a></li></ul>
+
+<div v-if="tab==='devices'" class="card p-3">
+<div class="d-flex gap-2 mb-2"><input v-model="devSearch" class="form-control form-control-sm" style="width:220px" placeholder="搜索 ID / 名称 / 地址...">
+<select v-model="devStatus" class="form-select form-select-sm w-auto"><option value="">全部</option><option value="on">在线</option><option value="ban">封禁</option></select>
+<select v-model="devSort" class="form-select form-select-sm w-auto"><option value="">默认排序</option><option value="up">按累计上传降序</option></select>
+<button class="btn btn-sm btn-outline-secondary" @click="refresh">刷新</button>
+<span class="ms-auto text-muted small align-self-center">下次上传清零：<span class="fw-bold">{{ ov.upload_next_reset||'未开启' }}</span></span></div>
+<div v-if="devDetail" class="dev-detail">
+<div class="d-flex justify-content-between align-items-start mb-2">
+<h6 class="fw-bold mb-0">设备详情：<span class="copyable" @click="copyVal(devDetail.id,'身份ID')">{{ devDetail.id }}</span>（{{ devDetail.name||'未命名' }}）</h6>
+<button class="btn btn-sm btn-outline-secondary py-0" @click="devDetail=null">关闭</button></div>
+<div class="row small mb-2"><div class="col">KEY：<span class="mono copyable" @click="copyVal(devDetail.key||'','KEY')">{{ devDetail.key||'-' }}</span></div><div class="col">UDP：<span class="copyable" @click="copyVal(devDetail.addr||'')">{{ devDetail.addr||'-' }}</span></div><div class="col">TCP：<span class="copyable" @click="copyVal(devDetail.tcp_pub||'')">{{ devDetail.tcp_pub||'-' }}</span></div><div class="col">系统：{{ devDetail.os||'-' }} / {{ devDetail.arch||'-' }} {{ devDetail.version||'' }}</div><div class="col">最近活动：{{ fmtTime(devDetail.last_seen) }}</div></div>
+<div class="small mb-2">累计上传：<span class="copyable" @click="copyVal(fmtBytes(devDetail.uploaded||0))">{{ fmtBytes(devDetail.uploaded||0) }}</span></div>
+<div class="small mb-2">NAT：{{ devDetail.nat }}　群组：<span v-for="g in (devDetail.groups||[])" :key="g" class="badge bg-info text-dark badge-sm me-1">{{ g }}</span><span v-if="!(devDetail.groups||[]).length" class="text-muted">无</span></div>
+<div class="small fw-bold mt-2">该设备参与的共享（做种/下载）：</div>
+<div v-if="devShares(devDetail.id).length" class="mb-2"><span v-for="s in devShares(devDetail.id)" :key="s.k" class="badge bg-secondary badge-sm me-1" :title="s.k">{{ s.name }}</span></div>
+<div v-else class="text-muted small mb-2">无</div>
+<div class="small fw-bold">相关事件（最近 {{ devEvents.length }} 条）：</div>
+<div style="max-height:180px;overflow-y:auto"><div v-for="(e,i) in devEvents" :key="i" class="ev-item">
+<span class="ev-time">{{ fmtTime(eventTime(e)) }}</span><span class="ev-kind" :class="'k-'+eventKind(e)">{{ eventKind(e) }}</span><span class="small">{{ eventAction(e) }}</span></div></div>
+</div>
+<table class="table table-hover mb-0"><thead><tr><th>ID</th><th>名称</th><th>NAT</th><th>状态</th><th>群组</th><th>KEY</th><th>累计上传</th><th>UDP</th><th>TCP</th><th>最近</th><th>操作</th></tr></thead>
+<tbody><tr v-for="d in devPaged" :key="d.id" class="dev-row" @click="devDetail=devDetail&&devDetail.id===d.id?null:d">
+<td class="fw-bold copyable" @click.stop="copyVal(d.id,'身份ID')">{{ d.id }}</td>
+<td class="copyable" @click.stop="copyVal(d.name||'', '名称')">{{ d.name }}</td>
+<td class="copyable" @click.stop="copyVal(d.nat||'', 'NAT类型')">{{ shortNat(d.nat) }}</td>
+<td @click.stop><span class="dot" :class="d.online?'dot-on':'dot-off'"></span>{{ d.banned?'封禁':(d.online?'在线':'离线') }}</td>
+<td @click.stop><span v-for="g in (d.groups||[])" :key="g" class="badge bg-info text-dark badge-sm me-1">{{ g }}</span><span v-if="!(d.groups||[]).length" class="text-muted">-</span></td>
+<td class="mono small copyable" @click.stop="copyVal(d.key||'', 'KEY')">{{ d.key||'-' }}</td>
+<td class="copyable" @click.stop="copyVal(fmtBytes(d.uploaded||0), '累计上传')">{{ fmtBytes(d.uploaded||0) }}</td>
+<td class="mono small copyable" @click.stop="copyVal(d.addr||'', 'UDP地址')">{{ d.addr }}</td>
+<td class="mono small copyable" @click.stop="copyVal(d.tcp_pub||'', 'TCP地址')">{{ d.tcp_pub }}</td>
+<td class="small text-muted">{{ fmtTime(d.last_seen) }}</td>
+<td @click.stop><button v-if="!d.banned" class="btn btn-sm btn-outline-warning me-1" @click="doKick(d)">下线</button>
+<button v-if="d.banned" class="btn btn-sm btn-outline-success me-1" @click="doUnban(d)">解封</button>
+<button class="btn btn-sm btn-outline-danger" @click="doDelete(d)">删</button></td></tr></tbody></table>
+<div class="pager"><span>共 {{ devFiltered.length }} 条</span>
+<button class="btn btn-sm btn-outline-secondary" :disabled="devPage<=1" @click="devPage--">上一页</button>
+<span>{{ devPage }} / {{ devTotalPages }}</span>
+<button class="btn btn-sm btn-outline-secondary" :disabled="devPage>=devTotalPages" @click="devPage++">下一页</button>
+<select v-model.number="devPage" class="form-select form-select-sm w-auto"><option v-for="p in devTotalPages" :key="p" :value="p">第 {{ p }} 页</option></select></div>
+<div v-if="!devFiltered.length" class="empty-state"><div class="icon">📡</div>无设备</div></div>
+
+<div v-if="tab==='files'" class="card p-3">
+<div class="d-flex gap-2 mb-2"><input v-model="fileSearch" class="form-control form-control-sm" style="width:240px" placeholder="搜索 文件名 / SHA256 / 群组...">
+<select v-model="fileGroup" class="form-select form-select-sm w-auto"><option value="">全部群组</option><option v-for="g in fileGroups" :key="g" :value="g">{{ g }}</option></select>
+<button class="btn btn-sm btn-outline-danger" @click="doClearSwarm" :disabled="busy||!sharedFiles.length">清空全部</button>
+<button class="btn btn-sm btn-outline-secondary" @click="refresh">刷新</button></div>
+<div v-for="f in filePaged" :key="f.file_key" class="border rounded p-3 mb-2">
+<div class="d-flex justify-content-between align-items-start">
+<div class="d-flex align-items-center gap-2" style="min-width:0">
+<span class="badge bg-info text-dark badge-sm copyable" @click="copyVal(f.group||'', '群组')">{{ f.group||'未分组' }}</span>
+<span class="fw-bold small text-truncate copyable" style="max-width:360px" :title="f.manifest.url||f.manifest.sha256" @click="copyVal(displayName(f), '文件名')">{{ displayName(f) }}</span></div>
+<div class="d-flex gap-2 align-items-center">
+<span class="badge bg-primary badge-sm">{{ f.peers.length }} 节点</span>
+<button class="btn btn-sm btn-outline-danger py-0" @click="doDeleteSwarm(f)" title="删除该登记">删除</button>
+<button class="btn btn-sm btn-outline-secondary py-0" @click="toggleExpand(f.file_key)">{{ expanded[f.file_key]?'收起':'文件块' }}</button></div></div>
+<div class="row small text-muted mt-1">
+<div class="col">大小 {{ fmtBytes(f.manifest.size) }}</div>
+<div class="col">{{ f.total_chunks }} 块 × {{ fmtBytes(f.manifest.chunk_size) }}</div>
+<div class="col">↑{{ fmtBytes(f.total_uploaded) }}</div>
+<div class="col">↓{{ fmtBytes(f.total_downloaded) }}</div>
+<div class="col text-truncate mono copyable" :title="f.manifest.sha256||''" @click="copyVal(f.manifest.sha256||f.file_key, 'SHA256')">SHA256 {{ f.manifest.sha256||'-' }}</div></div>
+<div v-if="f.peers.length" class="mt-2">
+<div v-for="p in f.peers" :key="p.node_id" class="d-flex align-items-center gap-2 mb-1 p-1 bg-light rounded">
+<span class="badge bg-secondary badge-sm copyable" :title="p.addr?('来源 '+p.addr):''" @click="copyVal(p.node_id, '节点ID')">Node {{ p.node_id }}</span>
+<span class="mono text-muted" style="font-size:.7rem;width:120px" :title="p.addr">{{ p.addr||'-' }}</span>
+<div class="progress flex-grow-1" style="height:6px"><div class="progress-bar" :class="bitmapPct(p.bitmap,f.manifest)>=100?'bg-success':'bg-warning'" :style="{width:bitmapPct(p.bitmap,f.manifest)+'%'}"></div></div>
+<span class="small text-muted" style="width:90px">{{ p.chunk_count }}/{{ f.total_chunks }} 块</span>
+<span class="small text-muted" style="width:85px">↑{{ fmtBytes(p.uploaded) }}</span>
+<span class="small text-muted" style="width:85px">↓{{ fmtBytes(p.downloaded) }}</span>
+<span class="small" v-if="p.p2p_chunks>0||p.http_chunks>0" style="width:110px"><span class="badge bg-success badge-sm" title="从 peer（P2P）取到的块数">P2P {{ p.p2p_chunks }}</span> <span class="badge bg-warning text-dark badge-sm" title="从 HTTP 兜底取到的块数">HTTP {{ p.http_chunks }}</span></span>
+<span class="small text-muted" style="width:80px">{{ relTime(p.last_seen) }}</span></div></div>
+<div v-else class="small text-muted mt-1">暂无节点公告（announce）</div>
+<div v-if="expanded[f.file_key]" class="mt-2 border-top pt-2">
+<div class="d-flex align-items-center gap-3 mb-1 small text-muted flex-wrap">
+<span class="fw-bold text-dark">文件块分布（{{ f.total_chunks }} 块）</span>
+<span><span class="chunk-cell" style="background:#e2e8f0"></span> 无节点</span>
+<span><span class="chunk-cell" style="background:#fde047"></span> 1 个</span>
+<span><span class="chunk-cell" style="background:#4ade80"></span> 2 个</span>
+<span><span class="chunk-cell" style="background:#16a34a"></span> ≥3 个</span>
+<span>悬停查看块号</span></div>
+<div class="d-flex flex-wrap" style="max-height:180px;overflow-y:auto">
+<span v-for="(n,i) in chunkHolders(f)" :key="i" class="chunk-cell" :style="{background:cellColor(n)}" :title="'块 '+i+' · '+n+' 个节点持有'"></span></div>
+<div v-if="f.total_chunks>2000" class="small text-warning mt-1">块数过多，仅显示前 2000 块</div></div></div>
+<div class="pager"><span>共 {{ fileFiltered.length }} 个文件</span>
+<button class="btn btn-sm btn-outline-secondary" :disabled="filePage<=1" @click="filePage--">上一页</button>
+<span>{{ filePage }} / {{ fileTotalPages }}</span>
+<button class="btn btn-sm btn-outline-secondary" :disabled="filePage>=fileTotalPages" @click="filePage++">下一页</button></div>
+<div v-if="!fileFiltered.length" class="empty-state"><div class="icon">📁</div>暂无共享文件</div></div>
+
+<div v-if="tab==='p2p'" class="card p-3">
+<div class="d-flex justify-content-between align-items-start mb-3"><div><h5 class="mb-1">P2P统计</h5><div class="text-muted small">统计范围：服务器启动以来截至当前</div></div><button class="btn btn-sm btn-outline-secondary" @click="refresh">刷新</button></div>
+<div class="row g-2 mb-3"><div class="col-sm-6 col-lg-3"><div class="group-card p-2"><div class="text-muted small">启动时间</div><div class="small fw-bold">{{ fmtTime(p2pStats.started_at)||'-' }}</div></div></div><div class="col-sm-6 col-lg-3"><div class="group-card p-2"><div class="text-muted small">当前运行时间</div><div class="stats-value">{{ fmtUptime(p2pUptimeSec) }}</div><div class="text-muted small">{{ p2pUptimeSec }} 秒</div></div></div><div class="col-sm-6 col-lg-3"><div class="group-card p-2"><div class="text-muted small">生成时间</div><div class="small fw-bold">{{ fmtTime(p2pStats.generated_at)||'-' }}</div></div></div><div class="col-sm-6 col-lg-3"><div class="group-card p-2"><div class="text-muted small">运行实例</div><div class="mono">{{ p2pStats.run_id||'-' }}</div></div></div></div>
+<div class="row g-3 mb-3"><div class="col-md-4" v-for="c in p2pCounterCards" :key="c.label"><div class="group-card p-3"><h6 class="mb-2">{{ c.label }}</h6><div class="d-flex justify-content-between small"><span>尝试</span><strong>{{ c.counter.attempts||0 }}</strong></div><div class="d-flex justify-content-between small"><span>成功</span><strong class="text-success">{{ c.counter.success||0 }}</strong></div><div class="d-flex justify-content-between small"><span>失败</span><strong class="text-danger">{{ c.counter.failure||0 }}</strong></div><div class="d-flex justify-content-between small"><span>超时</span><strong class="text-warning">{{ c.counter.timeout||0 }}</strong></div><div class="d-flex justify-content-between small border-top mt-1 pt-1"><span>成功率</span><strong>{{ fmtRate(c.counter.success_rate) }}</strong></div></div></div></div>
+<div class="row g-3 mb-3"><div class="col-md-6"><div class="group-card p-3"><h6 class="mb-2">连接承载与回退</h6><div class="d-flex justify-content-between py-1 border-bottom"><span>UDP 会话成功</span><strong>{{ p2pStats.udp_session_success||0 }}</strong></div><div class="d-flex justify-content-between py-1 border-bottom"><span>TCP 会话成功</span><strong>{{ p2pStats.tcp_session_success||0 }}</strong></div><div class="d-flex justify-content-between py-1 border-bottom"><span>fallback 尝试</span><strong>{{ p2pStats.fallback_attempts!==undefined?p2pStats.fallback_attempts:((p2pStats.fallback||{}).attempts||0) }}</strong></div><div class="d-flex justify-content-between py-1"><span>fallback 成功</span><strong>{{ p2pStats.fallback_success!==undefined?p2pStats.fallback_success:((p2pStats.fallback||{}).success||0) }}</strong></div></div></div><div class="col-md-6"><div class="group-card p-3"><h6 class="mb-2">P2P / HTTP 数据</h6><div class="d-flex justify-content-between py-1 border-bottom"><span>P2P 块</span><strong>{{ p2pStats.p2p_chunks||0 }}</strong></div><div class="d-flex justify-content-between py-1 border-bottom"><span>HTTP 兜底块</span><strong>{{ p2pStats.http_chunks||0 }}</strong></div><div class="d-flex justify-content-between py-1 border-bottom"><span>P2P 上传字节</span><strong>{{ fmtBytes(p2pStats.p2p_upload_bytes||0) }}</strong></div><div class="d-flex justify-content-between py-1 border-bottom"><span>P2P 下载字节</span><strong>{{ fmtBytes(p2pStats.p2p_download_bytes||0) }}</strong></div><div class="d-flex justify-content-between py-1 border-bottom"><span>当前登记上传字节</span><strong>{{ fmtBytes(p2pStats.current_upload_bytes||0) }}</strong></div><div class="d-flex justify-content-between py-1 border-bottom"><span>当前登记下载字节（含HTTP）</span><strong>{{ fmtBytes(p2pStats.current_download_bytes||0) }}</strong></div></div></div></div>
+<div class="row g-3 mb-3"><div class="col-md-6"><div class="group-card p-3"><h6 class="mb-2">当前活跃资源</h6><div class="d-flex justify-content-between py-1 border-bottom"><span>活跃文件</span><strong>{{ p2pStats.active_files||0 }}</strong></div><div class="d-flex justify-content-between py-1"><span>活跃节点</span><strong>{{ p2pStats.active_peers||0 }}</strong></div></div></div><div class="col-md-6"><div class="group-card p-3"><h6 class="mb-2">采样</h6><div class="d-flex justify-content-between py-1 border-bottom"><span>样本数</span><strong>{{ p2pSamples.length }}</strong></div><div class="d-flex justify-content-between py-1"><span>指标采样</span><strong>{{ p2pStats.metrics_enabled?'开启':'关闭' }}</strong></div></div></div></div>
+<div class="table-responsive"><table class="table table-sm table-hover mb-0"><thead><tr><th>样本时间</th><th>UDP 尝试/成功</th><th>TCP 尝试/成功</th><th>会话成功</th><th>P2P 上传</th><th>P2P 下载</th></tr></thead><tbody><tr v-for="(s,i) in p2pSamples" :key="i"><td>{{ fmtTime(s.time) }}</td><td>{{ s.udp_attempts||0 }} / {{ s.udp_success||0 }}</td><td>{{ s.tcp_attempts||0 }} / {{ s.tcp_success||0 }}</td><td>{{ s.session_success||0 }}</td><td>{{ fmtBytes(s.p2p_upload_bytes||0) }}</td><td>{{ fmtBytes(s.p2p_download_bytes||0) }}</td></tr></tbody></table></div><div v-if="!p2pSamples.length" class="empty-state small">暂无样本</div></div>
+
+<div v-if="tab==='metrics'" class="row">
+<div class="col-md-6 mb-3"><div class="card p-3"><h6>在线 / 注册设备</h6><div class="chart-wrap"><canvas id="chartOnline" width="500" height="200" @mousemove="chartHover($event,'chartOnline')" @mouseleave="chartLeave('chartOnline')"></canvas></div></div></div>
+<div class="col-md-6 mb-3"><div class="card p-3"><h6>累计连接</h6><div class="chart-wrap"><canvas id="chartConn" width="500" height="200" @mousemove="chartHover($event,'chartConn')" @mouseleave="chartLeave('chartConn')"></canvas></div></div></div>
+<div class="col-md-6 mb-3"><div class="card p-3"><h6>P2P 流量速率（MB/分钟）</h6><div class="chart-wrap"><canvas id="chartSwarm" width="500" height="200" @mousemove="chartHover($event,'chartSwarm')" @mouseleave="chartLeave('chartSwarm')"></canvas></div></div></div>
+<div class="col-md-6 mb-3"><div class="card p-3"><h6>服务器</h6>
+<div class="d-flex justify-content-between py-1 border-bottom"><span>UDP 端口</span><span class="fw-bold">{{ ov.port }}</span></div>
+<div class="d-flex justify-content-between py-1 border-bottom"><span>TCP 观测</span><span>{{ ov.tcp_observe?'✅':'❌' }}</span></div>
+<div class="d-flex justify-content-between py-1 border-bottom"><span>第二 IP</span><span>{{ ov.ip2||'未配置' }}</span></div>
+<div class="d-flex justify-content-between py-1 border-bottom"><span>Go 版本</span><span class="mono">{{ ov.go_version||'-' }}</span></div>
+<div class="d-flex justify-content-between py-1 border-bottom"><span>内存占用</span><span>{{ ov.mem_mb?ov.mem_mb.toFixed(1)+' MB':'-' }}</span></div>
+<div class="d-flex justify-content-between py-1 border-bottom"><span>协程数</span><span>{{ ov.goroutines||'-' }}</span></div>
+<div class="d-flex justify-content-between py-1"><span>工作目录</span><span class="mono text-truncate" style="max-width:220px" :title="ov.workdir">{{ ov.workdir||'-' }}</span></div></div></div></div>
+
+<div v-if="tab==='events'" class="card p-3">
+<div class="d-flex gap-2 mb-2 flex-wrap"><input v-model="evSearch" class="form-control form-control-sm" style="width:240px" placeholder="搜索事件（关键词 / 设备 ID）...">
+<select v-model="evFilter" class="form-select form-select-sm w-auto"><option value="">全部类型</option><option v-for="k in evKinds" :key="k" :value="k">{{ k }}</option></select><select v-model="evStatus" class="form-select form-select-sm w-auto"><option value="">全部结果</option><option v-for="s in evStatuses" :key="s" :value="s">{{ eventStatusLabel(s) }}</option></select>
+<button class="btn btn-sm btn-outline-secondary" @click="refresh">刷新</button></div>
+<div class="table-responsive" style="max-height:500px;overflow-y:auto"><table class="table table-sm table-hover mb-0 event-table"><thead><tr><th>时间</th><th>类型</th><th>主体/对端</th><th>动作原文</th><th>结果</th><th>承载</th><th>地址</th><th>群组</th></tr></thead><tbody><template v-for="(e,i) in evPaged" :key="eventKey(e,i)"><tr class="event-row" @click="toggleEventExpand(eventKey(e,i))"><td class="ev-time">{{ fmtTime(eventTime(e)) }}</td><td><span class="ev-kind" :class="'k-'+eventKind(e)">{{ eventKind(e) }}</span></td><td class="small">{{ eventParty(e) }}</td><td class="small" style="max-width:300px;white-space:normal">{{ eventAction(e) }}</td><td><span class="ev-kind" :class="eventStatusClass(e)">{{ eventStatusLabel(eventStatus(e)) }}</span></td><td>{{ eventTransport(e) }}</td><td class="mono small">{{ eventAddress(e) }}</td><td>{{ eventGroup(e) }}</td></tr><tr v-if="expandedEvents[eventKey(e,i)]"><td colspan="8"><div class="event-detail"><div class="fw-bold mb-1">结构化详情</div>{{ eventDetail(e) }}</div></td></tr></template></tbody></table></div>
+<div class="pager"><span>共 {{ evFiltered.length }} 条</span>
+<button class="btn btn-sm btn-outline-secondary" :disabled="evPage<=1" @click="evPage--">上一页</button>
+<span>{{ evPage }} / {{ evTotalPages }}</span>
+<button class="btn btn-sm btn-outline-secondary" :disabled="evPage>=evTotalPages" @click="evPage++">下一页</button></div>
+<div v-if="!evFiltered.length" class="empty-state"><div class="icon">📝</div>暂无事件</div></div>
+
+<div v-if="tab==='config'" class="card p-3">
+<div class="d-flex justify-content-between align-items-start mb-3"><div><h5 class="mb-0">服务器配置</h5><div class="text-muted small">保存后需重启生效；除 config.json 外服务器零落盘，设备/事件/指标/swarm 全在内存，重启即重置。</div></div><button class="btn btn-primary" @click="doSaveConfig" :disabled="busy">{{ busy?'保存中…':'保存配置' }}</button></div>
+<div class="row g-4">
+<div class="col-lg-6">
+<div class="config-section"><h6>网络</h6>
+<div class="row g-2">
+<div class="col-sm-6"><label class="form-label">UDP 端口</label><input v-model.number="cfg.port" type="number" class="form-control form-control-sm"></div>
+<div class="col-sm-6"><label class="form-label">TCP 观测</label><div class="form-check form-switch mt-2"><input v-model="cfg.tcp_observe" type="checkbox" class="form-check-input"></div></div>
+</div>
+<div class="mb-2"><label class="form-label">第二 IP</label><input v-model="cfg.ip2" class="form-control form-control-sm" placeholder="可选">
+<div class="form-text text-muted">用于 NAT 类型细分检测（区分全锥/受限锥）：填另一台有公网 IP 的机器地址；只有单个公网 IP 时留空即可，此时 NAT 检测结果会显示“无法细分”。</div></div></div>
+<div class="config-section"><h6>Web</h6>
+<div class="row g-2">
+<div class="col-sm-6"><label class="form-label">Web 端口</label><input v-model.number="cfg.web_port" type="number" class="form-control form-control-sm"></div>
+<div class="col-sm-6"><label class="form-label">密码（留空不变）</label><input v-model="cfg.admin_password" type="password" class="form-control form-control-sm"></div>
+</div></div>
+<div class="config-section"><h6>版本控制</h6>
+<div class="mb-2"><label class="form-label">客户端最低版本号</label><input v-model.number="cfg.min_api_version" type="number" min="1" class="form-control form-control-sm"></div>
+<div class="mb-2"><label class="form-label">低版本拒绝提示信息</label><input v-model="cfg.min_ver_msg" class="form-control form-control-sm"></div>
+<div class="form-text text-muted">客户端注册时上报协议版本号，低于最低版本号将收到此提示信息并拒绝接入。</div></div>
+<div class="config-section"><h6>Swarm</h6>
+<div class="mb-2"><label class="form-label">群组密钥白名单</label><input v-model="swarmKeysStr" class="form-control form-control-sm" placeholder="留空即可；填写后仅列出的群组可用 tracker"></div>
+<div class="form-text text-muted">客户端的群组密钥即“分组”：同组成员才能互相打洞与拉块，不同组互不干扰。此白名单是服务器层面的准入开关：留空 = 任何群组都可用 tracker 登记/查询（群组鉴权由客户端完成）；填写后，不在名单内的群组将无法登记与被查询（等于从服务器层面隐藏）。</div></div>
+</div>
+<div class="col-lg-6">
+<div class="config-section"><h6>上传统计</h6>
+<div class="mb-2"><label class="form-label">累计上传定期清零</label><div class="form-check form-switch">
+<input type="checkbox" class="form-check-input" :checked="(cfg.upload_reset_days||0)>0" @change="$event=>cfg.upload_reset_days=$event.target.checked?(cfg.upload_reset_days||1):0"></div></div>
+<div class="mb-2" v-if="(cfg.upload_reset_days||0)>0"><label class="form-label">清零周期（天）</label><input v-model.number="cfg.upload_reset_days" type="number" min="1" max="3650" class="form-control form-control-sm">
+<div class="form-text text-muted">从设置生效时开始统计，每满 N 天后的 0 点自动清零（不足一天按次日 0 点）。设备管理页与群组查询页会显示下次清零时间。</div></div>
+<div class="mb-2"><label class="form-label">同 IP 互传计入累计上传</label><div class="form-check form-switch"><input v-model="cfg.credit_same_ip" type="checkbox" class="form-check-input"></div></div>
+<div class="form-text text-muted">关闭（默认）时，同一公网 IP 的设备之间互传不计入做种方的累计上传，防止刷量；开启则全部计入。</div></div>
+<div class="config-section"><h6>信令安全</h6>
+<div class="mb-2"><label class="form-label">防篡改（信令 HMAC 信封）</label><div class="form-check form-switch"><input v-model="cfg.sig_secure" type="checkbox" class="form-check-input"></div></div>
+<div class="mb-2"><label class="form-label">防重放（时间窗 + nonce 去重）</label><div class="form-check form-switch"><input v-model="cfg.sig_replay" type="checkbox" class="form-check-input"></div></div>
+<div class="mb-2"><label class="form-label">防重放时间窗（分钟）</label><input v-model.number="cfg.sig_replay_min" type="number" min="1" class="form-control form-control-sm"></div>
+<div class="mb-2"><label class="form-label">API 密钥（自动协商，无需下发）</label><input v-model="cfg.api_secret" class="form-control form-control-sm mono" placeholder="开启任一安全开关后自动生成">
+<div class="form-text text-muted">两个开关可独立开启或全部关闭。密钥全程自动协商：开启任一开关后自动生成密钥，客户端启动时从 /api/security 自动获取并自适应，轮换密钥即时生效，对用户和开发者无感。防重放依赖信封，任一开关开启客户端即自动携带信封。保存后重启生效。</div></div>
+<div class="config-section"><h6>其他</h6>
+<div class="row g-2">
+<div class="col-sm-6"><label class="form-label">设备上限（0 = 不限）</label><input v-model.number="cfg.max_devices" type="number" class="form-control form-control-sm"></div>
+<div class="col-sm-6"><label class="form-label">事件保留条数</label><input v-model.number="cfg.event_max" type="number" class="form-control form-control-sm"></div>
+<div class="col-sm-6"><label class="form-label">指标采样</label><div class="form-check form-switch mt-2"><input v-model="cfg.metrics_enabled" type="checkbox" class="form-check-input"></div></div>
+<div class="col-sm-6"><label class="form-label">指标保留条数（每分钟一条）</label><input v-model.number="cfg.metrics_max" type="number" class="form-control form-control-sm"></div>
+</div></div>
+</div>
+	</div>
+	</div>
+	<div class="d-flex justify-content-end mt-3"><button class="btn btn-primary" @click="doSaveConfig" :disabled="busy">{{ busy?'保存中…':'保存配置' }}</button></div>
+	</div>
+	</div>
+	</div>
+
+<!-- ═══════ 登录页（无 token 时） ═══════ -->
+<div v-else class="login-bg d-flex align-items-center justify-content-center">
+<div class="card p-4" style="width:340px">
+<div class="text-center mb-3"><div style="font-size:2.2rem">🔐</div><h5 class="fw-bold mb-0">P2P 管理台</h5></div>
+<div class="mb-2"><label class="form-label">管理密码</label>
+<input v-model="password" type="password" class="form-control" placeholder="请输入管理密码" @keyup.enter="login" :disabled="busy"></div>
+<div v-if="loginErr" class="alert alert-danger py-2 small mb-2">{{ loginErr }}</div>
+<button class="btn btn-primary w-100" @click="login" :disabled="busy||!password">{{ busy?'登录中…':'登 录' }}</button>
+</div></div>
+<script src="/assets/vue.js"></script>
+<script>
+const {createApp,ref,computed,onMounted,watch}=Vue;
+createApp({setup(){
+const token=ref(localStorage.getItem('p2p_token')||'');
+const password=ref('');const loginErr=ref('');const busy=ref(false);
+const tab=ref('devices');const ov=ref({});const devices=ref([]);const events=ref([]);
+const sharedFiles=ref([]);const cfg=ref({});const connTotal=ref(0);const swarmUpload=ref(0);const p2pStats=ref({});const p2pClock=ref(0);let p2pClockTimer=null;
+const p2pUptimeSec=computed(()=>Math.max(0,Number(p2pStats.value.uptime_sec||0)+p2pClock.value));
+const samples=ref([]);const p2pSamples=computed(()=>p2pStats.value.samples||[]);const devSearch=ref('');const devStatus=ref('');const devSort=ref('');const evFilter=ref('');const evStatus=ref('');const evSearch=ref('');const fileSearch=ref('');
+const swarmKeysStr=ref('');const fileGroup=ref('');const expanded=ref({});const expandedEvents=ref({});const devDetail=ref(null);
+const darkMode=ref(localStorage.getItem('p2p_dark')==='1');const paused=ref(false);
+// 分页状态（每页 100）
+const devPage=ref(1),filePage=ref(1),evPage=ref(1);
+const PAGE=100;
+const groupQuery=ref(new URLSearchParams(location.search).get('qz')||'');
+const groupData=ref({devices:[],files:[],devices_total:0,devices_total_pages:1,totals:{}});
+const gTab=ref('devices');const gDevPage=ref(1),gFilePage=ref(1),gDevSearch=ref(''),gFileSearch=ref('');const gDevSort=ref('');
+const toast=ref('');let toastTimer=null;
+const copyVal=(v,label)=>{if(v===undefined||v===null||String(v)==='')return;navigator.clipboard&&navigator.clipboard.writeText(String(v)).catch(()=>{});toast.value=(label?label+' 已复制':'已复制');if(toastTimer)clearTimeout(toastTimer);toastTimer=setTimeout(()=>{toast.value=''},3000)};
+const evKinds=computed(()=>{const known=['register','login','connect','keyfail','manage','system'];for(const e of events.value){const k=eventTextValue(e&&e.kind||e&&e.type);if(k&&!known.includes(k))known.push(k)}return known});
+const evStatuses=['success','failure','timeout','pending','unknown'];
+const tabList=[{id:'devices',icon:'\u{1F4E1}',label:'设备管理'},{id:'files',icon:'\u{1F4C1}',label:'文件共享'},{id:'p2p',icon:'\u{1F4CA}',label:'P2P统计'},{id:'events',icon:'\u{1F4DD}',label:'事件'},{id:'metrics',icon:'\u{1F4CA}',label:'监控'},{id:'config',icon:'\u2699',label:'配置'}];
+const api=(p,o={})=>fetch(p,{...o,headers:{'Content-Type':'application/json','X-Auth-Token':token.value,...(o.headers||{})}}).then(async r=>{if(r.status===401){token.value='';localStorage.removeItem('p2p_token');throw new Error('unauth')}return r.json()});
+const refresh=async()=>{try{
+  const results=await Promise.all([
+    api('/api/overview'),api('/api/devices'),api('/api/events'),api('/api/metrics'),api('/api/p2p-stats').catch(()=>({})),
+    api('/api/swarm/files').catch(()=>[]),api('/api/config')
+  ]);
+  ov.value=results[0];devices.value=results[1];events.value=results[2];
+  samples.value=results[3].samples||[];connTotal.value=results[3].conn_total||0;
+  p2pStats.value=results[4]||{};
+  p2pClock.value=0;
+  sharedFiles.value=results[5];
+  let up=0;for(const f of sharedFiles.value){for(const p of(f.peers||[])){up+=(p.uploaded||0)}}swarmUpload.value=up;
+  if(!Object.keys(cfg.value).length){cfg.value=results[6];swarmKeysStr.value=(cfg.value.swarm_group_keys||[]).join(',');cfg.value.admin_password=''}
+  if(devDetail.value){const cur=devices.value.find(d=>d.id===devDetail.value.id);devDetail.value=cur||null}
+  if(tab.value==='metrics')drawCharts();
+}catch(e){}};
+const login=async()=>{loginErr.value='';busy.value=true;try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:password.value})});if(r.ok){const j=await r.json();token.value=j.token;localStorage.setItem('p2p_token',j.token);refresh()}else{const j=await r.json().catch(()=>({}));loginErr.value=j.error||'密码错误'}}catch(e){loginErr.value='网络错误'}busy.value=false};
+const doLogout=()=>{token.value='';localStorage.removeItem('p2p_token')};
+const doRestart=async()=>{if(!confirm('确认重启？'))return;busy.value=true;await api('/api/restart',{method:'POST'}).catch(()=>{});setTimeout(()=>{busy.value=false;doLogout()},2000)};
+const doSaveConfig=async()=>{busy.value=true;cfg.value.swarm_group_keys=swarmKeysStr.value.split(',').map(s=>s.trim()).filter(s=>s);try{await api('/api/config/save',{method:'POST',body:JSON.stringify(cfg.value)});alert('已保存，重启生效')}catch(e){alert('失败')}busy.value=false};
+const doKick=async d=>{await api('/api/device/kick',{method:'POST',body:JSON.stringify({id:d.id})});refresh()};
+const doUnban=async d=>{await api('/api/device/unban',{method:'POST',body:JSON.stringify({id:d.id})});refresh()};
+const doDelete=async d=>{if(!confirm('删除设备 '+d.id+'？'))return;await api('/api/device/delete',{method:'POST',body:JSON.stringify({id:d.id})});refresh()};
+const doDeleteSwarm=async f=>{if(!confirm('删除 swarm 登记 '+(f.manifest.name||f.file_key.slice(0,16))+'？删除后该文件的下载者将回退 HTTP 源。'))return;await api('/api/swarm/delete',{method:'POST',body:JSON.stringify({file_key:f.file_key})}).catch(e=>{});refresh()};
+const doClearSwarm=async()=>{if(!confirm('清空全部 swarm 登记？所有共享文件的下载者将回退各自的 HTTP 源。'))return;await api('/api/swarm/clear',{method:'POST'}).catch(e=>{});refresh()};
+const doSwitchTab=t=>{tab.value=t;refresh();if(t==='metrics')setTimeout(drawCharts,200)};
+const toggleExpand=k=>{expanded.value[k]=!expanded.value[k]};
+const devShares=id=>{const out=[];for(const f of sharedFiles.value){for(const p of(f.peers||[])){if(p.node_id===id){out.push({k:f.file_key,name:displayName(f)+'（'+p.chunk_count+'/'+f.total_chunks+' 块）'})}}}
+  const seen=new Set();return out.filter(x=>!seen.has(x.k)&&seen.add(x.k))};
+const devEvents=computed(()=>{if(!devDetail.value)return[];const id=Number(devDetail.value.id);return events.value.filter(e=>Number(e.actor_id)===id||Number(e.target_id)===id||((!e.actor_id&&!e.target_id)&&eventAction(e).match(new RegExp('(?:ID|设备)\\s*[=:]?\\s*'+id+'(?:\\D|$)','i')))).slice(0,100)});
+const statCards=computed(()=>[{label:'注册设备',value:ov.value.total||0,icon:'\u{1F4E1}'},{label:'在线',value:ov.value.online||0,icon:'\u{1F7E2}',color:'text-success'},{label:'累计连接',value:connTotal.value,icon:'\u{1F517}'},{label:'共享文件',value:sharedFiles.value.length,icon:'\u{1F4C1}'},{label:'P2P上传',value:fmtBytes(swarmUpload.value),icon:'\u{1F4E4}'},{label:'运行时长',value:fmtUptime(ov.value.uptime_sec),icon:'\u23F1'}]);
+const p2pCounterCards=computed(()=>[{label:'UDP',counter:p2pStats.value.udp||{}},{label:'TCP',counter:p2pStats.value.tcp||{}},{label:'会话',counter:p2pStats.value.session||{}}]);
+const p2pFallback=computed(()=>p2pStats.value.fallback||{});
+const p2pHTTPBytes=computed(()=>p2pStats.value.http_bytes||{});
+const p2pValue=(keys,def=0)=>{for(const k of keys){if(p2pStats.value[k]!==undefined&&p2pStats.value[k]!==null)return p2pStats.value[k]}return def};
+const fmtRate=n=>n===undefined||n===null||n===''?'-':Number(n).toFixed(1)+'%';
+const fmtOptionalBytes=n=>n===undefined||n===null||n===''?'-':fmtBytes(n);
+const groupStatValue=(s,keys,def=0)=>{for(const k of keys){if(s&&s[k]!==undefined&&s[k]!==null)return s[k]}return def};
+const gTotalRows=computed(()=>[{label:'成员设备',value:gTotals.value.members||0},{label:'在线成员',value:gTotals.value.online||0},{label:'共享文件',value:gTotals.value.files||0},{label:'P2P上传',value:fmtBytes((gP2PStats.value||{}).p2p_upload_bytes||0)},{label:'P2P下载',value:fmtBytes((gP2PStats.value||{}).p2p_download_bytes||0)}]);
+const gP2PStats=computed(()=>{const s=groupData.value.p2p_stats;return s&&typeof s==='object'?s:null});
+const gP2PStatRows=computed(()=>{const s=gP2PStats.value||{};return[{label:'P2P块',value:groupStatValue(s,['p2p_chunks','chunks'])},{label:'HTTP兜底块',value:groupStatValue(s,['http_chunks','fallback_chunks'])},{label:'P2P上传',value:fmtBytes(groupStatValue(s,['p2p_upload_bytes','uploaded']))},{label:'P2P下载',value:fmtBytes(groupStatValue(s,['p2p_download_bytes','downloaded']))},{label:'活跃文件',value:groupStatValue(s,['active_files','files'])},{label:'活跃节点',value:groupStatValue(s,['active_peers','peers'])}]});
+const gP2PSamples=computed(()=>Array.isArray(gP2PStats.value&&gP2PStats.value.samples)?gP2PStats.value.samples:[]);
+const filteredDevices=computed(()=>{let l=devices.value;if(devSearch.value){const q=devSearch.value.toLowerCase();l=l.filter(d=>String(d.id).includes(q)||(d.name||'').toLowerCase().includes(q)||(d.addr||'').includes(q))}if(devStatus.value==='on')l=l.filter(d=>d.online);if(devStatus.value==='ban')l=l.filter(d=>d.banned);if(devSort.value==='up')l=[...l].sort((a,b)=>(b.uploaded||0)-(a.uploaded||0));return l});
+const eventValue=(e,keys,def='')=>{for(const k of keys){if(e&&e[k]!==undefined&&e[k]!==null&&e[k]!=='')return e[k]}return def};
+const eventTextValue=v=>{if(v===undefined||v===null||v==='')return'';if(typeof v==='object')return v.name||v.id||v.address||v.addr||JSON.stringify(v);return String(v)};
+const eventTime=e=>eventValue(e,['time','timestamp','created_at'],'');
+const eventKind=e=>eventTextValue(eventValue(e,['kind','type'],'system'));
+const eventAction=e=>eventTextValue(eventValue(e,['action','text','message','operation'],'-'));
+const eventParty=e=>{const idValue=(id,name)=>{if(id===undefined||id===null||id==='')return name||'';return name?name+' ('+id+')':String(id)};const subject=idValue(eventValue(e,['actor_id','source_id','subject_id'],''),eventValue(e,['actor_name','source_name','subject_name'],''));const peer=idValue(eventValue(e,['target_id','remote_id','peer_id'],''),eventValue(e,['target_name','remote_name','peer_name'],''));if(subject||peer)return peer&&peer!==subject?(subject||'-')+' / '+peer:(subject||peer);const text=eventAction(e);const ids=[...text.matchAll(/(?:ID|设备)\s*[=:]?\s*(\d+)/gi)].map(m=>m[1]);return ids.length?ids.join(' / '):'-'};
+const eventStatus=e=>{let s=eventValue(e,['status','result','outcome'],'');if(typeof s==='object')s=eventValue(s,['status','result','outcome'],'');s=String(s||'').toLowerCase();if(['ok','success','succeeded','成功','done','accepted','registered','online','authorized','completed','ack','received'].includes(s))return'success';if(['fail','failed','failure','error','错误','失败','rejected','denied'].includes(s))return'failure';if(['timeout','timed_out','超时'].includes(s))return'timeout';if(['pending','处理中','进行中'].includes(s))return'pending';const k=eventKind(e),text=eventAction(e);if(k==='keyfail'||/失败|错误/.test(text))return'failure';if(/超时|timeout/i.test(text))return'timeout';return'unknown'};
+const eventStatusLabel=s=>({success:'成功',failure:'失败',timeout:'超时',pending:'处理中',unknown:'未知'})[s]||s||'未知';
+const eventStatusClass=e=>'status-'+eventStatus(e);
+const eventTransport=e=>eventTextValue(eventValue(e,['transport','carrier','protocol','承载'],''))||((/UDP/i.test(eventAction(e)))?'UDP':(/TCP/i.test(eventAction(e))?'TCP':'-'));
+const eventAddress=e=>{const actor=eventTextValue(eventValue(e,['actor_addr','source_addr'],''));const target=eventTextValue(eventValue(e,['target_addr','remote_addr','remote_address'],''));if(actor&&target&&actor!==target)return actor+' / '+target;return actor||target||eventTextValue(eventValue(e,['addr','address','地址'],''))||((eventAction(e).match(/(?:来自|from)\s+([^\s，,]+)/i)||[])[1]||'-')};
+const eventGroup=e=>eventTextValue(eventValue(e,['group','group_name','群组'],'-'));
+const eventKey=(e,i)=>String(eventTime(e)||'')+'-'+i;
+const eventDetail=e=>{const detail=eventValue(e,['details','detail','data','meta'],'');if(detail!==''&&detail!==null)return typeof detail==='string'?detail:JSON.stringify(detail,null,2);return JSON.stringify(e,null,2)};
+const toggleEventExpand=k=>{expandedEvents.value[k]=!expandedEvents.value[k]};
+const devTotalPages=computed(()=>Math.max(1,Math.ceil(filteredDevices.value.length/PAGE)));
+const devPaged=computed(()=>{if(devPage.value>devTotalPages.value)devPage.value=devTotalPages.value;return filteredDevices.value.slice((devPage.value-1)*PAGE,devPage.value*PAGE)});
+const filteredEvents=computed(()=>{let l=events.value;if(evFilter.value)l=l.filter(e=>eventKind(e)===evFilter.value);if(evStatus.value)l=l.filter(e=>eventStatus(e)===evStatus.value);if(evSearch.value){const q=evSearch.value.toLowerCase();l=l.filter(e=>[eventAction(e),eventKind(e),eventParty(e),eventTransport(e),eventAddress(e),eventGroup(e)].join(' ').toLowerCase().includes(q))}return l});
+const evTotalPages=computed(()=>Math.max(1,Math.ceil(filteredEvents.value.length/PAGE)));
+const evPaged=computed(()=>{if(evPage.value>evTotalPages.value)evPage.value=evTotalPages.value;return filteredEvents.value.slice((evPage.value-1)*PAGE,evPage.value*PAGE)});
+const fileFiltered=computed(()=>{let l=sharedFiles.value;if(fileGroup.value)l=l.filter(f=>(f.group||'未分组')===fileGroup.value);if(fileSearch.value){const q=fileSearch.value.toLowerCase();l=l.filter(f=>(f.manifest.name||'').toLowerCase().includes(q)||displayName(f).toLowerCase().includes(q)||(f.manifest.sha256||'').includes(q)||(f.manifest.url||'').toLowerCase().includes(q))}return l});
+const fileTotalPages=computed(()=>Math.max(1,Math.ceil(fileFiltered.value.length/PAGE)));
+const filePaged=computed(()=>{if(filePage.value>fileTotalPages.value)filePage.value=fileTotalPages.value;return fileFiltered.value.slice((filePage.value-1)*PAGE,filePage.value*PAGE)});
+const fileGroups=computed(()=>{const s=new Set();for(const f of sharedFiles.value)s.add(f.group||'未分组');return[...s]});
+[devSearch,devStatus,devSort].forEach(w=>watch(w,()=>devPage.value=1));
+[evSearch,evFilter,evStatus].forEach(w=>watch(w,()=>evPage.value=1));
+[fileSearch,fileGroup].forEach(w=>watch(w,()=>filePage.value=1));
+// ── 群组查询视图 ──
+const gTotals=computed(()=>groupData.value.totals||{});
+const gStatCards=computed(()=>[{label:'成员设备',value:gTotals.value.members||0,icon:'\u{1F4E1}'},{label:'在线成员',value:gTotals.value.online||0,icon:'\u{1F7E2}',color:'text-success'},{label:'共享文件',value:gTotals.value.files||0,icon:'\u{1F4C1}'},{label:'P2P上传',value:fmtBytes((gP2PStats.value||{}).p2p_upload_bytes||0),icon:'\u{1F4E4}'},{label:'P2P下载',value:fmtBytes((gP2PStats.value||{}).p2p_download_bytes||0),icon:'\u{1F4E5}'}]);
+const gDevFiltered=computed(()=>{let l=groupData.value.devices||[];if(gDevSearch.value){const q=gDevSearch.value.toLowerCase();l=l.filter(d=>String(d.id).includes(q)||(d.name||'').toLowerCase().includes(q))}return l});
+const gDevFiltered2=computed(()=>{const l=gDevFiltered.value;if(gDevSort.value==='up')return [...l].sort((a,b)=>(b.uploaded||0)-(a.uploaded||0));return l});
+const gDevTotalPages=computed(()=>Math.max(1,gDevSearch.value?Math.ceil(gDevFiltered2.value.length/PAGE):(groupData.value.devices_total_pages||1)));
+const gDevPaged=computed(()=>{if(gDevPage.value>gDevTotalPages.value)gDevPage.value=gDevTotalPages.value;return gDevFiltered2.value.slice((gDevPage.value-1)*PAGE,gDevPage.value*PAGE)});
+const gFileFiltered=computed(()=>{let l=groupData.value.files||[];if(gFileSearch.value){const q=gFileSearch.value.toLowerCase();l=l.filter(f=>(f.name||'').toLowerCase().includes(q)||f.sha256.includes(q))}return l});
+const gFileTotalPages=computed(()=>Math.max(1,Math.ceil(gFileFiltered.value.length/PAGE)));
+const gFilePaged=computed(()=>{if(gFilePage.value>gFileTotalPages.value)gFilePage.value=gFileTotalPages.value;return gFileFiltered.value.slice((gFilePage.value-1)*PAGE,gFilePage.value*PAGE)});
+const refreshGroup=async()=>{try{const sort=gDevSort.value==='up'?'&sort=uploaded_desc':'';const r=await fetch('/api/group?qz='+encodeURIComponent(groupQuery.value)+'&size=100&page='+(gDevPage.value||1)+sort);if(!r.ok)throw new Error('group query failed');groupData.value=await r.json()}catch(e){groupData.value={devices:[],files:[],devices_total:0,devices_total_pages:1,totals:{},p2p_stats:{}}}};
+[gDevSearch,gFileSearch,gDevSort].forEach(w=>watch(w,()=>{gDevPage.value=1;gFilePage.value=1}));
+watch(gDevPage,v=>{if(!gDevSearch.value&&groupQuery.value)refreshGroup()}); // 服务端分页：翻页重新拉取
+// ── 通用工具 ──
+const fmtTime=t=>{if(!t)return'';const c=String(t).replace(/(\.\d{3})\d+/,'$1');return c.replace('T',' ').slice(0,19)};
+const fmtBytes=n=>{if(!n||n<=0)return'0 B';const u=['B','KB','MB','GB','TB'];let i=0,v=n;while(v>=1024&&i<u.length-1){v/=1024;i++}return v.toFixed(1)+' '+u[i]};
+const fmtUptime=s=>{if(!s)return'-';const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return(h?h+'h ':'')+m+'m'};
+const relTime=t=>{if(!t)return'-';const c=String(t).replace(/(\.\d{3})\d+/,'$1');const ms=Date.now()-new Date(c).getTime();const s=Math.max(0,ms/1000);if(s<60)return Math.round(s)+'s前';if(s<3600)return Math.round(s/60)+'m前';return Math.round(s/3600)+'h前'};
+const shortNat=n=>(n||'').replace('NAT','').replace(/\(.*\)/,'').trim();
+const fileName=u=>{if(!u)return'-';let p=String(u).split(/[?#]/)[0];const parts=p.split(/[\\/]/);return parts[parts.length-1]||p};
+const displayName=f=>{if(f.manifest.name)return f.manifest.name;if(f.manifest.url)return fileName(f.manifest.url);return (f.manifest.sha256||f.file_key||'').slice(0,12)+'…'};
+const bitCount=b=>{b=b64Bytes(b);if(!b)return 0;let n=0;for(let i=0;i<b.length;i++){let x=b[i];while(x){x&=x-1;n++}}return n};
+const b64Bytes=b=>{if(!b)return null;if(Array.isArray(b))return b;if(typeof b!=='string')return null;try{const bin=atob(b);const a=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)a[i]=bin.charCodeAt(i);return a}catch(e){return null}};
+const bitmapPct=(b,m)=>{const t=totalChunks(m);if(!b||!t)return 0;return Math.min(100,Math.round(bitCount(b)*100/t))};
+const totalChunks=m=>m?(m.chunk_hashes?m.chunk_hashes.length:(m.chunk_size>0?Math.ceil(m.size/m.chunk_size):0)):0;
+const chunkHolders=f=>{const t=Math.min(f.total_chunks||0,2000);const arr=new Array(t).fill(0);for(const p of(f.peers||[])){const b=b64Bytes(p.bitmap);if(!b)continue;for(let i=0;i<t;i++){if((b[i>>3]>>(i&7))&1)arr[i]++}}return arr};
+const cellColor=n=>n<=0?'#e2e8f0':(n===1?'#fde047':(n===2?'#4ade80':'#16a34a'));
+const chartStore={};
+const drawChart=(id,series)=>{const cv=document.getElementById(id);if(!cv)return;const ctx=cv.getContext('2d');ctx.clearRect(0,0,cv.width,cv.height);
+  const colors=['#0d6efd','#22c55e'];const all=series.flatMap(s=>s.data);
+  if(!all.length){ctx.fillStyle='#999';ctx.font='12px sans-serif';ctx.fillText('暂无数据',60,cv.height/2);chartStore[id]={series};return}
+  const max=Math.max(3,...all.filter(v=>isFinite(v)));const W=cv.width,H=cv.height;
+  const px=i=>50+i*(W-70)/Math.max(1,(series[0].data.length||1)-1);const py=v=>H-35-v*(H-55)/max;
+  ctx.strokeStyle='#eee';for(let g=0;g<=max;g+=Math.max(1,Math.ceil(max/5))){ctx.beginPath();ctx.moveTo(50,py(g));ctx.lineTo(W-20,py(g));ctx.stroke();ctx.fillStyle='#999';ctx.font='10px sans-serif';ctx.fillText(String(Math.round(g*100)/100),8,py(g)+4)}
+  series.forEach((s,si)=>{const c=colors[si%colors.length];ctx.strokeStyle=c;ctx.lineWidth=2;ctx.beginPath();s.data.forEach((v,i)=>i?ctx.lineTo(px(i),py(v)):ctx.moveTo(px(i),py(v)));ctx.stroke();ctx.fillStyle=c;s.data.forEach((v,i)=>{ctx.beginPath();ctx.arc(px(i),py(v),2.5,0,Math.PI*2);ctx.fill()})});
+  series.forEach((s,si)=>{ctx.fillStyle=colors[si%colors.length];ctx.fillRect(W-150,10+si*14,10,3);ctx.fillStyle='#666';ctx.fillText(s.name,W-136,15+si*14)});
+  chartStore[id]={series,px,py};if(chartStore[id].hover)drawHover(id)};
+const drawHover=id=>{const st=chartStore[id];if(!st||!st.hover||!st.series.length||!st.px)return;const cv=document.getElementById(id);if(!cv)return;drawChart(id,st.series);const ctx=cv.getContext('2d');const x=st.px(st.hover.i);ctx.strokeStyle='#94a3b8';ctx.setLineDash([4,3]);ctx.beginPath();ctx.moveTo(x,10);ctx.lineTo(x,cv.height-30);ctx.stroke();ctx.setLineDash([]);ctx.font='11px monospace';let ty=40;st.series.forEach((s,si)=>{const v=s.data[st.hover.i];if(v===undefined)return;const c=['#0d6efd','#22c55e'][si%2];ctx.fillStyle=c;ctx.fillText(s.name+': '+v,Math.min(x+6,cv.width-150),ty);ty+=14})};
+const chartHover=(ev,id)=>{const st=chartStore[id];if(!st||!st.series.length)return;const cv=document.getElementById(id);const rect=cv.getBoundingClientRect();const x=(ev.clientX-rect.left)*(cv.width/rect.width);const n=st.series[0].data.length;const i=Math.max(0,Math.min(n-1,Math.round((x-50)/((cv.width-70)/Math.max(1,n-1)))));st.hover={i};drawHover(id)};
+const chartLeave=id=>{const st=chartStore[id];if(st&&st.series){st.hover=null;drawChart(id,st.series)}};
+const swarmSeries=()=>{const s=samples.value;if(s.length<2)return[{name:'上传',data:[]},{name:'下载',data:[]}];
+  const rate=(key,i)=>Math.max(0,(s[i][key]-s[i-1][key])/60/1024/1024);
+  return[{name:'上传 MB/min',data:s.map((v,i)=>i?Math.round(rate('swarm_up',i)*100)/100:0)},{name:'下载 MB/min',data:s.map((v,i)=>i?Math.round(rate('swarm_down',i)*100)/100:0)}]};
+const drawCharts=()=>{drawChart('chartOnline',[{name:'在线',data:samples.value.map(s=>s.online)},{name:'注册',data:samples.value.map(s=>s.registered)}]);drawChart('chartConn',[{name:'累计连接',data:samples.value.map(s=>s.conn_total)}]);drawChart('chartSwarm',swarmSeries())};
+onMounted(async()=>{document.body.classList.toggle('dark',darkMode.value);
+p2pClockTimer=setInterval(()=>{if(p2pStats.value.started_at)p2pClock.value++},1000);
+if(groupQuery.value){await refreshGroup();setInterval(refreshGroup,5000);return}
+if(token.value)await refresh();setInterval(()=>{if(token.value&&!paused.value)refresh()},5000)});
+watch(tab,v=>{if(v==='metrics')setTimeout(drawCharts,200)});
+watch(darkMode,v=>{localStorage.setItem('p2p_dark',v?'1':'0');document.body.classList.toggle('dark',v)});
+return{token,password,loginErr,busy,tab,tabList,ov,devices,events,sharedFiles,cfg,connTotal,swarmUpload,samples,devSearch,devStatus,evFilter,evStatus,evSearch,fileSearch,fileGroup,swarmKeysStr,expanded,expandedEvents,devDetail,darkMode,paused,p2pUptimeSec,devPage,filePage,evPage,devTotalPages,fileTotalPages,evTotalPages,devSort,groupQuery,groupData,gTab,gDevPage,gFilePage,gDevSearch,gFileSearch,gDevSort,gTotals,gStatCards,gTotalRows,gP2PStats,gP2PStatRows,gP2PSamples,gDevFiltered,gDevTotalPages,gDevPaged,gFileFiltered,gFileTotalPages,gFilePaged,toast,copyVal,evKinds,evStatuses,p2pStats,p2pSamples,p2pCounterCards,p2pFallback,p2pHTTPBytes,login,doLogout,doRestart,doSaveConfig,doKick,doUnban,doDelete,doDeleteSwarm,doClearSwarm,doSwitchTab,toggleExpand,toggleEventExpand,devShares,devEvents,refresh,statCards,filteredDevices,devPaged,filteredEvents,evPaged,devFiltered:filteredDevices,evFiltered:filteredEvents,fileFiltered,filePaged,fileGroups,drawCharts,chartHover,chartLeave,refreshGroup,fmtTime,fmtBytes,fmtOptionalBytes,fmtRate,fmtUptime,relTime,shortNat,fileName,displayName,bitmapPct,chunkHolders,cellColor,eventTime,eventKind,eventAction,eventParty,eventStatus,eventStatusLabel,eventStatusClass,eventTransport,eventAddress,eventGroup,eventKey,eventDetail};
+}}).mount('#app');
+</script></div></body></html>

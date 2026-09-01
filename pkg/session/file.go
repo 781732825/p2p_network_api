@@ -1,0 +1,478 @@
+package session
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"p2p/pkg/rudp"
+	"p2p/pkg/wire"
+)
+
+// 文件通道协议：发送方写 [CtrlFileHeader 帧][原始文件字节流][FIN]。
+// 接收方读文件头后回 RESUME_AT（断点偏移），流式接收、实时哈希，完成后回 FILE_RESULT。
+// .p2ppart 与 .p2ppart.meta 共同支撑断点续传。
+
+const (
+	fileChunkSize  = 256 << 10
+	fileMetaSuffix = ".p2ppart.meta"
+	filePartSuffix = ".p2ppart"
+)
+
+type fileHeader struct {
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+type fileMeta struct {
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+type progState struct {
+	last      time.Time
+	lastBytes int64
+}
+
+// ---------- 发送方 ----------
+
+// SendFile 发送文件（异步）。返回通道号（即文件 ID）。
+// 进度经 OnFileProgress，结果经 OnFileDone 回调。
+// 立即返回通道号：整文件哈希/头部/断点协商全部在后台进行
+// （此前大文件哈希会同步阻塞调用方数十秒）；打开/校验类错误同样经
+// OnFileDone(失败) 回调而非返回值。
+func (s *Session) SendFile(path string) (uint16, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return 0, err
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		return 0, err
+	}
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		f.Close()
+		return 0, errors.New("p2p: not a regular file")
+	}
+	ch := s.allocChannel()
+	conn := s.getConn(ch)
+	if conn == nil {
+		f.Close()
+		return 0, errors.New("p2p: session closed")
+	}
+	go s.sendFileSession(ch, conn, f, abs, st)
+	return ch, nil
+}
+
+// sendFileSession 发送前置阶段（哈希 → header → 断点协商）+ 发送循环，独立协程执行。
+func (s *Session) sendFileSession(ch uint16, conn *rudp.Conn, f *os.File, abs string, st os.FileInfo) {
+	name := filepath.Base(abs)
+	prepFail := func(msg string) {
+		conn.Close()
+		s.fmu.Lock()
+		delete(s.sendFiles, ch)
+		s.fmu.Unlock()
+		if cb := s.getFileDone(); cb != nil {
+			res := FileResult{FileID: ch, Name: name, OK: false, Err: msg}
+			s.dispatch(func() { cb(res) })
+		}
+	}
+	s.logf("计算文件 SHA-256: %s (%d 字节)", name, st.Size())
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		prepFail("hash: " + err.Error())
+		return
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		prepFail("seek: " + err.Error())
+		return
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+
+	// 先注册断点等待再发 header：否则接收方的 CtrlResumeAt 可能先于注册
+	// 到达被丢弃，发送方按 offset=0 重发而接收方已 Seek——数据整体错位
+	var offset int64
+	rch := make(chan int64, 1)
+	s.fmu.Lock()
+	s.resumeCh[ch] = rch
+	s.fmu.Unlock()
+	defer func() {
+		s.fmu.Lock()
+		delete(s.resumeCh, ch)
+		s.fmu.Unlock()
+	}()
+
+	hdr := fileHeader{Name: name, Size: st.Size(), SHA256: sum}
+	hb, _ := json.Marshal(&hdr)
+	if _, err := conn.Write(marshalCtrl(&FrameCtrl{Type: CtrlFileHeader, Payload: hb})); err != nil {
+		prepFail("send header: " + err.Error())
+		return
+	}
+
+	// 等接收方决定断点（默认 0）
+	select {
+	case offset = <-rch:
+	case <-time.After(3 * time.Second):
+	case <-s.closed:
+		prepFail("session closed")
+		return
+	}
+	s.fmu.Lock()
+	delete(s.resumeCh, ch)
+	s.fmu.Unlock()
+	if offset < 0 || offset > st.Size() {
+		offset = 0
+	}
+	if offset > 0 {
+		s.logf("文件 %s 断点续传: 从 %d/%d 字节继续", hdr.Name, offset, st.Size())
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		prepFail("seek: " + err.Error())
+		return
+	}
+
+	sf := &fileSend{id: ch, name: hdr.Name, path: abs, size: st.Size(), sent: offset, prog: progState{last: time.Now()}}
+	s.fmu.Lock()
+	s.sendFiles[ch] = sf
+	s.fmu.Unlock()
+
+	s.sendFileLoop(sf, conn, f, sum)
+}
+
+type fileSend struct {
+	id   uint16
+	name string
+	path string // 本地完整路径（自动续传用）
+	size int64
+	sent int64
+	done bool
+	prog progState
+}
+
+func (s *Session) sendFileLoop(sf *fileSend, conn *rudp.Conn, f *os.File, sum string) {
+	defer f.Close()
+	finish := func(ok bool, msg string) {
+		s.fmu.Lock()
+		sf.done = ok // 仅成功才算完成；中断的留在 UnfinishedFiles 里供自动续传
+		s.fmu.Unlock()
+		if cb := s.getFileDone(); cb != nil {
+			res := FileResult{FileID: sf.id, Name: sf.name, OK: ok, Err: msg}
+			s.dispatch(func() { cb(res) })
+		}
+	}
+	buf := make([]byte, fileChunkSize)
+	for {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			// 发送前限速等待（令牌桶按配额放行，形成节流）
+			if s.p.RateLimit != nil {
+				s.p.RateLimit(true, n)
+			}
+			// Write 在发送窗口满时阻塞，形成对磁盘/对端的自然背压
+			if _, err := conn.Write(buf[:n]); err != nil {
+				finish(false, "send interrupted: "+err.Error())
+				return
+			}
+			sf.sent += int64(n)
+			s.progress(&sf.prog, sf.id, sf.name, sf.sent, sf.size)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			finish(false, "read file: "+rerr.Error())
+			return
+		}
+	}
+	conn.CloseWrite()
+	// 等待接收方校验结果（按大小伸缩：5 分钟基础 + 每 GB 2 分钟，
+	// 覆盖大文件接收端的写盘与整包哈希耗时）
+	wait := 5*time.Minute + time.Duration(sf.size/(512<<20))*(2*time.Minute)
+	rres := make(chan FileResult, 1)
+	s.fmu.Lock()
+	s.pendingResult[sf.id] = rres
+	s.fmu.Unlock()
+	select {
+	case res := <-rres:
+		finish(res.OK, res.Err)
+	case <-time.After(wait):
+		finish(false, "timeout waiting receiver result")
+	case <-s.closed:
+		finish(false, "session closed")
+	}
+}
+
+// ---------- 接收方 ----------
+
+func (s *Session) ensureFileReader(ch uint16) {
+	s.fmu.Lock()
+	if s.finished[ch] {
+		// 该通道已结束（成功或失败）：FIN 重传不再重新起读协程，
+		// 否则立即 EOF 又派发一次"失败"回调
+		s.fmu.Unlock()
+		return
+	}
+	busy := s.readers[ch]
+	s.readers[ch] = true
+	s.fmu.Unlock()
+	if busy {
+		return
+	}
+	go s.readFile(ch)
+}
+
+type fileRecv struct {
+	id   uint16
+	name string
+	size int64
+	done int64
+	prog progState
+}
+
+func (s *Session) readFile(ch uint16) {
+	rf := &fileRecv{id: ch}
+	conn := s.lookupConn(ch)
+	if conn == nil {
+		return
+	}
+	fail := func(msg string) {
+		s.fmu.Lock()
+		delete(s.readers, ch)
+		s.finished[ch] = true
+		s.fmu.Unlock()
+		s.logf("文件接收失败: %s", msg)
+		if cb := s.getFileDone(); cb != nil {
+			res := FileResult{FileID: ch, Name: rf.name, OK: false, Err: msg}
+			s.dispatch(func() { cb(res) })
+		}
+	}
+	head, err := readCtrlFrame(conn)
+	if err != nil || head.Type != CtrlFileHeader {
+		fail("bad file header")
+		return
+	}
+	var hdr fileHeader
+	if err := json.Unmarshal(head.Payload, &hdr); err != nil || hdr.Size < 0 {
+		fail("bad file header json")
+		return
+	}
+	rf.name, rf.size = sanitizeName(hdr.Name), hdr.Size
+
+	// 接收确认钩子（未注册 = 自动接收）
+	if s.getFileRequest() != nil {
+		req := FileRequest{FileID: ch, Name: rf.name, Size: hdr.Size}
+		allow := true
+		done := make(chan bool, 1)
+		s.dispatch(func() { done <- s.getFileRequest()(req) })
+		select {
+		case allow = <-done:
+		case <-time.After(30 * time.Second):
+		}
+		if !allow {
+			res := wire.NewBuf(16).U16(ch).U8(0).Str("rejected by receiver").Bytes()
+			select {
+			case s.ctrlSend <- marshalCtrl(&FrameCtrl{Type: CtrlFileResult, Payload: res}):
+			default:
+			}
+			fail("文件被接收方拒绝")
+			return
+		}
+	}
+
+	if s.p.DownloadDir == "" {
+		fail("download dir not configured")
+		return
+	}
+	if err := os.MkdirAll(s.p.DownloadDir, 0o755); err != nil {
+		fail("mkdir: " + err.Error())
+		return
+	}
+	final := availablePath(s.p.DownloadDir, rf.name)
+	partial := final + filePartSuffix
+	metaPath := final + fileMetaSuffix
+
+	// 断点判断
+	var offset int64
+	if fi, err := os.Stat(partial); err == nil {
+		if m, err := readMeta(metaPath); err == nil && m.SHA256 == hdr.SHA256 && m.Size == hdr.Size && fi.Size() <= hdr.Size {
+			offset = fi.Size()
+		} else if os.Remove(partial) != nil {
+			_ = os.Remove(metaPath)
+		}
+	}
+	pfRaw, err := os.OpenFile(partial, os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		fail("open partial: " + err.Error())
+		return
+	}
+	pf := bufio.NewWriterSize(pfRaw, fileChunkSize)
+	writeMeta(metaPath, fileMeta{SHA256: hdr.SHA256, Size: hdr.Size})
+
+	// 回复断点（经独立控制写协程，避免阻塞读取）
+	rp := wire.NewBuf(12).U16(ch).U64(uint64(offset)).Bytes()
+	select {
+	case s.ctrlSend <- marshalCtrl(&FrameCtrl{Type: CtrlResumeAt, Payload: rp}):
+	default:
+	}
+	if _, err := pfRaw.Seek(offset, io.SeekStart); err != nil {
+		pfRaw.Close()
+		fail("seek: " + err.Error())
+		return
+	}
+
+	// 续传时把已有前缀纳入哈希
+	hash := sha256.New()
+	if offset > 0 {
+		if rd, err := os.Open(partial); err == nil {
+			_, _ = io.CopyN(hash, rd, offset)
+			rd.Close()
+		}
+	}
+	rf.done = offset
+	s.logf("接收文件: %s (%d 字节, 断点 %d)", rf.name, rf.size, offset)
+
+	buf := make([]byte, fileChunkSize)
+	var lastFlush int64
+	for rf.done < rf.size {
+		want := int64(len(buf))
+		if remain := rf.size - rf.done; remain < want {
+			want = remain
+		}
+		n, rerr := conn.Read(buf[:want])
+		if n > 0 {
+			// 接收方向限速（令牌桶节流）
+			if s.p.RateLimit != nil {
+				s.p.RateLimit(false, n)
+			}
+			if _, werr := pf.Write(buf[:n]); werr != nil {
+				pf.Flush()
+				pfRaw.Close()
+				fail("write disk: " + werr.Error())
+				return
+			}
+			if rf.done-fileChunkSize >= lastFlush+fileChunkSize {
+				pf.Flush()
+				lastFlush = rf.done
+			}
+			hash.Write(buf[:n])
+			rf.done += int64(n)
+			s.progress(&rf.prog, ch, rf.name, rf.done, rf.size)
+		}
+		if rerr != nil {
+			pf.Flush()
+			pfRaw.Close()
+			// 保留 partial + meta，等待续传
+			fail("connection lost at " + fmt.Sprint(rf.done) + "/" + fmt.Sprint(rf.size) + " (partial kept, resumable)")
+			return
+		}
+	}
+	if err := pf.Flush(); err != nil {
+		pfRaw.Close()
+		fail("flush: " + err.Error() + " (partial kept)")
+		return
+	}
+	if err := pfRaw.Close(); err != nil {
+		fail("close: " + err.Error() + " (partial kept)")
+		return
+	}
+	if hex.EncodeToString(hash.Sum(nil)) != hdr.SHA256 {
+		fail("sha256 mismatch (partial kept)")
+		return
+	}
+	if err := os.Rename(partial, final); err != nil {
+		fail("rename: " + err.Error())
+		return
+	}
+	os.Remove(metaPath)
+	s.fmu.Lock()
+	delete(s.readers, ch)
+	s.finished[ch] = true // 防 FIN 重传再次触发回调
+	s.fmu.Unlock()
+	s.logf("文件接收完成: %s (%d 字节, SHA-256 校验通过)", rf.name, rf.size)
+	res := wire.NewBuf(16).U16(ch).U8(1).Str("").Bytes()
+	select {
+	case s.ctrlSend <- marshalCtrl(&FrameCtrl{Type: CtrlFileResult, Payload: res}):
+	default:
+	}
+	if cb := s.getFileDone(); cb != nil {
+		res := FileResult{FileID: ch, Name: rf.name, OK: true}
+		s.dispatch(func() { cb(res) })
+	}
+}
+
+// ---------- 进度 ----------
+
+func (s *Session) progress(st *progState, ch uint16, name string, done, total int64) {
+	cb := s.getFileProgress()
+	if cb == nil {
+		return
+	}
+	now := time.Now()
+	if total > 0 && done < total && now.Sub(st.last) < 300*time.Millisecond {
+		return
+	}
+	speed := float64(0)
+	if !st.last.IsZero() {
+		dt := now.Sub(st.last).Seconds()
+		if dt > 0 {
+			speed = float64(done-st.lastBytes) / dt
+		}
+	}
+	st.last, st.lastBytes = now, done
+	fp := FileProgress{FileID: ch, Name: name, Done: done, Total: total, Speed: speed}
+	s.dispatch(func() { cb(fp) })
+}
+
+// ---------- 工具 ----------
+
+// availablePath 目标文件已存在时自动改名（name → "name (1).ext"），防误覆盖。
+func availablePath(dir, name string) string {
+	final := filepath.Join(dir, name)
+	if _, err := os.Stat(final); err != nil {
+		return final
+	}
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 1; i < 1000; i++ {
+		alt := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
+		if _, err := os.Stat(alt); err != nil {
+			return alt
+		}
+	}
+	// 极端情况（同名已存在 1000 个）：时间戳后缀兜底，绝不覆盖既有文件
+	return filepath.Join(dir, fmt.Sprintf("%s (%s)%s", stem, time.Now().Format("150405"), ext))
+}
+
+func sanitizeName(name string) string {
+	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, "..") {
+		name = "unnamed.bin"
+	}
+	return name
+}
+
+func readMeta(path string) (fileMeta, error) {
+	var m fileMeta
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return m, err
+	}
+	err = json.Unmarshal(data, &m)
+	return m, err
+}
+
+func writeMeta(path string, m fileMeta) {
+	data, _ := json.Marshal(&m)
+	os.WriteFile(path, data, 0o644)
+}

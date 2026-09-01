@@ -1,0 +1,50 @@
+# Binaries
+*.exe
+*.dll
+*.so
+*.dylib
+p2pserver
+p2pnode
+p2pserver.exe
+p2pnode.exe
+*.test
+
+# Output directories
+dist/
+bin/
+
+# Build artifacts
+*.tmp
+*.tmp-*.exe
+*.out
+*.generated.h
+p2p-server.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Go
+vendor/
+
+# Scratch / internal
+tmp_*/
+_obj/
+.zcode/
+p2p-server.log
+hostB.c
+
+# 易语言示例 build artifacts (keep source only)
+易语言示例/*.dll
+易语言示例/*.exe
+易语言示例/downloads/
+易语言示例/*.txt
+__pycache__/
+*.pyc

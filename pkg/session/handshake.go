@@ -1,0 +1,297 @@
+package session
+
+import (
+	"encoding/binary"
+	"errors"
+	"net"
+	"sync"
+	"time"
+
+	"p2p/pkg/endpoint"
+	"p2p/pkg/secure"
+	"p2p/pkg/wire"
+)
+
+// ---------- 握手事件分发 ----------
+
+type hsEvent struct {
+	Type byte
+	Body []byte
+	Addr net.Addr
+	Tr   endpoint.PacketTransport // 事件来源通路（nil = 默认 UDP 端点）
+}
+
+// HSHub 把 endpoint 上的握手包分发给进行中的握手任务。
+type HSHub struct {
+	mu        sync.Mutex
+	next      int64
+	listeners map[int64]chan hsEvent
+}
+
+func NewHSHub() *HSHub {
+	return &HSHub{listeners: make(map[int64]chan hsEvent)}
+}
+
+// Bind 把 hub 挂到默认端点（UDP）的握手分发。
+func (h *HSHub) Bind(tr endpoint.PacketTransport) {
+	tr.SetHSHandler(h.Dispatch)
+}
+
+func (h *HSHub) Dispatch(typ byte, body []byte, addr net.Addr) {
+	h.dispatch(nil, typ, body, addr)
+}
+
+// DispatchT 分发来自指定通路（如 TCP 流端点）的握手事件。
+func (h *HSHub) DispatchT(tr endpoint.PacketTransport, typ byte, body []byte, addr net.Addr) {
+	h.dispatch(tr, typ, body, addr)
+}
+
+func (h *HSHub) dispatch(tr endpoint.PacketTransport, typ byte, body []byte, addr net.Addr) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, ch := range h.listeners {
+		select {
+		case ch <- hsEvent{Type: typ, Body: body, Addr: addr, Tr: tr}:
+		default:
+		}
+	}
+}
+
+func (h *HSHub) Listen() (int64, chan hsEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	id := h.next
+	h.next++
+	ch := make(chan hsEvent, 16)
+	h.listeners[id] = ch
+	return id, ch
+}
+
+func (h *HSHub) Unlisten(id int64) {
+	h.mu.Lock()
+	delete(h.listeners, id)
+	h.mu.Unlock()
+}
+
+// ---------- 发起方握手 ----------
+
+// Initiate 发起方：打洞确认后调用，完成加密握手并返回会话。
+// key 为对端 KEY（与应答端一致）。
+func Initiate(hub *HSHub, tr endpoint.PacketTransport, remote net.Addr, key string, p Params) (*Session, error) {
+	return initiateWithHSKey(hub, tr, remote, secure.HandshakeKey(key), p)
+}
+
+// InitiateWithChallenge 使用服务器连接 challenge 派生本次握手密钥。
+func InitiateWithChallenge(hub *HSHub, tr endpoint.PacketTransport, remote net.Addr, key string, challenge []byte, p Params) (*Session, error) {
+	return initiateWithHSKey(hub, tr, remote, secure.HandshakeKeyForChallenge(key, challenge), p)
+}
+
+func initiateWithHSKey(hub *HSHub, tr endpoint.PacketTransport, remote net.Addr, hsKey []byte, p Params) (*Session, error) {
+	h1, priv, err := secure.NewHS1(hsKey)
+	if err != nil {
+		return nil, err
+	}
+	listenID, hsCh := hub.Listen()
+	defer hub.Unlisten(listenID)
+
+	pkt := hsPacket(wire.TypeHS1, secure.MarshalHS1(h1))
+	deadline := time.Now().Add(HandshakeTimeout)
+	var h2 *secure.HS2
+	for time.Now().Before(deadline) {
+		tr.WriteTo(pkt, remote)
+		select {
+		case ev := <-hsCh:
+			if ev.Type == wire.TypeHS2 && matchHS(ev, tr, remote) {
+				if h2, err = secure.UnmarshalHS2(ev.Body); err == nil {
+					goto gotHS2
+				}
+				// 畸形 HS2（扫描/损坏包）：静默忽略继续等待真实应答，
+				// 此前直接 return —— 握手窗口内收到一个坏包即握手失败
+			}
+		case <-time.After(time.Second):
+		}
+	}
+	return nil, errors.New("p2p: 握手超时（未收到 HS2，请检查 KEY 是否正确）")
+gotHS2:
+	_, kI2R, kR2I, err := secure.FinishHS2(hsKey, h1, h2, priv)
+	if err != nil {
+		return nil, err
+	}
+	sessID := beUint32(secure.RandomBytes(4))
+	kSend, err := secure.NewCipher(kI2R, 1)
+	if err != nil {
+		return nil, err
+	}
+	kRecv, err := secure.NewCipher(kR2I, 2)
+	if err != nil {
+		return nil, err
+	}
+	s := newSession(sessID, true, tr, remote, kSend, kRecv, p)
+
+	// HS3（加密确认 + 会话 ID），重试直至收到 HS4
+	confirm := make([]byte, 4+3)
+	copy(confirm, sessID4(sessID))
+	copy(confirm[4:], "HS3")
+	deadline = time.Now().Add(HandshakeTimeout)
+	for time.Now().Before(deadline) {
+		s.sendEncrypted(wire.TypeHS3, confirm)
+		select {
+		case ev := <-hsCh:
+			if ev.Type != wire.TypeHS4 || !matchHS(ev, tr, remote) {
+				continue
+			}
+			confirmedID, ok := decryptHSConfirmation(kRecv, ev.Body, "HS4")
+			if ok && confirmedID == sessID {
+				tr.AddSink(sessID, s)
+				return s, nil
+			}
+
+		case <-time.After(time.Second):
+		}
+	}
+	s.shutdown(errors.New("p2p: 握手超时（未收到 HS4）"))
+	return nil, errors.New("p2p: 握手超时（未收到 HS4）")
+}
+
+// ---------- 应答方握手 ----------
+
+// Respond 应答方：收到合法 HS1 后调用，完成握手并返回会话。
+func Respond(hub *HSHub, tr endpoint.PacketTransport, h1body []byte, from net.Addr, key string, p Params) (*Session, error) {
+	return respondWithHSKey(hub, tr, h1body, from, secure.HandshakeKey(key), p)
+}
+
+// RespondWithChallenge 使用服务器连接 challenge 派生本次握手密钥。
+func RespondWithChallenge(hub *HSHub, tr endpoint.PacketTransport, h1body []byte, from net.Addr, key string, challenge []byte, p Params) (*Session, error) {
+	return respondWithHSKey(hub, tr, h1body, from, secure.HandshakeKeyForChallenge(key, challenge), p)
+}
+
+func respondWithHSKey(hub *HSHub, tr endpoint.PacketTransport, h1body []byte, from net.Addr, hsKey []byte, p Params) (*Session, error) {
+	h1, err := secure.UnmarshalHS1(h1body)
+	if err != nil {
+		return nil, err
+	}
+	h2, shared, err := secure.RespondHS2(hsKey, h1, h1.Tag)
+	if err != nil {
+		return nil, err
+	}
+	kI2R, kR2I := secure.FinishHS1(shared, h1.Nonce, h2.Nonce)
+	kSend, err := secure.NewCipher(kR2I, 2)
+	if err != nil {
+		return nil, err
+	}
+	kRecv, err := secure.NewCipher(kI2R, 1)
+	if err != nil {
+		return nil, err
+	}
+
+	listenID, hsCh := hub.Listen()
+	defer hub.Unlisten(listenID)
+	pkt := hsPacket(wire.TypeHS2, secure.MarshalHS2(h2))
+	var s *Session
+	deadline := time.Now().Add(HandshakeTimeout)
+	resend := time.NewTicker(time.Second)
+	defer resend.Stop()
+	for time.Now().Before(deadline) {
+		tr.WriteTo(pkt, from)
+	drain:
+		for {
+			select {
+			case ev := <-hsCh:
+				hsDebugf("responder: hub event typ=%d", ev.Type)
+				if ev.Type != wire.TypeHS3 || !matchHS(ev, tr, from) {
+					continue drain // 丢弃陈旧事件
+				}
+				sessID, ok := decryptHSConfirmation(kRecv, ev.Body, "HS3")
+				if !ok {
+					continue drain
+				}
+				s = newSession(sessID, false, tr, from, kSend, kRecv, p)
+
+				hello := make([]byte, 4+3)
+				copy(hello, sessID4(sessID))
+				copy(hello[4:], "HS4")
+				tr.AddSink(sessID, s)
+				// 先立即发送一枚 HS4，让发起端尽快进入数据阶段；
+				// 后续有限重传在后台进行，避免阻塞应答端的会话回调注册。
+				s.sendEncrypted(wire.TypeHS4, hello)
+				go func() {
+					for i := 0; i < 3; i++ {
+						t := time.NewTimer(200 * time.Millisecond)
+						select {
+						case <-s.Done():
+							t.Stop()
+							return
+						case <-t.C:
+							s.sendEncrypted(wire.TypeHS4, hello)
+						}
+					}
+				}()
+				return s, nil
+			case <-resend.C:
+				break drain // 到点重发 HS2
+			}
+		}
+	}
+	if s != nil {
+		s.shutdown(errors.New("p2p: 握手中止"))
+	}
+	return nil, errors.New("p2p: 握手超时（未收到 HS3）")
+}
+
+// matchHS 握手事件来源匹配：流通路按传输身份；UDP 按来源地址。
+func matchHS(ev hsEvent, tr endpoint.PacketTransport, remote net.Addr) bool {
+	if ev.Tr != nil {
+		return tr != nil && ev.Tr == tr
+	}
+	return ev.Addr.String() == remote.String()
+}
+
+const encryptedHSPlaintextSize = 4 + 3
+
+// decryptHSConfirmation 解密并校验 HS3/HS4 确认明文。
+// 外层会话 ID 使用小端，确认明文中的 v1 会话 ID 使用大端；两者
+// 表示的数值必须一致，不能仅凭标记字符串接受确认包。
+func decryptHSConfirmation(cipher *secure.Cipher, body []byte, marker string) (uint32, bool) {
+	if len(body) < 12 {
+		return 0, false
+	}
+	outerID := binary.LittleEndian.Uint32(body[:4])
+	ctr, ct, err := parseEncrypted(body)
+	if err != nil {
+		return 0, false
+	}
+	pt, err := cipher.Open(ctr, ct, body[:12])
+	if err != nil || len(pt) != encryptedHSPlaintextSize || string(pt[4:]) != marker {
+		return 0, false
+	}
+	innerID := beUint32(pt[:4])
+	if innerID != outerID {
+		return 0, false
+	}
+	return innerID, true
+}
+
+// parseEncrypted 解析 HS3/HS4 包体（前 12 字节与数据包同构：sessID+ctr，小端）。
+func parseEncrypted(body []byte) (ctr uint64, ct []byte, err error) {
+	if len(body) < 12 {
+		return 0, nil, errors.New("p2p: short encrypted hs body")
+	}
+	return binary.LittleEndian.Uint64(body[4:12]), body[12:], nil
+}
+
+// ---------- 小工具 ----------
+
+func hsPacket(typ byte, body []byte) []byte {
+	pkt := make([]byte, wire.HeaderSz+len(body))
+	wire.PutHeader(pkt, typ)
+	copy(pkt[wire.HeaderSz:], body)
+	return pkt
+}
+
+func beUint32(b []byte) uint32 {
+	return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+}
+
+func sessID4(id uint32) []byte {
+	return []byte{byte(id >> 24), byte(id >> 16), byte(id >> 8), byte(id)}
+}

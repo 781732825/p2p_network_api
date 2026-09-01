@@ -1,0 +1,1540 @@
+// Package server 是信令服务器的完整实现（单进程单程序）：
+// 设备发号（ID + KEY 哈希登记）、登录在线、KEY 验证、打洞协调、NAT 检测辅助端口。
+// 不参与任何 P2P 会话数据。
+package server
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"math/rand"
+	"net"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"p2p/pkg/secure"
+	"p2p/pkg/signaling"
+	"p2p/pkg/wire"
+)
+
+const (
+	offlineAfter = 65 * time.Second
+	chalTTL      = 3 * time.Minute
+)
+
+// DeviceRecord 持久化部分。
+type DeviceRecord struct {
+	ID      uint32    `json:"id"`
+	Salt    string    `json:"salt"`    // base64
+	KeyHash string    `json:"keyhash"` // base64（argon2id，用于验证）
+	Pub     string    `json:"pub"`     // base64 ed25519 公钥
+	Name    string    `json:"name"`
+	Key     string    `json:"key,omitempty"` // 兼容旧记录；新客户端不再上送明文 KEY
+	OS      string    `json:"os,omitempty"`
+	Arch    string    `json:"arch,omitempty"`
+	Version string    `json:"version,omitempty"`
+	Created time.Time `json:"created"`
+}
+
+// device 运行态（不持久化）。
+type device struct {
+	rec      DeviceRecord
+	addr     *net.UDPAddr
+	tcpAddr  *net.TCPAddr // 客户端 TCP 观测映射（TCP 打洞候选）
+	lastSeen time.Time
+	nat      uint8
+	banned   bool // 管理台封禁：拒绝登录/心跳
+	cands    []wire.Cand
+}
+
+type challenge struct {
+	mu          sync.Mutex
+	reporterID  uint32
+	targetID    uint32
+	expire      time.Time
+	processing  bool
+	authorized  bool
+	requestHash [32]byte
+	response    []byte
+	done        chan struct{}
+}
+
+func claimChallenge(ch *challenge, requestHash [32]byte) (response []byte, processing bool, owned bool, ok bool) {
+	if ch == nil {
+		return nil, false, false, false
+	}
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	if ch.authorized {
+		if ch.requestHash != requestHash {
+			return nil, false, false, false
+		}
+		return append([]byte(nil), ch.response...), false, false, true
+	}
+	if ch.processing {
+		if ch.requestHash != requestHash {
+			return nil, true, false, false
+		}
+		return nil, true, false, true
+	}
+	ch.processing = true
+	ch.requestHash = requestHash
+	ch.response = nil
+	return nil, false, true, true
+}
+
+func abortChallenge(ch *challenge) {
+	if ch == nil {
+		return
+	}
+	ch.mu.Lock()
+	if ch.processing && !ch.authorized {
+		ch.processing = false
+		ch.requestHash = [32]byte{}
+		ch.response = nil
+	}
+	ch.mu.Unlock()
+}
+
+func completeChallenge(ch *challenge, response []byte) {
+	if ch == nil {
+		return
+	}
+	ch.mu.Lock()
+	ch.response = append([]byte(nil), response...)
+	ch.authorized = true
+	ch.processing = false
+	if ch.done != nil {
+		close(ch.done)
+		ch.done = nil
+	}
+	ch.mu.Unlock()
+}
+
+// connectAuth binds a successfully authorized signaling connection to the
+// reporter that may later submit its client-side transport/session result.
+type connectAuth struct {
+	reporterID    uint32
+	targetID      uint32
+	targetAddr    string
+	group         string
+	isSwarm       bool
+	expire        time.Time
+	reported      bool
+	requestID     string
+	requestHash   [32]byte
+	response      []byte
+	responseReady chan struct{}
+}
+
+// Server 信令服务器。
+type Server struct {
+	main  *net.UDPConn
+	alt   *net.UDPConn // 主端口+1，NAT 检测辅助
+	altIP *net.UDPConn // 第二 IP，可选
+	ip2   net.IP
+
+	logf    func(string, ...any)
+	mu      sync.Mutex
+	devices map[uint32]*device
+	pubIdx  map[string]uint32 // 公钥(base64) → 设备 ID（注册幂等查询 O(1)，此前每 60s 探活全表 O(n) 扫描）
+	// 在途连接挑战：键 = 挑战 nonce（支持同一设备被多个连接方并发连接）
+	chalsByKey map[string]*challenge
+	idCount    map[int]int // 各长度已分配 ID 数（4~8 位）
+	rl         *rateLimiter
+	// 打洞通知的确认等待表：键 = 挑战 nonce 的十六进制串
+	punchAcks map[string]chan struct{}
+	rng       *rand.Rand
+	closed    chan struct{}
+	// 信令防重放：nonce → 首见时间（超窗口清理）
+	replayMu   sync.Mutex
+	replaySeen map[string]time.Time
+	// 已授权连接结果报告：challenge → reporter/target 关联。
+	connectAuthMu sync.Mutex
+	connectAuth   map[string]*connectAuth
+
+	fcPtr         atomic.Pointer[FileConfig] // 配置原子读：UDP 循环无锁读，保存时整指针替换
+	cfg           Config                     // 命令行配置
+	events        *eventLog
+	webSrv        *http.Server
+	trackerSrv    *http.Server // tracker-only 模式的 HTTP 服务（重启/关闭需一并释放）
+	tcpLn         net.Listener // TCP 观测端口（重启/关闭需一并释放）
+	closeOnce     sync.Once    // Close 幂等（双重启/关闭并发不得双重 close）
+	loginGuard    *loginGuard
+	metrics       *metricsLog
+	swarmRegistry *swarmRegistry
+	connTotal     atomic.Uint64
+	runID         string
+	startedAt     time.Time
+	lifetime      *lifetimeStats
+	restart       atomic.Bool
+}
+
+// conf 当前配置快照（原子读）。
+func (s *Server) conf() *FileConfig { return s.fcPtr.Load() }
+
+// requestRestart 请求服务器重启（重新加载 config.json）。
+func (s *Server) requestRestart() { s.restart.Store(true); s.Close() }
+
+// Config 服务器配置（命令行入口）。
+// ConfigPath 指向 config.json：不存在则自动创建默认配置；文件值与命令行值合并时命令行优先。
+type Config struct {
+	Port        int            // 主 UDP 端口（副端口 = Port+1；0 = 使用 config.json 或随机）
+	IP2         string         // 可选第二 IP（用于全锥/受限锥区分）
+	ConfigPath  string         // config.json 路径
+	WebDisabled bool           // 测试用：禁用 Web 管理台
+	Ready       func(port int) // 就绪回调（报告实际主端口）
+	Logf        func(string, ...any)
+}
+
+// Run 启动并阻塞运行（内建 config.json 加载/创建、Web 管理台、重启监督）。
+func Run(cfg Config) error {
+	if cfg.Logf == nil {
+		cfg.Logf = func(string, ...any) {}
+	}
+	if cfg.ConfigPath == "" {
+		cfg.ConfigPath = "config.json"
+	}
+	lifetime := newLifetimeStats()
+	for {
+		// config.json：不存在则创建默认
+		fc, created, err := LoadConfigFile(cfg.ConfigPath)
+		if err != nil {
+			return fmt.Errorf("config: %w", err)
+		}
+		if created {
+			cfg.Logf("已生成默认配置文件 %s（Web 管理台默认密码 admin123，请尽快修改）", cfg.ConfigPath)
+		}
+		// 命令行显式值优先
+		if cfg.Port > 0 {
+			fc.Port = cfg.Port
+		}
+		if cfg.IP2 != "" {
+			fc.IP2 = cfg.IP2
+		}
+
+		s := &Server{
+			logf:        cfg.Logf,
+			cfg:         cfg,
+			devices:     make(map[uint32]*device),
+			pubIdx:      make(map[string]uint32),
+			chalsByKey:  make(map[string]*challenge),
+			idCount:     make(map[int]int),
+			rl:          newRateLimiter(),
+			punchAcks:   make(map[string]chan struct{}),
+			rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
+			closed:      make(chan struct{}),
+			replaySeen:  make(map[string]time.Time),
+			connectAuth: make(map[string]*connectAuth),
+			events:      newLifetimeEventLog(fc.EventMax, lifetime.runID, &lifetime.eventSeq),
+			loginGuard:  newLoginGuard(),
+
+			metrics:       newMetricsLog(fc.MetricsMax),
+			swarmRegistry: newSwarmRegistry(),
+			startedAt:     lifetime.startedAt,
+			runID:         lifetime.runID,
+
+			lifetime: lifetime,
+		}
+		s.fcPtr.Store(fc)
+		if created {
+			s.addEvent(Event{
+				Kind: "system", Text: "首次运行，已创建默认配置",
+				Status: "ready", Result: "config_created",
+			})
+		}
+
+		restart, err := s.serve(fc)
+		if err != nil {
+			return err
+		}
+		if !restart {
+			return nil
+		}
+		s.logf("正在按新配置重启 ...")
+	}
+}
+
+// serve 绑定端口并运行，返回 restart=true 表示需要按新配置重启。
+func (s *Server) serve(fc *FileConfig) (restart bool, err error) {
+
+	// 上传清零周期锚点：本次运行从“当日 0 点”起算（累计上传本身在内存，重启即清零）
+	ResetUploadCycleAnchor()
+	// 手工编辑 config.json 开启安全开关但未填密钥：自动补生成并落盘
+	if fc.ensureAPISecret() {
+		s.fcPtr.Store(fc)
+		if err := SaveConfigFile(s.cfg.ConfigPath, fc); err != nil {
+			s.logf("警告：安全密钥自动生成后写盘失败: %v", err)
+		} else {
+			s.logf("信令安全已开启，已自动生成 API 密钥（客户端自动获取，无需配置）")
+		}
+	}
+
+	// 双栈监听（IPv6 + IPv4 映射）；无 IPv6 栈时回退 udp4
+	main, err := net.ListenUDP("udp", &net.UDPAddr{Port: fc.Port})
+	if err != nil {
+		main, err = net.ListenUDP("udp4", &net.UDPAddr{Port: fc.Port})
+		if err != nil {
+			return false, fmt.Errorf("listen :%d: %w", fc.Port, err)
+		}
+		s.logf("提示：本机无 IPv6 栈，仅监听 IPv4")
+	}
+	s.main = main
+	main.SetReadBuffer(4 << 20)
+	main.SetWriteBuffer(1 << 20)
+	port := main.LocalAddr().(*net.UDPAddr).Port
+	s.logf("信令服务器监听 UDP :%d（双栈 IPv4+IPv6，副端口 :%d 用于 NAT 检测）", port, port+1)
+	s.addEvent(Event{
+		Kind: "system", Text: fmt.Sprintf("服务器启动，端口 %d", port),
+		Status: "ready", Result: "started", ActorAddr: "server",
+	})
+	if s.cfg.Ready != nil {
+		s.cfg.Ready(port)
+	}
+	// 副端口/第二 IP 均用实际绑定端口（此前用 fc.Port：配置 port=0 随机端口时
+	// 会去绑 0+1/0，NAT 检测与第二 IP 探测整体失效）
+	if alt, err := net.ListenUDP("udp", &net.UDPAddr{Port: port + 1}); err == nil {
+		s.alt = alt
+	} else {
+		s.logf("警告：副端口 :%d 绑定失败（%v），NAT 检测将不完整", port+1, err)
+	}
+	if fc.IP2 != "" {
+		if ip := net.ParseIP(fc.IP2); ip != nil {
+			if c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: port}); err == nil {
+				s.altIP = c
+				s.ip2 = ip.To4()
+				s.logf("第二IP检测端口 %s:%d 已启用（可区分全锥/受限锥）", fc.IP2, port)
+			} else {
+				s.logf("警告：第二IP %s 绑定失败（%v）", fc.IP2, err)
+			}
+		} else {
+			s.logf("警告：第二IP %s 不是合法 IPv4", fc.IP2)
+		}
+	}
+	go s.gcLoop()
+	// Lifetime sampling is independent of the legacy metrics endpoint.
+	go s.metricsLoop()
+
+	// Web 管理台
+	if fc.WebEnabled && !s.cfg.WebDisabled {
+		if err := s.startWeb(); err != nil {
+			s.logf("警告：Web 管理台启动失败: %v", err)
+		}
+	} else {
+		// 管理台未启动（配置 web_enabled:false 或 -web-disabled）时，
+		// 仍提供 swarm tracker 端点——否则 P2P 下载无 tracker 可用。
+		// 此前仅 -web-disabled 分支会启动 tracker，配置 web_enabled:false
+		// 会静默禁用整个 P2P 下载功能。
+		go s.startTrackerOnly()
+	}
+	// TCP 观测端口（TCP 回退候选）
+	if fc.TCPObserve {
+		if tcpLn, err := net.Listen("tcp", fmt.Sprintf(":%d", port)); err == nil {
+			s.tcpLn = tcpLn
+			go s.tcpObserveLoop(tcpLn)
+		} else {
+			s.logf("警告：TCP 观测端口 :%d 绑定失败（%v）", port, err)
+		}
+	}
+
+	if s.alt != nil {
+		go s.serveAuxUDP(s.alt)
+	}
+	if s.altIP != nil {
+		go s.serveAuxUDP(s.altIP)
+	}
+
+	buf := make([]byte, 65535)
+	for {
+		n, addr, err := s.main.ReadFromUDP(buf)
+		if err != nil {
+			if s.restart.Load() {
+				s.cleanup()
+				return true, nil
+			}
+			select {
+			case <-s.closed:
+				return false, nil
+			default:
+			}
+			continue
+		}
+		s.handle(buf[:n], addr, s.main)
+	}
+}
+
+func (s *Server) serveAuxUDP(conn *net.UDPConn) {
+	buf := make([]byte, 65535)
+	for {
+		n, addr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			select {
+			case <-s.closed:
+				return
+			default:
+			}
+			continue
+		}
+		s.handle(buf[:n], addr, conn)
+	}
+}
+
+// stale=true 表示时间戳超出窗口（而非 nonce 重放）：调用方应下发安全参数
+// （含服务器时间），客户端自动校时后重试；nonce 重放则静默丢弃。
+func (s *Server) replayOK(ts int64, nonce []byte) (ok, stale bool) {
+	win := time.Duration(s.conf().SigReplayMin) * time.Minute
+	if win <= 0 {
+		win = 1440 * time.Minute
+	}
+	now := time.Now()
+	if ts <= 0 || now.Sub(time.Unix(ts, 0)) > win || time.Unix(ts, 0).Sub(now) > win {
+		return false, true // 时间戳超出窗口
+	}
+	key := string(nonce)
+	s.replayMu.Lock()
+	defer s.replayMu.Unlock()
+	if _, dup := s.replaySeen[key]; dup {
+		return false, false
+	}
+	s.replaySeen[key] = now
+	// 惰性清理过期 nonce
+	if len(s.replaySeen) > 4096 {
+		cutoff := now.Add(-win)
+		for k, t0 := range s.replaySeen {
+			if t0.Before(cutoff) {
+				delete(s.replaySeen, k)
+			}
+		}
+	}
+	return true, false
+}
+
+// metricsLoop 每分钟采样一次在线/注册/连接指标。
+func (s *Server) metricsLoop() {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	s.sample()
+	for {
+		select {
+		case <-t.C:
+			s.sample()
+		case <-s.closed:
+			return
+		}
+	}
+}
+
+func (s *Server) sample() {
+	now := time.Now()
+	up, down := s.swarmRegistry.totals()
+	s.mu.Lock()
+	online, registered := 0, len(s.devices)
+	for _, d := range s.devices {
+		if d.addr != nil && time.Since(d.lastSeen) <= offlineAfter {
+			online++
+		}
+	}
+	s.mu.Unlock()
+	if s.metrics != nil && s.conf().MetricsEnabled {
+		s.metrics.add(MetricSample{
+			Time:       now.Format(time.RFC3339),
+			Online:     online,
+			Registered: registered,
+			ConnTotal:  s.connTotal.Load(),
+			SwarmUp:    up,
+			SwarmDown:  down,
+		})
+	}
+	if s.lifetime != nil {
+
+		s.lifetime.addSample(s.lifetime.currentSample(now))
+	}
+}
+
+// tcpObserveLoop 接收客户端 TCP 观测拨入：4 字节设备 ID，记录其公网 TCP 映射。
+func (s *Server) tcpObserveLoop(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			select {
+			case <-s.closed:
+				return
+			default:
+			}
+			continue
+		}
+		go func(c net.Conn) {
+			defer c.Close()
+			c.SetReadDeadline(time.Now().Add(3 * time.Second))
+			var buf [4]byte
+			if err := readFull(c, buf[:]); err != nil {
+				return
+			}
+			id := binary.LittleEndian.Uint32(buf[:])
+			ta, _ := c.RemoteAddr().(*net.TCPAddr)
+			if ta == nil {
+				return
+			}
+			s.mu.Lock()
+			if d := s.devices[id]; d != nil {
+				// 仅接受与该设备当前 UDP 观测地址同 IP 的上报：观测端口无认证，
+				// 否则任何人发 4 字节 ID 即可污染任意设备的 TCP 公网候选
+				if d.addr != nil && d.addr.IP.Equal(ta.IP) {
+					d.tcpAddr = ta
+				}
+			}
+			s.mu.Unlock()
+		}(conn)
+	}
+}
+
+func readFull(c net.Conn, buf []byte) error {
+	n := 0
+	for n < len(buf) {
+		k, err := c.Read(buf[n:])
+		n += k
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cleanup 内部清理（重启前调用）。
+func (s *Server) cleanup() {
+	s.main.Close()
+	if s.alt != nil {
+		s.alt.Close()
+	}
+	if s.altIP != nil {
+		s.altIP.Close()
+	}
+	if s.webSrv != nil {
+		s.webSrv.Close()
+	}
+	if s.trackerSrv != nil {
+		s.trackerSrv.Close() // 此前泄漏：重启后旧 tracker 一直占用 web 端口
+	}
+	if s.tcpLn != nil {
+		s.tcpLn.Close() // 此前泄漏：旧 TCP 观测 listener 常驻
+	}
+}
+
+// Close 停止服务器（关闭全部监听与管理台）。
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		close(s.closed)
+		s.cleanup()
+	})
+}
+
+// ---------- 存取 ----------
+
+func b64e(b []byte) string { return jsonEncodeBytes(b) }
+
+func jsonEncodeBytes(b []byte) string {
+	const hexDigits = "0123456789abcdef"
+	out := make([]byte, len(b)*2)
+	for i, v := range b {
+		out[i*2] = hexDigits[v>>4]
+		out[i*2+1] = hexDigits[v&0xf]
+	}
+	return string(out)
+}
+
+func b64d(s string) []byte {
+	const hexDigits = "0123456789abcdef"
+	out := make([]byte, len(s)/2)
+	for i := 0; i+1 < len(s); i += 2 {
+		hi := hexIndex(s[i])
+		lo := hexIndex(s[i+1])
+		out[i/2] = byte(hi<<4 | lo)
+	}
+	return out
+}
+
+func hexIndex(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return 0
+}
+
+// idDigits 十进制位数。
+func idDigits(id uint32) int {
+	n := 1
+	for id >= 10 {
+		id /= 10
+		n++
+	}
+	return n
+}
+
+// allocID 分配设备 ID：4~8 位数字，当前长度段占用超 80% 时自动升级到下一长度。
+// 低段优先 ⇒ 设备少时 ID 短（4 位），规模增长后自然变长。
+// checkAPIVersionVer API 协议版本校验（可配置）：低版本返回错误文本（客户端原样透传给用户）。
+func checkAPIVersionVer(ver, minVer uint32, msg string) string {
+	if ver < minVer {
+		if msg == "" {
+			msg = "版本号过低，请升级版本。升级地址：http://www.baidu.com"
+		}
+		return msg
+	}
+	return ""
+}
+
+// deriveID 从公钥确定性派生设备 ID：h = SHA256(pub || n)，映射进当前位段；
+// 段占用 ≥80% 升位；派生撞车（n 递增）重试。同公钥重启前后得到同一 ID。
+// 注意：调用方（onRegister）已持有 s.mu，本函数不加锁。
+func (s *Server) deriveID(pub []byte) uint32 {
+	for L := 4; L <= 8; L++ {
+		lo := uint32(1)
+		for i := 1; i < L; i++ {
+			lo *= 10
+		}
+		hi := lo*10 - 1
+		capacity := int(hi - lo + 1)
+		if s.idCount[L]*5 >= capacity*4 && L < 8 {
+			continue
+		}
+		for n := 0; n < 65536; n++ {
+			h := sha256.Sum256(append(append([]byte(nil), pub...), byte(n), byte(n>>8)))
+			id := lo + binary.BigEndian.Uint32(h[:4])%(hi-lo+1)
+			if d, taken := s.devices[id]; !taken {
+				s.idCount[L]++
+				return id
+			} else if d.rec.Pub == b64e(pub) {
+				return id
+			}
+		}
+	}
+	return s.allocID() // 极端兜底
+}
+
+func (s *Server) allocID() uint32 {
+	for L := 4; L <= 8; L++ {
+		lo := uint32(1)
+		for i := 1; i < L; i++ {
+			lo *= 10
+		}
+		hi := lo*10 - 1
+		capacity := int(hi - lo + 1)
+		if s.idCount[L]*5 >= capacity*4 { // 占用 ≥80%，跳到下一段
+			continue
+		}
+		for t := 0; t < 64; t++ {
+			id := lo + s.rng.Uint32()%(hi-lo+1)
+			if _, taken := s.devices[id]; !taken {
+				s.idCount[L]++
+				return id
+			}
+		}
+	}
+	// 全段占满兜底：9 位（与旧版 ID 兼容）
+	for {
+		id := s.rng.Uint32()%900000000 + 100000000
+		if _, taken := s.devices[id]; !taken {
+			return id
+		}
+	}
+}
+
+// ---------- 收包处理 ----------
+
+func (s *Server) handle(b []byte, addr *net.UDPAddr, from *net.UDPConn) {
+	typ, err := wire.ParseHeader(b)
+	if err != nil || typ != wire.TypeSignaling {
+		return
+	}
+	sf, err := wire.UnmarshalSignStrict(b[wire.HeaderSz:])
+	if err != nil {
+		return
+	}
+	// 按 (来源IP, 消息类别) 限流在前：未认证的垃圾/伪造包不得触发 SEC 应答、
+	// 验签与状态写入——否则构成 UDP 反射放大（SEC 应答 ~100B vs 请求 12B）
+	// 且完全绕过限流。
+	if !s.allowRate(sf.Type, addr) {
+		return // 超限静默丢弃
+	}
+	// 信令安全（可分别开关）：防篡改=HMAC 信封校验；防重放=时间窗+nonce 去重（依赖信封）。
+	// 任一开关开启时客户端必须携带信封，否则下发安全参数（SEC:密钥|窗口|服务器时间），
+	// 合法客户端自动设置并重试（对用户无感）。注意：密钥可被主动探测获取，
+	// 防篡改强度限于“防盲改”；防重放仍完全有效。
+	if s.conf().SecurityOn() {
+		clean, ts, nonce, oerr := wire.OpenSign(sf.Payload, s.conf().APISecret)
+		if oerr != nil {
+			s.logf("信令安全: %s 未携带合法信封，已下发安全参数", addr)
+			s.respond(from, sf, sf.Type+1, s.secErrPayload(), addr)
+			return
+		}
+		if s.conf().SigReplay {
+			if ok, stale := s.replayOK(ts, nonce); !ok {
+				if stale {
+					// 时间戳超出窗口（多为客户端时钟偏差）：下发安全参数含服务器时间，
+					// 客户端自动校时并重试；nonce 重放则静默丢弃
+					s.respond(from, sf, sf.Type+1, s.secErrPayload(), addr)
+				}
+				return
+			}
+		}
+		sf.Payload = clean
+	}
+	switch sf.Type {
+	case wire.SigRegisterReq:
+		s.onRegister(sf, addr, from)
+	case wire.SigLoginReq:
+		s.onLogin(sf, addr, from)
+	case wire.SigHeartbeatReq:
+		s.onHeartbeat(sf, addr, from)
+	case wire.SigNatTestReq:
+		s.onNatTest(sf, addr, from)
+	case wire.SigConnectChalReq:
+		s.onConnectChal(sf, addr, from)
+	case wire.SigConnectReq:
+		s.onConnectReq(sf, addr, from)
+	case wire.SigPunchAck:
+		// 应答端确认：以挑战 nonce 关联，严格要求固定 16 字节。
+		r := wire.NewRd(sf.Payload)
+		nonce := r.Raw(16)
+		if r.Err() != nil || len(nonce) != 16 || r.Remaining() != 0 {
+			return
+		}
+		key := string(nonce)
+		s.connectAuthMu.Lock()
+		auth := s.connectAuth[key]
+		s.connectAuthMu.Unlock()
+		if auth == nil || auth.targetAddr == "" || addr.String() != auth.targetAddr {
+			return
+		}
+		s.notifyPunchAck(key)
+		ev := Event{Kind: "connect", Text: "收到 PUNCH_ACK", Status: "ack", Result: "received", ActorAddr: addr.String(), TargetID: auth.targetID, TargetAddr: auth.targetAddr}
+		s.mu.Lock()
+		if actor := s.lookupByAddrLocked(addr); actor != nil {
+			ev.ActorID = actor.rec.ID
+			ev.ActorName = actor.rec.Name
+		}
+		s.mu.Unlock()
+		s.addEvent(ev)
+
+	case wire.SigConnectReportReq:
+		s.onConnectReport(sf, addr, from)
+	default:
+	}
+
+}
+
+func (s *Server) respond(from *net.UDPConn, req *wire.SignFrame, typ uint16, payload []byte, addr *net.UDPAddr) {
+	rsp := wire.SignFrame{ReqID: req.ReqID, Type: typ, Payload: payload}
+	pkt := make([]byte, 0, wire.HeaderSz+wire.SignFrameHdr+len(payload))
+	pkt = pkt[:wire.HeaderSz]
+	wire.PutHeader(pkt, wire.TypeSignaling)
+	pkt = append(pkt, wire.MarshalSign(&rsp, nil)...)
+	from.WriteToUDP(pkt, addr)
+}
+
+func errPayload(msg string) []byte { return wire.NewBuf(4).Str(msg).Bytes() }
+
+// secErrPayload 安全参数下发应答："SEC:密钥|时间窗(分)|服务器Unix秒"。
+// 客户端收到后自动设置密钥、校正时钟偏移并立即重试（全程无感）。
+func (s *Server) secErrPayload() []byte {
+	return errPayload(fmt.Sprintf("SEC:%s|%d|%d", s.conf().APISecret, s.conf().SigReplayMin, time.Now().Unix()))
+}
+
+// allowRate 各类信令的每 IP 限流阈值（固定窗口 60s）。
+func (s *Server) allowRate(typ uint16, addr *net.UDPAddr) bool {
+	if addr == nil || addr.IP == nil {
+		return false
+	}
+	// IPv4-mapped IPv6 归一化：双栈监听下同一客户端可能以两种形态出现
+	ip := addr.IP.To4()
+	if ip == nil {
+		ip = addr.IP
+	}
+	key := ip.String()
+	var limit int
+	switch typ {
+	case wire.SigRegisterReq:
+		limit = 60 // 注册写盘需保护（同一 NAT 后多节点共享 IP 计数）
+	case wire.SigLoginReq:
+		limit = 120
+	case wire.SigConnectChalReq, wire.SigConnectReq, wire.SigConnectReportReq:
+		limit = 120 // 防在线爆破 KEY/连接报告
+	case wire.SigNatTestReq, wire.SigPunchAck:
+		limit = 300
+
+	default:
+		limit = 300 // 未知/伪造类别：默认限值，防绕过限流（如 SEC 应答放大）
+	}
+	return s.rl.allow(key+"|"+fmt.Sprint(typ), limit, time.Minute)
+}
+
+// ---------- 注册 ----------
+
+func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDPConn) {
+	r := wire.NewRd(sf.Payload)
+	pub := r.Raw(32)
+	salt := r.Raw(16)
+	keyHash := r.Raw(32)
+	name := r.Str()
+	keyPlain := ""
+	if r.Err() == nil && r.Remaining() > 0 {
+		keyPlain = r.Str() // 旧客户端兼容；新客户端发送空值
+	}
+	// API 版本校验：客户端注册时上报协议版本，低于 1 拒绝并提示升级
+	apiVer := uint32(0)
+	if r.Err() == nil && r.Remaining() >= 4 {
+		apiVer = r.U32()
+	}
+	osName, arch, version := "", "", ""
+	if r.Err() == nil && r.Remaining() > 0 {
+		osName = r.Str()
+		arch = r.Str()
+		version = r.Str()
+	}
+	if r.Err() != nil || len(pub) != 32 || len(salt) != 16 || len(keyHash) != 32 {
+		s.respond(from, sf, wire.SigRegisterRsp, errPayload("bad register payload"), addr)
+		return
+	}
+	if errMsg := checkAPIVersionVer(apiVer, s.conf().MinAPIVer, s.conf().MinVerMsg); errMsg != "" {
+		s.respond(from, sf, wire.SigRegisterRsp, errPayload(errMsg), addr)
+		return
+	}
+	s.mu.Lock()
+	pubKey := b64e(pub)
+	existingID, known := s.pubIdx[pubKey]
+	existing := (*device)(nil)
+	if known {
+		existing = s.devices[existingID]
+		if existing == nil { // 索引悬垂（设备被删除）：清理
+			delete(s.pubIdx, pubKey)
+			known = false
+		}
+	}
+	if !known && s.conf().MaxDevices > 0 && len(s.devices) >= s.conf().MaxDevices {
+		s.mu.Unlock()
+		s.logf("注册拒绝: 设备数已达上限 %d", s.conf().MaxDevices)
+		s.respond(from, sf, wire.SigRegisterRsp, errPayload("server full"), addr)
+		return
+	}
+	// 同公钥重复注册：复用原 ID
+	var id uint32
+	if existing != nil {
+		// 幂等重注册（同公钥）：只刷新记录，不发“注册”事件——
+		// 客户端每 60s 探活重注册，逐次发事件会刷屏
+		id = existing.rec.ID
+		existing.rec.Salt = b64e(salt)
+		existing.rec.KeyHash = b64e(keyHash)
+		existing.rec.Name = name
+		existing.rec.OS = osName
+		existing.rec.Arch = arch
+		existing.rec.Version = version
+		if keyPlain != "" {
+			existing.rec.Key = keyPlain
+		}
+	} else {
+		// 新公钥：ID 从公钥哈希确定性派生（而非随机）——服务器重启内存清空后，
+		// 同一设备（同公钥）重新注册仍能取回同一 ID，身份跨重启稳定
+		id = s.deriveID(pub)
+		s.devices[id] = &device{rec: DeviceRecord{
+			ID: id, Salt: b64e(salt), KeyHash: b64e(keyHash), Pub: b64e(pub),
+			Name: name, Key: keyPlain, OS: osName, Arch: arch, Version: version, Created: time.Now(),
+		}}
+		s.pubIdx[pubKey] = id
+	}
+	s.mu.Unlock()
+	s.logf("注册: ID=%d 名称=%q 来自 %s", id, name, addr)
+	if existing == nil {
+		s.addEvent(Event{
+			Kind: "register", Text: fmt.Sprintf("注册: ID=%d 名称=%q 来自 %s", id, name, addr),
+			Status: "accepted", Result: "registered", ActorID: id, ActorName: name, ActorAddr: addr.String(),
+			OS: osName, Arch: arch, Version: version,
+		})
+	}
+	s.respond(from, sf, wire.SigRegisterRsp, wire.NewBuf(8).Str("").U32(id).Bytes(), addr)
+}
+
+// ---------- 登录 ----------
+
+func (s *Server) onLogin(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDPConn) {
+	r := wire.NewRd(sf.Payload)
+	id := r.U32()
+	ts := r.U64()
+	sig := append([]byte(nil), r.Raw(64)...)
+	nat := r.U8()
+	cands, candErr := decodeCandsStrict(r)
+	if candErr != nil || r.Err() != nil || r.Remaining() != 0 {
+		s.respond(from, sf, wire.SigLoginRsp, errPayload("bad login payload"), addr)
+		return
+	}
+	s.mu.Lock()
+	d := s.devices[id]
+	if d == nil {
+		s.mu.Unlock()
+		s.respond(from, sf, wire.SigLoginRsp, errPayload("unknown id"), addr)
+		return
+	}
+	pub := b64d(d.rec.Pub)
+	s.mu.Unlock()
+	if !secure.VerifyLoginSig(pub, id, ts, sig) {
+		s.respond(from, sf, wire.SigLoginRsp, errPayload("bad signature"), addr)
+		return
+	}
+	if diff := time.Now().Unix() - int64(ts); diff > 120 || diff < -120 {
+		// 登录签名时间戳偏差（客户端时钟不准）。安全模式开启时以 SEC:- 下发服务器时间
+		//（"-" 表示密钥不变），客户端自动校时并重试；普通模式维持原错误文案以兼容旧客户端。
+		if s.conf().SecurityOn() {
+			s.respond(from, sf, wire.SigLoginRsp, errPayload("SEC:-|0|"+fmt.Sprint(time.Now().Unix())), addr)
+		} else {
+			s.respond(from, sf, wire.SigLoginRsp, errPayload("bad timestamp"), addr)
+		}
+		return
+	}
+	s.mu.Lock()
+	if d.banned {
+		// 已封禁：拒绝上线（否则 kick 后立即重新登录即绕过封禁）
+		s.mu.Unlock()
+		s.respond(from, sf, wire.SigLoginRsp, errPayload("banned"), addr)
+		return
+	}
+	wasOnline := d.addr != nil && time.Since(d.lastSeen) <= offlineAfter
+	if d.addr == nil || !d.addr.IP.Equal(addr.IP) || d.addr.Port != addr.Port {
+		d.tcpAddr = nil
+	}
+	d.addr = addr
+	d.lastSeen = time.Now()
+	d.nat = nat
+	d.cands = cands
+	s.mu.Unlock()
+	s.logf("上线: ID=%d 来自 %s NAT=%s", id, addr, wire.NATName(nat))
+	if !wasOnline { // 已在线期间的心跳式重登录不再刷“上线”事件
+		s.addEvent(Event{
+			Kind: "login", Text: fmt.Sprintf("上线: ID=%d 来自 %s", id, addr),
+			Status: "online", Result: "accepted", ActorID: id, ActorName: d.rec.Name, ActorAddr: addr.String(),
+		})
+
+	}
+	w := wire.NewBuf(32).Str("")
+	w.Addr(addr)
+	if s.ip2 != nil {
+		w.U8(1).Raw(s.ip2)
+	} else {
+		w.U8(0).Raw(net.IPv4zero.To4())
+	}
+	s.respond(from, sf, wire.SigLoginRsp, w.Bytes(), addr)
+}
+
+// ---------- 心跳 ----------
+
+func (s *Server) onHeartbeat(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDPConn) {
+	r := wire.NewRd(sf.Payload)
+	id := r.U32()
+	ts := r.U64()
+	nat := r.U8()
+	sig := append([]byte(nil), r.Raw(64)...)
+	var cands []wire.Cand
+	if r.Remaining() > 0 {
+		var err error
+		cands, err = decodeCandsStrict(r)
+		if err != nil {
+			return
+		}
+	}
+	if r.Err() != nil || r.Remaining() != 0 {
+		return
+	}
+	// 锁内只取公钥，验签在锁外（ed25519 验签 ~50-100µs，全局锁内串行会拖慢全部信令）
+	s.mu.Lock()
+	d := s.devices[id]
+	var pub []byte
+	banned := false
+	if d != nil {
+		pub = b64d(d.rec.Pub)
+		banned = d.banned
+	}
+	s.mu.Unlock()
+	if d == nil {
+		s.respond(from, sf, wire.SigHeartbeatRsp, errPayload("unknown id"), addr)
+		return
+	}
+	if banned {
+		s.respond(from, sf, wire.SigHeartbeatRsp, errPayload("banned"), addr)
+		return
+	}
+	if !secure.VerifyBeatSig(pub, id, ts, sig) {
+		s.respond(from, sf, wire.SigHeartbeatRsp, errPayload("bad signature"), addr)
+		return
+	}
+	if diff := time.Now().Unix() - int64(ts); diff > 120 || diff < -120 {
+		s.respond(from, sf, wire.SigHeartbeatRsp, errPayload("bad timestamp"), addr)
+		return
+	}
+	// 签名有效：无条件刷新（服务器重启后 addr 为空、客户端换网络端口均可迁移）。
+	// 设备可能已被删除——重查后再写，避免写悬垂对象。
+	s.mu.Lock()
+	if cur := s.devices[id]; cur != nil {
+		cur.addr = addr
+		cur.lastSeen = time.Now()
+		cur.nat = nat
+		if len(cands) > 0 {
+			cur.cands = cands
+		}
+		if cur.tcpAddr != nil && (!cur.tcpAddr.IP.Equal(addr.IP) || cur.tcpAddr.Port != addr.Port) {
+			cur.tcpAddr = nil
+		}
+	}
+	s.mu.Unlock()
+	s.respond(from, sf, wire.SigHeartbeatRsp, errPayload(""), addr)
+}
+
+// ---------- NAT 检测辅助 ----------
+
+func observedPayload(sub byte, addr *net.UDPAddr, errMsg string) []byte {
+	w := wire.NewBuf(40).U8(sub)
+	w.Addr(addr)
+	w.Str(errMsg)
+	return w.Bytes()
+}
+
+func (s *Server) onNatTest(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDPConn) {
+	r := wire.NewRd(sf.Payload)
+	sub := r.U8()
+	switch sub {
+	case wire.NatSubNormal, wire.NatSubAltPortProbe:
+		s.respond(from, sf, wire.SigNatTestRsp, observedPayload(sub, addr, ""), addr)
+	case wire.NatSubAltPort:
+		if s.alt == nil {
+			s.respond(from, sf, wire.SigNatTestRsp, observedPayload(sub, addr, "server has no alt port"), addr)
+			return
+		}
+		s.respond(s.alt, sf, wire.SigNatTestRsp, observedPayload(sub, addr, ""), addr)
+	case wire.NatSubAltIP:
+		if s.altIP == nil {
+			s.respond(from, sf, wire.SigNatTestRsp, observedPayload(sub, addr, "server has no second ip"), addr)
+			return
+		}
+		s.respond(s.altIP, sf, wire.SigNatTestRsp, observedPayload(sub, addr, ""), addr)
+	default:
+		s.respond(from, sf, wire.SigNatTestRsp, observedPayload(sub, addr, "bad sub"), addr)
+	}
+}
+
+// ---------- 连接协调 ----------
+
+func (s *Server) onConnectChal(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDPConn) {
+	r := wire.NewRd(sf.Payload)
+	targetID := r.U32()
+	if r.Err() != nil || r.Remaining() != 0 {
+		s.respond(from, sf, wire.SigConnectChalRsp, errPayload("bad challenge payload"), addr)
+		return
+	}
+	s.mu.Lock()
+	d := s.devices[targetID]
+	if d == nil || d.addr == nil || time.Since(d.lastSeen) > offlineAfter {
+		s.mu.Unlock()
+		msg := "target not found"
+		if d != nil {
+			msg = "target offline"
+		}
+		s.respond(from, sf, wire.SigConnectChalRsp,
+			wire.NewBuf(8).U8(0).Raw(make([]byte, 32)).Str(msg).Bytes(), addr)
+		return
+	}
+	nonce := secure.RandomBytes(16)
+	reporterID := uint32(0)
+	if reporter := s.lookupByAddrLocked(addr); reporter != nil {
+		reporterID = reporter.rec.ID
+	}
+	ch := &challenge{reporterID: reporterID, targetID: targetID, expire: time.Now().Add(chalTTL)}
+
+	s.chalsByKey[string(nonce)] = ch
+	salt := b64d(d.rec.Salt)
+	s.mu.Unlock()
+	w := wire.NewBuf(40).U8(1).Raw(salt).Raw(nonce).Str("")
+	s.respond(from, sf, wire.SigConnectChalRsp, w.Bytes(), addr)
+}
+
+func (s *Server) onConnectReq(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDPConn) {
+	r := wire.NewRd(sf.Payload)
+	targetID := r.U32()
+	proof := append([]byte(nil), r.Raw(32)...)
+	nonce := append([]byte(nil), r.Raw(16)...)
+	challenge := append([]byte(nil), r.Raw(16)...)
+	isSwarm := false
+	if r.Err() == nil && r.Remaining() > 0 {
+		flag := r.U8()
+		if flag > 1 || r.Remaining() != 0 {
+			s.respond(from, sf, wire.SigConnectRsp, errPayload("bad connect mode"), addr)
+			return
+		}
+		isSwarm = flag == 1
+	}
+	if r.Err() != nil {
+		s.respond(from, sf, wire.SigConnectRsp, errPayload("bad connect payload"), addr)
+		return
+	}
+	raw := append([]byte(nil), sf.Payload...)
+	hash := sha256.Sum256(raw)
+	s.mu.Lock()
+	d := s.devices[targetID]
+	ch := s.chalsByKey[string(challenge)]
+	if d == nil || ch == nil || ch.targetID != targetID || time.Now().After(ch.expire) {
+		if ch != nil {
+			delete(s.chalsByKey, string(challenge))
+		}
+		s.mu.Unlock()
+		s.respond(from, sf, wire.SigConnectRsp, errPayload("invalid or expired challenge"), addr)
+		return
+	}
+	keyHash := b64d(d.rec.KeyHash)
+	devAddr := d.addr
+	devTCP := d.tcpAddr
+	devNAT := d.nat
+	devCands := append([]wire.Cand(nil), d.cands...)
+	devOnline := d.addr != nil && time.Since(d.lastSeen) <= offlineAfter
+	var ctrlCands []wire.Cand
+	ctrlNAT := uint8(wire.NATUnknown)
+	ctrlID := uint32(0)
+	ctrlName := ""
+	if ctrlDev := s.lookupByAddrLocked(addr); ctrlDev != nil {
+		ctrlID = ctrlDev.rec.ID
+		ctrlName = ctrlDev.rec.Name
+		ctrlCands = append(ctrlCands, ctrlDev.cands...)
+		ctrlNAT = ctrlDev.nat
+		if ctrlDev.tcpAddr != nil {
+			ctrlCands = append(ctrlCands, wire.Cand{Addr: udpOfTCP(ctrlDev.tcpAddr), Proto: wire.ProtoTCP})
+		}
+	}
+	s.mu.Unlock()
+
+	if !devOnline {
+		s.respond(from, sf, wire.SigConnectRsp, errPayload("target offline"), addr)
+		return
+	}
+	// 认证：swarm 模式验 GroupKey HMAC，普通模式验设备 KEY proof
+	if isSwarm {
+		// proof = hex( HMAC-SHA256(GroupKey, challenge || LE32(targetID) || nonce) )
+		// 白名单为空 = 开放模式：群组鉴权由客户端之间完成（打洞探测与会话握手
+		// 均以群组密钥派生认证，无密钥无法打洞/握手），tracker 侧同样开放
+		if len(s.conf().SwarmGroupKeys) > 0 {
+			swarmOK := false
+			var buf4 [4]byte
+			binary.LittleEndian.PutUint32(buf4[:], targetID)
+			for _, gk := range s.conf().SwarmGroupKeys {
+				gmac := hmac.New(sha256.New, []byte(gk))
+				gmac.Write(challenge)
+				gmac.Write(buf4[:])
+				gmac.Write(nonce)
+				if hmac.Equal(gmac.Sum(nil), proof) {
+					swarmOK = true
+					break
+				}
+			}
+			if !swarmOK {
+				s.logf("swarm 认证失败: target=%d 来自 %s", targetID, addr)
+				abortChallenge(ch)
+				s.respond(from, sf, wire.SigConnectRsp, errPayload("group auth failed"), addr)
+				return
+			}
+		}
+		s.logf("swarm 连接验证通过: controller=%s -> target=%d", addr, targetID)
+	} else {
+		// 证明 = HMAC(argon2(KEY,salt), challenge || targetID || nonce)
+		mac := hmac.New(sha256.New, keyHash)
+		var buf [4]byte
+		binary.LittleEndian.PutUint32(buf[:], targetID)
+		mac.Write(challenge)
+		mac.Write(buf[:])
+		mac.Write(nonce)
+		if !hmac.Equal(mac.Sum(nil), proof) {
+			s.logf("KEY 验证失败: target=%d 来自 %s", targetID, addr)
+			s.addEvent(Event{
+				Kind: "keyfail", Text: fmt.Sprintf("KEY 验证失败: 目标 %d 来自 %s", targetID, addr),
+				Status: "rejected", Result: "failure", ActorID: ctrlID, ActorName: ctrlName, ActorAddr: addr.String(),
+				TargetID: targetID, TargetAddr: devAddr.String(), Error: "key verification failed",
+			})
+			abortChallenge(ch)
+			s.respond(from, sf, wire.SigConnectRsp, errPayload("key verification failed"), addr)
+			return
+		}
+		s.logf("KEY 验证通过: controller=%s -> target=%d", addr, targetID)
+	}
+
+	response, processing, owned, ok := claimChallenge(ch, hash)
+	if !ok {
+		s.respond(from, sf, wire.SigConnectRsp, errPayload("connect request conflicts with challenge"), addr)
+		return
+	}
+	if response != nil {
+		s.respond(from, sf, wire.SigConnectRsp, response, addr)
+		return
+	}
+	if processing && !owned {
+		s.respond(from, sf, wire.SigConnectRsp, errPayload("connect request in progress"), addr)
+		return
+	}
+
+	s.connTotal.Add(1)
+	reporterID := ch.reporterID
+	if reporterID == 0 {
+		reporterID = ctrlID
+	}
+	s.connectAuthMu.Lock()
+	s.connectAuth[string(challenge)] = &connectAuth{
+		reporterID: reporterID, targetID: targetID, targetAddr: devAddr.String(),
+		group: func() string {
+			if isSwarm {
+				return "swarm"
+			}
+			return ""
+		}(), isSwarm: isSwarm,
+		expire: time.Now().Add(chalTTL),
+	}
+	s.connectAuthMu.Unlock()
+	s.addEvent(Event{
+		Kind: "connect", Text: fmt.Sprintf("连接建立: %s -> 设备 %d", addr, targetID),
+		Status: "authorized", Result: "signaling_authorized", ActorID: reporterID, ActorName: ctrlName,
+		TargetID: targetID, TargetName: d.rec.Name, ActorAddr: addr.String(), TargetAddr: devAddr.String(), Group: func() string {
+			if isSwarm {
+				return "swarm"
+			}
+			return ""
+		}(),
+	})
+
+	// 发起方候选 = 登录候选 + 服务器观测的 UDP/TCP 公网映射；应答方同理
+	ctrlCands = append(ctrlCands, wire.Cand{Addr: *addr, Proto: wire.ProtoUDP})
+	devCands = append(devCands,
+		wire.Cand{Addr: *devAddr, Proto: wire.ProtoUDP},
+		wire.Cand{Addr: udpOfTCP(devTCP), Proto: wire.ProtoTCP})
+	// 通知应答端（带重传，直到收到确认；以挑战 nonce 作为本次连接的关联键）
+	go s.sendPunchReq(targetID, devAddr, addr, ctrlNAT, ctrlCands, challenge, isSwarm)
+	// 给发起方回对端信息
+	w := wire.NewBuf(64).Str("").U8(devNAT)
+	encodeCands(w, devCands)
+	connectResponse := append([]byte(nil), w.Bytes()...)
+	completeChallenge(ch, connectResponse)
+	// 保持 challenge 在 TTL 内供同请求重试复用；GC 负责回收。
+	s.respond(from, sf, wire.SigConnectRsp, connectResponse, addr)
+}
+
+func (s *Server) onConnectReport(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDPConn) {
+	r := wire.NewRd(sf.Payload)
+	challenge := append([]byte(nil), r.Raw(16)...)
+	reporterID := r.U32()
+	targetID := r.U32()
+	isSwarm := r.U8() != 0
+	udpAttempt := r.U8() != 0
+	udpSuccess := r.U8() != 0
+	udpTimeout := r.U8() != 0
+	tcpAttempt := r.U8() != 0
+	tcpSuccess := r.U8() != 0
+	tcpTimeout := r.U8() != 0
+	sessionSuccess := r.U8() != 0
+	transport := r.Str()
+	durationMs := r.U64()
+	ts := r.U64()
+	requestID := r.Str()
+	sig := append([]byte(nil), r.Raw(64)...)
+	if r.Err() != nil || r.Remaining() != 0 || len(challenge) != 16 || reporterID == 0 || targetID == 0 ||
+		requestID == "" || len(requestID) > 128 || len(sig) != 64 || durationMs > 24*60*60*1000 {
+		s.respond(from, sf, wire.SigConnectReportRsp, errPayload("bad connect report"), addr)
+		return
+	}
+	if transport != "" && transport != "udp" && transport != "tcp" {
+		s.respond(from, sf, wire.SigConnectReportRsp, errPayload("bad transport"), addr)
+		return
+	}
+	if isSwarm {
+		if transport == "udp" && (!udpAttempt || !udpSuccess) || transport == "tcp" && (!tcpAttempt || !tcpSuccess) {
+			s.respond(from, sf, wire.SigConnectReportRsp, errPayload("inconsistent transport result"), addr)
+			return
+		}
+	} else if transport != "" && !sessionSuccess {
+		s.respond(from, sf, wire.SigConnectReportRsp, errPayload("transport requires session success"), addr)
+		return
+	}
+	if udpTimeout && (!udpAttempt || udpSuccess) || tcpTimeout && (!tcpAttempt || tcpSuccess) {
+		s.respond(from, sf, wire.SigConnectReportRsp, errPayload("inconsistent timeout result"), addr)
+		return
+	}
+	window := time.Duration(s.conf().SigReplayMin) * time.Minute
+	if window <= 0 {
+		window = 10 * time.Minute
+	}
+	now := time.Now()
+	if ts == 0 || now.Sub(time.Unix(int64(ts), 0)) > window || time.Unix(int64(ts), 0).Sub(now) > window {
+		s.respond(from, sf, wire.SigConnectReportRsp, errPayload("stale connect report"), addr)
+		return
+	}
+
+	s.connectAuthMu.Lock()
+	auth := s.connectAuth[string(challenge)]
+	if auth == nil || time.Now().After(auth.expire) || auth.reporterID != reporterID ||
+		auth.targetID != targetID || auth.isSwarm != isSwarm {
+		s.connectAuthMu.Unlock()
+		s.respond(from, sf, wire.SigConnectReportRsp, errPayload("unauthorized connect report"), addr)
+		return
+	}
+	if auth.reported {
+		if auth.requestID == requestID {
+			s.connectAuthMu.Unlock()
+			s.respond(from, sf, wire.SigConnectReportRsp, errPayload(""), addr)
+			return
+		}
+		s.connectAuthMu.Unlock()
+		s.respond(from, sf, wire.SigConnectReportRsp, errPayload("connect report already recorded"), addr)
+		return
+	}
+	if auth.requestID != "" && auth.requestID != requestID {
+		s.connectAuthMu.Unlock()
+		s.respond(from, sf, wire.SigConnectReportRsp, errPayload("connect report already recorded"), addr)
+		return
+	}
+	auth.requestID = requestID
+	s.connectAuthMu.Unlock()
+
+	var pub []byte
+	var actorName string
+	var targetName string
+	var targetAddr string
+	s.mu.Lock()
+	reporter := s.devices[reporterID]
+	target := s.devices[targetID]
+	if reporter != nil && !reporter.banned {
+		pub = b64d(reporter.rec.Pub)
+		actorName = reporter.rec.Name
+	}
+	if target != nil {
+		targetName = target.rec.Name
+		if target.addr != nil {
+			targetAddr = target.addr.String()
+		}
+	}
+	s.mu.Unlock()
+	if len(pub) != 32 || !secure.VerifyConnectReportSig(pub, challenge, reporterID, targetID, isSwarm,
+		udpAttempt, udpSuccess, udpTimeout, tcpAttempt, tcpSuccess, tcpTimeout, sessionSuccess,
+		transport, durationMs, ts, requestID, sig) {
+		s.connectAuthMu.Lock()
+		if auth.requestID == requestID {
+			auth.requestID = ""
+		}
+		s.connectAuthMu.Unlock()
+		s.respond(from, sf, wire.SigConnectReportRsp, errPayload("invalid connect report signature"), addr)
+		return
+	}
+
+	s.connectAuthMu.Lock()
+	if auth.reported || time.Now().After(auth.expire) {
+		if auth.reported && auth.requestID == requestID {
+			s.connectAuthMu.Unlock()
+			s.respond(from, sf, wire.SigConnectReportRsp, errPayload(""), addr)
+			return
+		}
+		s.connectAuthMu.Unlock()
+		s.respond(from, sf, wire.SigConnectReportRsp, errPayload("connect report already recorded"), addr)
+		return
+	}
+	auth.reported = true
+	auth.requestID = requestID
+	s.connectAuthMu.Unlock()
+
+	if s.lifetime != nil {
+
+		s.lifetime.recordConnect(udpAttempt, udpSuccess, udpTimeout, tcpAttempt, tcpSuccess, tcpTimeout, sessionSuccess, transport)
+	}
+	result := "failure"
+	status := "failed"
+	if sessionSuccess {
+		result = "success"
+		status = "completed"
+	}
+	s.addEvent(Event{
+		Kind: "connect", Text: fmt.Sprintf("连接结果: %d -> 设备 %d (%s)", reporterID, targetID, result),
+		Status: status, Result: result, Transport: transport, ActorID: reporterID, ActorName: actorName,
+		ActorAddr: addr.String(), TargetID: targetID, TargetName: targetName, TargetAddr: targetAddr,
+		Error: func() string {
+			if result == "failure" {
+				return "session failed"
+			}
+			return ""
+		}(), LatencyMS: int64(durationMs),
+	})
+	s.respond(from, sf, wire.SigConnectReportRsp, errPayload(""), addr)
+}
+
+// udpOfTCP TCP 地址转 UDPAddr（仅寻址用途；nil 安全）。
+
+func udpOfTCP(t *net.TCPAddr) net.UDPAddr {
+	if t == nil {
+		return net.UDPAddr{}
+	}
+	return net.UDPAddr{IP: t.IP, Port: t.Port}
+}
+
+// lookupByAddrLocked 按地址查找设备（调用方须持有 s.mu）。
+func (s *Server) lookupByAddrLocked(addr *net.UDPAddr) *device {
+	for _, d := range s.devices {
+		if d.addr != nil && d.addr.IP.Equal(addr.IP) && d.addr.Port == addr.Port {
+			return d
+		}
+	}
+	return nil
+}
+
+func (s *Server) sendPunchReq(targetID uint32, devAddr, ctrlAddr *net.UDPAddr, ctrlNAT uint8, ctrlCands []wire.Cand, chalNonce []byte, isSwarm bool) {
+	w := wire.NewBuf(96).U32(targetID)
+	w.Addr(ctrlAddr)
+	w.U8(ctrlNAT).Raw(chalNonce).U8(func() byte {
+		if isSwarm {
+			return 1
+		}
+		return 0
+	}())
+	encodeCands(w, ctrlCands)
+	payload := w.Bytes()
+	ch := s.waitPunchAck(string(chalNonce))
+	defer s.dropPunchAck(string(chalNonce))
+	for i := 0; i < 5; i++ {
+		select {
+		case <-ch:
+			return
+		default:
+		}
+		sf := wire.SignFrame{ReqID: 0, Type: wire.SigPunchReq, Payload: payload}
+		pkt := make([]byte, 0, wire.HeaderSz+wire.SignFrameHdr+len(payload))
+		pkt = pkt[:wire.HeaderSz]
+		wire.PutHeader(pkt, wire.TypeSignaling)
+		pkt = append(pkt, wire.MarshalSign(&sf, nil)...)
+		_, err := s.main.WriteToUDP(pkt, devAddr)
+		s.addEvent(Event{
+			Kind: "connect", Text: fmt.Sprintf("发送 PUNCH_REQ: 目标 %d", targetID),
+			Status: "sent", Result: "punch_requested", TargetID: targetID,
+			ActorAddr: ctrlAddr.String(), TargetAddr: devAddr.String(),
+		})
+		if err != nil {
+			s.logf("PUNCH_REQ 发送失败: target=%d addr=%s err=%v", targetID, devAddr, err)
+		}
+
+		select {
+		case <-ch:
+			return
+		case <-time.After(400 * time.Millisecond):
+		}
+	}
+	s.logf("警告: 设备 %d 未确认 PUNCH_REQ（可能离线）", targetID)
+	s.addEvent(Event{
+		Kind: "connect", Text: fmt.Sprintf("PUNCH_REQ 超时: 目标 %d", targetID),
+		Status: "timeout", Result: "punch_ack_timeout", TargetID: targetID,
+		ActorAddr: ctrlAddr.String(), TargetAddr: devAddr.String(), Error: "punch ack timeout",
+	})
+
+}
+
+func (s *Server) waitPunchAck(key string) chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ch, ok := s.punchAcks[key]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		s.punchAcks[key] = ch
+	}
+	return ch
+}
+
+func (s *Server) dropPunchAck(key string) {
+	s.mu.Lock()
+	delete(s.punchAcks, key)
+	s.mu.Unlock()
+}
+
+func (s *Server) notifyPunchAck(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ch, ok := s.punchAcks[key]; ok {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// ---------- 后台清理 ----------
+
+func (s *Server) gcLoop() {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			s.mu.Lock()
+			now := time.Now()
+			for k, ch := range s.chalsByKey {
+				if now.After(ch.expire) {
+					delete(s.chalsByKey, k)
+				}
+			}
+			s.mu.Unlock()
+			s.connectAuthMu.Lock()
+			for k, auth := range s.connectAuth {
+				if now.After(auth.expire) {
+					delete(s.connectAuth, k)
+				}
+			}
+			s.connectAuthMu.Unlock()
+			s.rl.cleanup(10 * time.Minute)
+		case <-s.closed:
+			return
+		}
+	}
+}
+
+// ---------- 编解码（与 signaling 包对齐） ----------
+
+func encodeCands(w *wire.Buf, cands []wire.Cand) {
+	var valid []wire.Cand
+	for _, c := range cands {
+		if c.Addr.IP != nil {
+			valid = append(valid, c)
+		}
+	}
+	w.U8(uint8(len(valid)))
+	for _, c := range valid {
+		typ := uint8(signaling.CandLAN)
+		if !wire.IsLanIP(c.Addr.IP) {
+			typ = signaling.CandPublic
+		}
+		w.U8(typ)
+		w.Raw(wire.AppendCand(nil, &c))
+	}
+}
+
+func decodeCandsStrict(r *wire.Rd) ([]wire.Cand, error) {
+	n := int(r.U8())
+	if r.Err() != nil {
+		return nil, r.Err()
+	}
+	out := make([]wire.Cand, 0, n)
+	for i := 0; i < n; i++ {
+		class := r.U8()
+		if class != signaling.CandLAN && class != signaling.CandPublic {
+			return nil, fmt.Errorf("invalid candidate class")
+		}
+		c := r.CandStrict()
+		if r.Err() != nil || c == nil {
+			if r.Err() != nil {
+				return nil, r.Err()
+			}
+			return nil, fmt.Errorf("invalid candidate")
+		}
+		out = append(out, *c)
+	}
+	return out, nil
+}
