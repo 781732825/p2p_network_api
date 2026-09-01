@@ -328,27 +328,6 @@ func (f *swarmSessionFetcher) ReportGood(n int) {
 	}
 }
 
-// ShareDownloadedFile 注册已下载文件为可供应的 swarm 块源（不写 tracker，
-// 用于已有清单的场景；完整申报请用 ShareFile/registerShare）。
-func (n *Node) ShareDownloadedFile(fileKey, localPath string) {
-	n.swarmMu.Lock()
-	if n.swarmFiles[fileKey] == nil {
-		n.swarmFiles[fileKey] = &swarmShare{Path: localPath}
-	} else {
-		n.swarmFiles[fileKey].Path = localPath
-	}
-	n.swarmMu.Unlock()
-}
-
-// DownloadFiles 下载多文件列表（顺序执行，共享限速）。
-func (n *Node) DownloadFiles(tasks []*swarm.DownloadTask) []error {
-	errs := make([]error, len(tasks))
-	for i, t := range tasks {
-		errs[i] = n.DownloadFile(t)
-	}
-	return errs
-}
-
 // SessionCount 返回活动会话数。
 func (n *Node) SessionCount() int {
 	return int(n.sessCount.Load())

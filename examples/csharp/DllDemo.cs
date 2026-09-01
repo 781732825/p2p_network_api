@@ -1,23 +1,39 @@
-// C# 通过 P/Invoke 调用 p2p.dll 的完整示例。
-// 编译: csc DllDemo.cs  (或放入任意 C# 工程)
-// 运行: DllDemo.exe <服务器地址>   例如 DllDemo.exe 127.0.0.1:9000
+// DllDemo.cs —— C# 通过 P/Invoke 调用 p2p.dll 完整演示（轮询模式）。
+// 覆盖：节点启动（含 DeviceKey 固定身份）、群发、连接、双向消息、确认消息、
+//       文件收发进度（P2P/HTTP 分块）、统计/诊断 JSON、事件轮询线程。
+//
+// 编译: csc DllDemo.cs   （或放入任意 C# 工程；.NET Framework 4.x / .NET 6+ 均可）
+// 运行: DllDemo.exe <服务器地址> <对端ID> <对端KEY>
+//       注意 p2p-windows-amd64.dll（64 位）或 p2p-windows-386.dll（32 位，改名 p2p.dll）
+//       需与本程序位数一致并放在同目录。
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 class DllDemo
 {
-    // ----- p2p.dll C ABI -----
-    [DllImport("p2p.dll", CallingConvention = CallingConvention.Winapi)] static extern long p2p_node_start(string server, string downloadDir, string name);
-    [DllImport("p2p.dll", CallingConvention = CallingConvention.Winapi)] static extern long p2p_node_id(long node);
-    [DllImport("p2p.dll", CallingConvention = CallingConvention.Winapi)] static extern int p2p_node_key(long node, byte[] buf, int cap);
-    [DllImport("p2p.dll", CallingConvention = CallingConvention.Winapi)] static extern int p2p_node_nat(long node);
-    [DllImport("p2p.dll", CallingConvention = CallingConvention.Winapi)] static extern long p2p_connect(long node, string peerId, string key);
-    [DllImport("p2p.dll", CallingConvention = CallingConvention.Winapi)] static extern int p2p_send(long session, byte[] data, int len);
-    [DllImport("p2p.dll", CallingConvention = CallingConvention.Winapi)] static extern long p2p_send_file(long session, string path);
-    [DllImport("p2p.dll", CallingConvention = CallingConvention.Winapi)] static extern void p2p_close_session(long session);
-    [DllImport("p2p.dll", CallingConvention = CallingConvention.Winapi)] static extern void p2p_node_stop(long node);
-    [DllImport("p2p.dll", CallingConvention = CallingConvention.Winapi)] static extern int p2p_last_error(byte[] buf, int cap);
+    const string DllName = "p2p.dll";
+
+    // ----- p2p.dll C ABI（与 cgo/p2p.h 一致，共 29 个公开导出） -----
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_version();
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern IntPtr p2p_version_string();
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern long p2p_node_start(string server, string downloadDir, string name);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern long p2p_node_start_id(string server, string downloadDir, string name, string deviceKey);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern void p2p_node_stop(long node);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern long p2p_node_id(long node);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_node_key(long node, byte[] buf, int cap);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_node_nat(long node);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern long p2p_connect(long node, string peerId, string key);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_send(long session, byte[] data, int len);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_send_with_ack(long session, byte[] data, int len, int timeoutMs);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_broadcast_message(long node, byte[] data, int len);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern long p2p_send_file(long session, string path);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern void p2p_close_session(long session);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_poll_event(long node, ref P2PEvent ev);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_get_stats(long node, byte[] buf, int cap);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_diagnose(long node, byte[] buf, int cap);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_last_error(byte[] buf, int cap);
 
     [StructLayout(LayoutKind.Sequential)]
     struct P2PEvent
@@ -34,8 +50,8 @@ class DllDemo
         public long num3;
         public long num4;
     }
-    [DllImport("p2p.dll", CallingConvention = CallingConvention.Winapi)] static extern int p2p_poll_event(long node, ref P2PEvent ev);
 
+    // 启动时校验 p2p_event 布局与 DLL ABI 一致（32 位: num3@64 总长80；64 位: num3@72 总长88）
     static DllDemo()
     {
         int expectedNum3 = IntPtr.Size == 4 ? 64 : 72;
@@ -45,15 +61,16 @@ class DllDemo
         int actualNum4 = Marshal.OffsetOf(typeof(P2PEvent), "num4").ToInt32();
         int actualSize = Marshal.SizeOf(typeof(P2PEvent));
         if (actualNum3 != expectedNum3 || actualNum4 != expectedNum4 || actualSize != expectedSize)
-            throw new TypeLoadException("p2p_event ABI mismatch");
+            throw new TypeLoadException($"p2p_event ABI mismatch: num3@{actualNum3} num4@{actualNum4} size={actualSize}");
     }
+
     const int EV_MESSAGE = 1, EV_SESSION_STATE = 2, EV_FILE_PROGRESS = 3, EV_FILE_DONE = 4;
 
     static string LastError()
     {
-        var buf = new byte[4096];
+        var buf = new byte[8192];
         int n = p2p_last_error(buf, buf.Length);
-        return n < 0 ? "(buffer too small)" : Encoding.UTF8.GetString(buf, 0, n);
+        return n < 0 ? "(error)" : Encoding.UTF8.GetString(buf, 0, n);
     }
 
     static string PtrToUtf8(IntPtr p, int len)
@@ -64,41 +81,65 @@ class DllDemo
         return Encoding.UTF8.GetString(b);
     }
 
-    [STAThread]
+    /// 读取统计/诊断 JSON；DLL 返回负值 = 所需缓冲大小，自动扩容重取。
+    static string ReadJson(long node, bool stats)
+    {
+        int size = 65536;
+        for (int i = 0; i < 2; i++)
+        {
+            var buf = new byte[size];
+            int n = stats ? p2p_get_stats(node, buf, size) : p2p_diagnose(node, buf, size);
+            if (n >= 0) return Encoding.UTF8.GetString(buf, 0, n);
+            size = -n;
+        }
+        return "";
+    }
+
     static void Main(string[] args)
     {
-        string server = args.Length > 0 ? args[0] : "127.0.0.1:9000";
+        if (args.Length < 3)
+        {
+            Console.WriteLine("用法: DllDemo <服务器地址> <对端ID> <对端KEY>");
+            return;
+        }
+        string server = args[0];
+        Console.WriteLine("P2P 框架版本: " + p2p_version() + " " + Marshal.PtrToStringAnsi(p2p_version_string()));
 
-        long node = p2p_node_start(server, "downloads", "");
+        // 固定身份：同 deviceKey 永远得到同一 ID/KEY；改用 p2p_node_start 则每次启动新身份
+        string deviceKey = Environment.GetEnvironmentVariable("P2P_DEVICE_KEY") ?? "csharp-demo-stable-key";
+        long node = p2p_node_start_id(server, "downloads", "csharp-demo", deviceKey);
         if (node < 0) { Console.WriteLine("启动失败: " + LastError()); return; }
 
         var keyBuf = new byte[64];
         int keyLen = p2p_node_key(node, keyBuf, keyBuf.Length);
         Console.WriteLine("本机 ID : " + p2p_node_id(node));
-        Console.WriteLine("本机 KEY: " + Encoding.UTF8.GetString(keyBuf, 0, keyLen));
+        Console.WriteLine("本机 KEY: " + Encoding.UTF8.GetString(keyBuf, 0, Math.Max(0, keyLen)));
         Console.WriteLine("本机 NAT: " + p2p_node_nat(node));
 
-        Console.WriteLine("输入对端 ID 和 KEY 开始连接，输入格式: <ID> <KEY>，直接回车退出");
-        var line = Console.ReadLine();
-        if (line == null || line.Trim() == "") { p2p_node_stop(node); return; }
-        var parts = line.Trim().Split(' ');
-        if (parts.Length < 2) { Console.WriteLine("参数错误"); return; }
+        long sess = p2p_connect(node, args[1], args[2]);
+        if (sess < 0)
+        {
+            Console.WriteLine("连接失败:\n" + LastError());
+            p2p_node_stop(node);
+            return;
+        }
+        Console.WriteLine("连接成功! 命令: 直接输入发消息 / sendfile <路径> / ack <文本> / bc <文本> / quit");
 
-        long sess = p2p_connect(node, parts[0], parts[1]);
-        if (sess < 0) { Console.WriteLine("连接失败:\n" + LastError()); p2p_node_stop(node); return; }
-        Console.WriteLine("连接成功! 输入消息发送，quit 退出。");
+        // 群发演示：向本节点全部活动会话统一发送
+        var bcMsg = Encoding.UTF8.GetBytes("hello to all sessions");
+        Console.WriteLine("群发完成: " + p2p_broadcast_message(node, bcMsg, bcMsg.Length) + " 个会话收到");
 
-        // 后台线程轮询事件
-        var pollThread = new System.Threading.Thread(() =>
+        // 后台轮询事件
+        var pollThread = new Thread(() =>
         {
             var ev = new P2PEvent();
             while (true)
             {
-                if (p2p_poll_event(node, ref ev) == 0) { System.Threading.Thread.Sleep(20); continue; }
+                if (p2p_poll_event(node, ref ev) == 0) { Thread.Sleep(20); continue; }
                 switch (ev.evType)
                 {
                     case EV_MESSAGE:
-                        Console.WriteLine("[消息] " + PtrToUtf8(ev.data, ev.dataLen));
+                        Console.WriteLine("[消息·会话" + ev.session + "] " + PtrToUtf8(ev.data, ev.dataLen));
                         break;
                     case EV_SESSION_STATE:
                         Console.WriteLine(ev.num1 == 1 ? "[+] 会话连入: " + PtrToUtf8(ev.text, 256)
@@ -106,10 +147,12 @@ class DllDemo
                         break;
                     case EV_FILE_PROGRESS:
                         if (ev.num2 > 0)
-                            Console.Write("[文件] {0:F1}%  {1:F2} MB/s\r", ev.num1 * 100.0 / ev.num2, ev.speed / 1024 / 1024);
+                            Console.Write("[文件] {0:F1}%  {1:F2} MB/s  [P2P块:{2} HTTP块:{3}]\r",
+                                ev.num1 * 100.0 / ev.num2, ev.speed / 1024 / 1024, ev.num3, ev.num4);
                         break;
                     case EV_FILE_DONE:
-                        Console.WriteLine(ev.num1 == 1 ? "[文件] 传输完成并通过校验" : "[文件] 传输失败: " + PtrToUtf8(ev.text, 256));
+                        Console.WriteLine(ev.num1 == 1 ? "\n[文件] 传输完成并通过校验"
+                                                       : "\n[文件] 传输失败: " + PtrToUtf8(ev.text, 256));
                         break;
                 }
             }
@@ -117,14 +160,49 @@ class DllDemo
         pollThread.IsBackground = true;
         pollThread.Start();
 
-        while (true)
+        try
         {
-            var cmd = Console.ReadLine();
-            if (cmd == null || cmd.Trim() == "quit") break;
-            if (!string.IsNullOrEmpty(cmd))
-                p2p_send(sess, Encoding.UTF8.GetBytes(cmd), Encoding.UTF8.GetByteCount(cmd));
+            while (true)
+            {
+                var cmd = Console.ReadLine();
+                if (cmd == null || cmd.Trim() == "quit" || cmd.Trim() == "exit") break;
+                if (string.IsNullOrEmpty(cmd)) continue;
+                if (cmd.StartsWith("sendfile "))
+                {
+                    p2p_send_file(sess, cmd.Substring(9).Trim());
+                }
+                else if (cmd.StartsWith("ack "))
+                {
+                    var data = Encoding.UTF8.GetBytes(cmd.Substring(4).Trim());
+                    Console.WriteLine(p2p_send_with_ack(sess, data, data.Length, 5000) == 0
+                        ? "对方已确认收到" : "未获确认（超时）");
+                }
+                else if (cmd.StartsWith("bc "))
+                {
+                    var data = Encoding.UTF8.GetBytes(cmd.Substring(3).Trim());
+                    Console.WriteLine("群发: " + p2p_broadcast_message(node, data, data.Length) + " 个会话收到");
+                }
+                else if (cmd == "stats")
+                {
+                    Console.WriteLine(ReadJson(node, true));
+                }
+                else if (cmd == "diag")
+                {
+                    Console.WriteLine(ReadJson(node, false));
+                }
+                else
+                {
+                    var data = Encoding.UTF8.GetBytes(cmd);
+                    p2p_send(sess, data, data.Length);
+                }
+            }
         }
-        p2p_close_session(sess);
-        p2p_node_stop(node);
+        finally
+        {
+            Console.WriteLine("── 统计 ──\n" + ReadJson(node, true));
+            Console.WriteLine("── 诊断 ──\n" + ReadJson(node, false));
+            p2p_close_session(sess);
+            p2p_node_stop(node);
+        }
     }
 }

@@ -130,14 +130,15 @@ go build -buildmode=c-shared -o libp2p.so ./cgo      # Linux
 # 或直接运行 scripts/build-dll.cmd
 ```
 
-导出函数（28 个公开 `p2p_*` 符号）：`p2p_version / p2p_version_string / p2p_node_start / p2p_set_api_secret / p2p_node_start_id / p2p_node_stop / p2p_node_id / p2p_node_key / p2p_node_nat / p2p_connect / p2p_send / p2p_send_with_ack / p2p_send_file / p2p_download_file / p2p_download_file_sha / p2p_download_cancel / p2p_share_file / p2p_set_upload_limit / p2p_set_download_limit / p2p_set_swarm_keys / p2p_group_members / p2p_set_download_workers / p2p_close_session / p2p_poll_event / p2p_set_callbacks / p2p_get_stats / p2p_diagnose / p2p_last_error`。
+导出函数（29 个公开 `p2p_*` 符号）：`p2p_version / p2p_version_string / p2p_node_start / p2p_set_api_secret / p2p_node_start_id / p2p_node_stop / p2p_node_id / p2p_node_key / p2p_node_nat / p2p_connect / p2p_send / p2p_send_with_ack / p2p_broadcast_message / p2p_send_file / p2p_download_file / p2p_download_file_sha / p2p_download_cancel / p2p_share_file / p2p_set_upload_limit / p2p_set_download_limit / p2p_set_swarm_keys / p2p_group_members / p2p_set_download_workers / p2p_close_session / p2p_poll_event / p2p_set_callbacks / p2p_get_stats / p2p_diagnose / p2p_last_error`。
 
 `p2p_*_impl` 仅是 cgo 内部实现符号，不属于发布 ABI。`cgo/p2p.h` 是稳定 public header；`scripts/build-all.sh` 生成 DLL 后把它复制为 `dist/p2p-windows-amd64.h` 和 `dist/p2p-windows-386.h`，自动生成头另存为对应的 `.generated.h`。
 
 - **轮询模式**：`p2p_poll_event`（易语言、Python ctypes 等任何环境）
 - **回调模式**：`p2p_set_callbacks` 注册 C 函数指针（C# 委托等）
 - **ABI 检查**：`python scripts/check-abi.py` 比较 `cgo/exports_stdcall.c` 的公开 wrapper 与 `cgo/p2p.h` 的函数名，并拒绝 `*_impl` 泄漏；`scripts/build-all.sh` 在 Python 可用时自动运行。
-示例：[examples/csharp/DllDemo.cs](examples/csharp/DllDemo.cs)、[examples/python/dll_demo.py](examples/python/dll_demo.py)、[examples/c/demo.c](examples/c/demo.c)。
+示例：[examples/c/demo.c](examples/c/demo.c)、[examples/cpp/demo.cpp](examples/cpp/demo.cpp)、[examples/csharp/DllDemo.cs](examples/csharp/DllDemo.cs)、[examples/python/dll_demo.py](examples/python/dll_demo.py)、[examples/java/Demo.java](examples/java/Demo.java)、[examples/go/demo.go](examples/go/demo.go)（Go 原生库）。
+Linux so 构建与使用：[examples/linux/README.md](examples/linux/README.md)（含 Makefile）。
 
 ## 项目结构
 
@@ -155,7 +156,7 @@ pkg/endpoint         单 socket 复用与分发
 pkg/wire             线上包格式
 pkg/lossy            弱网模拟
 cgo/                 DLL/so 导出层
-examples/            C / C# / Python 调用示例
+examples/            C / C++ / C# / Python / Java / Go 调用示例 + Linux so 指南
 ```
 
 ## 测试

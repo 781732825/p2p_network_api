@@ -51,6 +51,27 @@ build linux 386   linux-386   ""
 build linux arm   linux-arm   "" "GOARM=7"
 build linux arm64 linux-arm64 ""
 
+# Linux 共享库 libp2p-<label>.so（cgo c-shared）。
+# CGO 交叉编译 Linux so 需要对应目标平台的 C 交叉工具链
+#（amd64: x86_64-linux-gnu-gcc / musl-gcc；arm64: aarch64-linux-gnu-gcc），
+# Windows 上通常没有，脚本检测不到时跳过；在 Linux 原生环境运行本脚本
+# 会自动产出 libp2p-linux-<本机架构>.so（也可用 examples/linux/Makefile）。
+linux_so() {
+    local goarch=$1 cc=$2 label=$3
+    if command -v "$cc" >/dev/null 2>&1; then
+        echo "==> linux/$goarch so (c-shared, CC=$cc)"
+        CC="$cc" GOOS=linux GOARCH=$goarch CGO_ENABLED=1 \
+            go build -buildmode=c-shared -o "$OUT/libp2p-$label.so" ./cgo
+        mv "$OUT/libp2p-$label.h" "$OUT/libp2p-$label.generated.h"
+        cp cgo/p2p.h "$OUT/libp2p-$label.h"
+    else
+        echo "跳过 linux/$goarch so：未找到交叉工具链 $cc（Linux 原生或装交叉 gcc 后自动产出）"
+    fi
+}
+linux_so amd64 x86_64-linux-gnu-gcc linux-amd64
+linux_so amd64 musl-gcc linux-amd64-musl
+linux_so arm64 aarch64-linux-gnu-gcc linux-arm64
+
 # Windows DLL（需要 PATH 中有 MinGW-w64 gcc；缺失则跳过）
 # 注意：必须把 C:\msys64\mingw64\bin 放到 PATH 最前——否则 Git 自带的
 # Git\mingw64\bin 中的旧版运行时 DLL 会被 cc1.exe 误加载，触发

@@ -1,17 +1,21 @@
-// Demo.java — Java 通过 JNA 调用 p2p.dll / libp2p.so 演示。
-// 编译与运行:
-//   1. 下载 JNA: https://github.com/java-native-access/jna
-//   2. javac -cp jna.jar Demo.java
-//   3. java -cp .:jna.jar Demo <服务器地址> <对端ID> <对端KEY>
+// Demo.java — Java 通过 JNA 调用 p2p.dll / libp2p.so 完整演示（轮询模式）。
+// 覆盖：节点启动（含 DeviceKey 固定身份）、群发、连接、双向消息、确认消息、
+//       文件收发进度（P2P/HTTP 分块）、统计/诊断 JSON、优雅退出。
+//
+// 前置：下载 JNA（https://github.com/java-native-access/jna）jna.jar 与 jna-platform.jar
+// 编译: javac -cp "jna.jar;jna-platform.jar" Demo.java     (Linux 用 : 分隔)
+// 运行: java -cp ".;jna.jar;jna-platform.jar" -Djna.library.path=<so/dll目录> \
+//           Demo <服务器地址> <对端ID> <对端KEY>
+// Linux 提示: -Djna.library.path=../../dist 会自动匹配 libp2p.so
 import com.sun.jna.*;
-import com.sun.jna.ptr.*;
 import com.sun.jna.Structure;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Scanner;
 
 public class Demo {
-    // ----- p2p_event 结构体 -----
+    /** p2p_event 结构（与 cgo/p2p.h 一致；64 位总长 88，num3@72 num4@80） */
     @Structure.FieldOrder({"ev_type", "session", "file_id", "num1", "num2",
                            "speed", "text", "data", "data_len", "num3", "num4"})
     public static class P2PEvent extends Structure {
@@ -34,24 +38,28 @@ public class Demo {
         }
     }
 
-    // ----- JNA 接口映射 -----
     public interface P2P extends Library {
         P2P INSTANCE = Native.load(
-            System.getProperty("os.name").toLowerCase().contains("win") ? "p2p" : "p2p",
-            P2P.class
-        );
+            System.getProperty("os.name", "").toLowerCase().contains("win") ? "p2p" : "p2p",
+            P2P.class);
 
         int p2p_version();
+        String p2p_version_string();
         long p2p_node_start(String server, String downloadDir, String name);
+        long p2p_node_start_id(String server, String downloadDir, String name, String deviceKey);
         void p2p_node_stop(long node);
         long p2p_node_id(long node);
         int p2p_node_key(long node, byte[] buf, int cap);
         int p2p_node_nat(long node);
         long p2p_connect(long node, String peerId, String key);
         int p2p_send(long session, byte[] data, int len);
+        int p2p_send_with_ack(long session, byte[] data, int len, int timeoutMs);
+        int p2p_broadcast_message(long node, byte[] data, int len);
         long p2p_send_file(long session, String path);
         void p2p_close_session(long session);
         int p2p_poll_event(long node, P2PEvent ev);
+        int p2p_get_stats(long node, byte[] buf, int cap);
+        int p2p_diagnose(long node, byte[] buf, int cap);
         int p2p_last_error(byte[] buf, int cap);
     }
 
@@ -60,58 +68,78 @@ public class Demo {
     static final int P2P_EV_FILE_PROGRESS = 3;
     static final int P2P_EV_FILE_DONE = 4;
 
+    static String lastError(P2P p2p) {
+        byte[] buf = new byte[8192];
+        int n = p2p.p2p_last_error(buf, buf.length);
+        return n < 0 ? "(error)" : new String(buf, 0, n, StandardCharsets.UTF_8);
+    }
+
+    /** 读统计/诊断 JSON；返回负值=所需大小，自动扩容重取。 */
+    static String readJson(P2P p2p, long node, boolean stats) {
+        int size = 65536;
+        for (int i = 0; i < 2; i++) {
+            byte[] buf = new byte[size];
+            int n = stats ? p2p.p2p_get_stats(node, buf, size) : p2p.p2p_diagnose(node, buf, size);
+            if (n >= 0) return new String(buf, 0, n, StandardCharsets.UTF_8);
+            size = -n;
+        }
+        return "";
+    }
+
     public static void main(String[] args) {
         if (args.length < 3) {
             System.out.println("用法: Demo <服务器地址> <对端ID> <对端KEY>");
             return;
         }
         P2P p2p = P2P.INSTANCE;
-        System.out.println("P2P v" + p2p.p2p_version());
+        System.out.println("P2P 框架版本: " + p2p.p2p_version() + " " + p2p.p2p_version_string());
 
-        long node = p2p.p2p_node_start(args[0], "downloads", "");
+        // 固定身份（同 deviceKey 永远同 ID/KEY）；改用 p2p_node_start(server, dir, name) 则为一次性身份
+        String deviceKey = System.getenv().getOrDefault("P2P_DEVICE_KEY", "java-demo-stable-key");
+        long node = p2p.p2p_node_start_id(args[0], "downloads", "java-demo", deviceKey);
         if (node < 0) {
-            byte[] err = new byte[4096];
-            p2p.p2p_last_error(err, err.length);
-            System.out.println("启动失败: " + new String(err).trim());
+            System.out.println("启动失败: " + lastError(p2p));
             return;
         }
 
         byte[] keyBuf = new byte[64];
         int keyLen = p2p.p2p_node_key(node, keyBuf, keyBuf.length);
         System.out.println("本机 ID : " + p2p.p2p_node_id(node));
-        System.out.println("本机 KEY: " + new String(keyBuf, 0, keyLen));
+        System.out.println("本机 KEY: " + new String(keyBuf, 0, Math.max(0, keyLen), StandardCharsets.UTF_8));
         System.out.println("本机 NAT: " + p2p.p2p_node_nat(node));
 
         long sess = p2p.p2p_connect(node, args[1], args[2]);
         if (sess < 0) {
-            byte[] err = new byte[4096];
-            p2p.p2p_last_error(err, err.length);
-            System.out.println("连接失败:\n" + new String(err).trim());
+            System.out.println("连接失败:\n" + lastError(p2p));
             p2p.p2p_node_stop(node);
             return;
         }
-        System.out.println("连接成功! 输入消息发送，quit 退出");
+        System.out.println("连接成功! 命令: 直接输入发消息 / sendfile <路径> / ack <文本> / bc <文本> / quit");
 
-        // 事件轮询线程
-        Thread pollThread = new Thread(() -> {
+        // 群发演示
+        byte[] bcMsg = "hello to all sessions".getBytes(StandardCharsets.UTF_8);
+        System.out.println("群发完成: " + p2p.p2p_broadcast_message(node, bcMsg, bcMsg.length) + " 个会话收到");
+
+        Thread poller = new Thread(() -> {
             P2PEvent ev = new P2PEvent();
-            while (true) {
+            while (!Thread.currentThread().isInterrupted()) {
                 if (p2p.p2p_poll_event(node, ev) == 0) {
                     try { Thread.sleep(20); } catch (InterruptedException e) { break; }
                     continue;
                 }
                 switch (ev.ev_type) {
-                case P2P_EV_MESSAGE:
+                case P2P_EV_MESSAGE: {
                     byte[] msg = ev.data.getByteArray(0, ev.data_len);
-                    System.out.println("[消息] " + new String(msg));
+                    System.out.println("[消息·会话" + ev.session + "] " + new String(msg, StandardCharsets.UTF_8));
                     break;
+                }
                 case P2P_EV_SESSION_STATE:
                     System.out.println(ev.num1 == 1 ? "[+] 会话连入" : "[-] 会话关闭");
                     break;
                 case P2P_EV_FILE_PROGRESS:
                     if (ev.num2 > 0)
-                        System.out.printf("\r[文件] %.1f%%  %.2f MB/s",
-                            ev.num1 * 100.0 / ev.num2, ev.speed / 1024 / 1024);
+                        System.out.printf("\r[文件] %.1f%%  %.2f MB/s  [P2P块:%d HTTP块:%d]",
+                            ev.num1 * 100.0 / ev.num2, ev.speed / 1024 / 1024, ev.num3, ev.num4);
                     break;
                 case P2P_EV_FILE_DONE:
                     System.out.println(ev.num1 == 1 ? "\n[文件] 完成" : "\n[文件] 失败");
@@ -119,17 +147,42 @@ public class Demo {
                 }
             }
         });
-        pollThread.setDaemon(true);
-        pollThread.start();
+        poller.setDaemon(true);
+        poller.start();
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            p2p.p2p_close_session(sess);
+            p2p.p2p_node_stop(node);
+        }));
 
         Scanner scanner = new Scanner(System.in);
-        while (true) {
-            String line = scanner.nextLine();
-            if (line == null || line.equals("quit") || line.equals("exit")) break;
-            byte[] data = line.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            p2p.p2p_send(sess, data, data.length);
+        try {
+            while (true) {
+                String line = scanner.nextLine();
+                if (line == null || line.equals("quit") || line.equals("exit")) break;
+                if (line.startsWith("sendfile ")) {
+                    p2p.p2p_send_file(sess, line.substring(9).trim());
+                } else if (line.startsWith("ack ")) {
+                    byte[] data = line.substring(4).trim().getBytes(StandardCharsets.UTF_8);
+                    System.out.println(p2p.p2p_send_with_ack(sess, data, data.length, 5000) == 0
+                        ? "对方已确认收到" : "未获确认（超时）");
+                } else if (line.startsWith("bc ")) {
+                    byte[] data = line.substring(3).trim().getBytes(StandardCharsets.UTF_8);
+                    System.out.println("群发: " + p2p.p2p_broadcast_message(node, data, data.length) + " 个会话收到");
+                } else if (line.equals("stats")) {
+                    System.out.println(readJson(p2p, node, true));
+                } else if (line.equals("diag")) {
+                    System.out.println(readJson(p2p, node, false));
+                } else if (!line.isEmpty()) {
+                    byte[] data = line.getBytes(StandardCharsets.UTF_8);
+                    p2p.p2p_send(sess, data, data.length);
+                }
+            }
+        } finally {
+            System.out.println("── 统计 ──\n" + readJson(p2p, node, true));
+            System.out.println("── 诊断 ──\n" + readJson(p2p, node, false));
+            p2p.p2p_close_session(sess);
+            p2p.p2p_node_stop(node);
         }
-        p2p.p2p_close_session(sess);
-        p2p.p2p_node_stop(node);
     }
 }

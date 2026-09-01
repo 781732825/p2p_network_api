@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Python ctypes 调用 p2p.dll 演示（轮询模式）。
+"""Python ctypes 调用 p2p.dll / libp2p.so 演示（轮询模式，跨平台）。
+
+覆盖：节点启动（含 DeviceKey 固定身份）、群发、连接、双向消息、确认消息、
+文件收发进度（P2P/HTTP 分块统计）、下载、限速、统计/诊断 JSON。
 
 用法:
     python dll_demo.py <服务器地址> <对端ID> <对端KEY>
     python dll_demo.py 127.0.0.1:9000 123456789 abcdefgh12
+
+库路径:
+    默认 Windows 找 p2p.dll、其他平台找 libp2p.so（当前目录）；
+    可用环境变量 LIBP2P_SO 指定完整路径，例如:
+        LIBP2P_SO=../../dist/libp2p-linux-amd64.so python3 dll_demo.py ...
 """
 import ctypes
+import os
 import sys
 import threading
 import time
@@ -34,6 +43,7 @@ class P2PEvent(ctypes.Structure):
 
 
 def check_event_layout():
+    """校验 p2p_event 结构布局与 DLL ABI 一致（32/64 位各自不同）。"""
     expected_num3 = 64 if ctypes.sizeof(ctypes.c_void_p) == 4 else 72
     expected_num4 = expected_num3 + ctypes.sizeof(ctypes.c_longlong)
     expected_size = 80 if ctypes.sizeof(ctypes.c_void_p) == 4 else 88
@@ -46,36 +56,78 @@ def check_event_layout():
 check_event_layout()
 
 
-def load(dll_path="p2p.dll"):
+def default_so_path():
+    """按平台与目录选择库文件：优先 LIBP2P_SO 环境变量，其次 dist/ 产物。"""
+    env = os.environ.get("LIBP2P_SO")
+    if env:
+        return env
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, "p2p.dll" if sys.platform == "win32" else "libp2p.so"),
+        os.path.join(here, "..", "..", "dist",
+                     "p2p-windows-386.dll" if sys.platform == "win32" else "libp2p-linux-amd64.so"),
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return "p2p.dll" if sys.platform == "win32" else "libp2p.so"
+
+
+def load(dll_path=None):
     loader = ctypes.WinDLL if sys.platform == "win32" else ctypes.CDLL
-    dll = loader(dll_path)  # 32位 Windows 为 __stdcall；x64 下等价
-    dll.p2p_node_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
-    dll.p2p_node_start.restype = ctypes.c_longlong
-    dll.p2p_node_id.argtypes = [ctypes.c_longlong]
-    dll.p2p_node_id.restype = ctypes.c_longlong
-    dll.p2p_node_key.argtypes = [ctypes.c_longlong, ctypes.c_char_p, ctypes.c_int]
-    dll.p2p_node_key.restype = ctypes.c_int
-    dll.p2p_node_nat.argtypes = [ctypes.c_longlong]
-    dll.p2p_node_nat.restype = ctypes.c_int
-    dll.p2p_connect.argtypes = [ctypes.c_longlong, ctypes.c_char_p, ctypes.c_char_p]
-    dll.p2p_connect.restype = ctypes.c_longlong
-    dll.p2p_send.argtypes = [ctypes.c_longlong, ctypes.c_char_p, ctypes.c_int]
-    dll.p2p_send.restype = ctypes.c_int
-    dll.p2p_send_file.argtypes = [ctypes.c_longlong, ctypes.c_char_p]
-    dll.p2p_send_file.restype = ctypes.c_longlong
-    dll.p2p_close_session.argtypes = [ctypes.c_longlong]
-    dll.p2p_node_stop.argtypes = [ctypes.c_longlong]
-    dll.p2p_poll_event.argtypes = [ctypes.c_longlong, ctypes.POINTER(P2PEvent)]
-    dll.p2p_poll_event.restype = ctypes.c_int
-    dll.p2p_last_error.argtypes = [ctypes.c_char_p, ctypes.c_int]
-    dll.p2p_last_error.restype = ctypes.c_int
+    dll = loader(dll_path or default_so_path())
+
+    def bind(name, args, restype):
+        fn = getattr(dll, name)
+        fn.argtypes = args
+        fn.restype = restype
+        return fn
+
+    c = ctypes
+    bind("p2p_version", [], c.c_int)
+    bind("p2p_version_string", [], c.c_char_p)
+    bind("p2p_node_start", [c.c_char_p, c.c_char_p, c.c_char_p], c.c_longlong)
+    bind("p2p_node_start_id", [c.c_char_p] * 4, c.c_longlong)
+    bind("p2p_node_stop", [c.c_longlong], None)
+    bind("p2p_node_id", [c.c_longlong], c.c_longlong)
+    bind("p2p_node_key", [c.c_longlong, c.c_char_p, c.c_int], c.c_int)
+    bind("p2p_node_nat", [c.c_longlong], c.c_int)
+    bind("p2p_connect", [c.c_longlong, c.c_char_p, c.c_char_p], c.c_longlong)
+    bind("p2p_send", [c.c_longlong, c.c_char_p, c.c_int], c.c_int)
+    bind("p2p_send_with_ack", [c.c_longlong, c.c_char_p, c.c_int, c.c_int], c.c_int)
+    bind("p2p_broadcast_message", [c.c_longlong, c.c_char_p, c.c_int], c.c_int)
+    bind("p2p_send_file", [c.c_longlong, c.c_char_p], c.c_longlong)
+    bind("p2p_download_file_sha",
+         [c.c_longlong, c.c_char_p, c.c_char_p, c.c_char_p, c.c_char_p], c.c_longlong)
+    bind("p2p_download_cancel", [c.c_longlong], None)
+    bind("p2p_share_file", [c.c_longlong, c.c_char_p, c.c_char_p, c.c_char_p], c.c_longlong)
+    bind("p2p_set_upload_limit", [c.c_longlong, c.c_longlong], None)
+    bind("p2p_set_download_limit", [c.c_longlong, c.c_longlong], None)
+    bind("p2p_set_swarm_keys", [c.c_longlong, c.c_char_p], c.c_int)
+    bind("p2p_close_session", [c.c_longlong], None)
+    bind("p2p_poll_event", [c.c_longlong, c.POINTER(P2PEvent)], c.c_int)
+    bind("p2p_get_stats", [c.c_longlong, c.c_char_p, c.c_int], c.c_int)
+    bind("p2p_diagnose", [c.c_longlong, c.c_char_p, c.c_int], c.c_int)
+    bind("p2p_last_error", [c.c_char_p, c.c_int], c.c_int)
     return dll
 
 
 def last_error(dll):
-    buf = ctypes.create_string_buffer(4096)
-    n = dll.p2p_last_error(buf, 4096)
-    return buf.value.decode("utf-8") if n >= 0 else "(error)"
+    buf = ctypes.create_string_buffer(8192)
+    n = dll.p2p_last_error(buf, len(buf))
+    return buf.value.decode("utf-8", "replace") if n >= 0 else "(error)"
+
+
+def read_json(fn, handle):
+    """读取统计/诊断 JSON；缓冲不足（负返回值=需求大小）时自动扩容重取。"""
+    size = 65536
+    for _ in range(2):
+        buf = ctypes.create_string_buffer(size)
+        n = fn(handle, buf, size)
+        if n >= 0:
+            return buf.value.decode("utf-8", "replace")
+        size = -n
+    return ""
 
 
 def main():
@@ -84,8 +136,13 @@ def main():
         return
     server, peer_id, peer_key = sys.argv[1], sys.argv[2], sys.argv[3]
 
-    dll = load("p2p.dll" if sys.platform == "win32" else "libp2p.so")
-    node = dll.p2p_node_start(server.encode(), b"downloads", b"")
+    dll = load()
+    print("P2P 框架版本:", dll.p2p_version(), dll.p2p_version_string().decode())
+
+    # node = dll.p2p_node_start(server.encode(), b"downloads", b"")          # 一次性身份
+    # 固定身份（同 deviceKey 永远同 ID/KEY）——取消注释以启用:
+    node = dll.p2p_node_start_id(server.encode(), b"downloads", b"py-demo",
+                                 os.environ.get("P2P_DEVICE_KEY", "my-stable-key").encode())
     if node < 0:
         print("启动失败:", last_error(dll))
         return
@@ -101,7 +158,11 @@ def main():
         print("连接失败:\n", last_error(dll))
         dll.p2p_node_stop(node)
         return
-    print("连接成功! 输入消息发送，quit 退出。文件: sendfile <路径>")
+    print("连接成功! 输入消息发送；命令: sendfile <路径> / ack <文本> / bc <文本> / quit")
+
+    # 群发演示：向全部活动会话发送
+    sent = dll.p2p_broadcast_message(node, b"hello to all sessions", 21)
+    print("群发完成: %d 个会话收到" % sent)
 
     ev = P2PEvent()
 
@@ -112,13 +173,17 @@ def main():
                 continue
             if ev.ev_type == P2P_EV_MESSAGE:
                 data = bytes(ctypes.string_at(ev.data, ev.data_len)) if ev.data else b""
-                print("[消息]", data.decode("utf-8", "replace"))
+                print("[消息·会话%d] %s" % (ev.session, data.decode("utf-8", "replace")))
             elif ev.ev_type == P2P_EV_SESSION_STATE:
-                print("[+] 会话连入" if ev.num1 == 1 else "[-] 会话关闭")
+                print("[+] 会话连入 %s" % (ev.text or b"").decode()
+                      if ev.num1 == 1 else "[-] 会话关闭 %s" % (ev.text or b"").decode())
             elif ev.ev_type == P2P_EV_FILE_PROGRESS and ev.num2 > 0:
-                print("\r[文件] %.1f%%  %.2f MB/s" % (ev.num1 * 100.0 / ev.num2, ev.speed / 1024 / 1024), end="")
+                print("\r[文件] %.1f%%  %.2f MB/s  [P2P块:%d HTTP块:%d]"
+                      % (ev.num1 * 100.0 / ev.num2, ev.speed / 1024 / 1024,
+                         ev.num3, ev.num4), end="")
             elif ev.ev_type == P2P_EV_FILE_DONE:
-                print("[文件] 完成" if ev.num1 == 1 else "[文件] 失败: %s" % (ev.text or b"").decode())
+                print("[文件] 完成" if ev.num1 == 1
+                      else "[文件] 失败: %s" % (ev.text or b"").decode())
 
     threading.Thread(target=poll_loop, daemon=True).start()
 
@@ -129,10 +194,22 @@ def main():
                 break
             if line.startswith("sendfile "):
                 dll.p2p_send_file(sess, line[9:].strip().encode())
+            elif line.startswith("ack "):
+                ok = dll.p2p_send_with_ack(sess, line[4:].strip().encode(), 0, 5000) == 0
+                print("对方已确认收到" if ok else "未获确认（超时）")
+            elif line.startswith("bc "):
+                data = line[3:].strip().encode()
+                print("群发: %d 个会话收到" % dll.p2p_broadcast_message(node, data, len(data)))
+            elif line == "stats":
+                print(read_json(dll.p2p_get_stats, node))
+            elif line == "diag":
+                print(read_json(dll.p2p_diagnose, node))
             elif line:
                 data = line.encode("utf-8")
                 dll.p2p_send(sess, data, len(data))
     finally:
+        print("── 统计 ──\n" + read_json(dll.p2p_get_stats, node))
+        print("── 诊断 ──\n" + read_json(dll.p2p_diagnose, node))
         dll.p2p_close_session(sess)
         dll.p2p_node_stop(node)
 

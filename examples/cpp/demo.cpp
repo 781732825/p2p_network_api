@@ -1,100 +1,168 @@
-// demo.cpp — C++ 调用 p2p.dll / libp2p.so 演示（轮询模式）。
+// demo.cpp —— C++17 调用 p2p.dll / libp2p.so 完整演示（轮询模式 + RAII 封装）。
+// 覆盖：节点启动/停止（RAII 自动清理）、群发、连接、双向消息、确认消息、
+//       文件收发进度、统计/诊断 JSON、std::thread 事件轮询。
+//
 // 编译:
-//   Windows: g++ demo.cpp -o demo.exe -L. -lp2p
-//   Linux:   g++ demo.cpp -o demo -L. -lp2p
+//   Windows: g++ -std=c++17 demo.cpp -o demo.exe -L. -lp2p
+//   Linux:   g++ -std=c++17 demo.cpp -o demo -L. -lp2p -pthread
+// 运行: demo <服务器地址> <对端ID> <对端KEY> [发送的文件路径]
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
 #include <cstddef>
-#include <thread>
-#include <chrono>
 #include <string>
+#include <thread>
+#include <atomic>
+#include <chrono>
+#include <vector>
 #include "../../cgo/p2p.h"
 
 #ifdef _WIN32
 #include <windows.h>
-#else
-#define Sleep(ms) std::this_thread::sleep_for(std::chrono::milliseconds(ms))
 #endif
 
-static std::string last_error(int64_t node) {
-    char buf[4096];
-    int n = p2p_last_error(buf, sizeof(buf));
-    return n >= 0 ? std::string(buf, n) : "(error)";
-}
+static std::atomic<bool> g_stop{false};
+
+namespace p2p {
+
+/* RAII 节点：析构自动 p2p_node_stop，杜绝泄漏 */
+class Node {
+public:
+    Node(const std::string& server, const std::string& downloadDir,
+         const std::string& name) {
+        h_ = p2p_node_start(server.c_str(), downloadDir.c_str(), name.c_str());
+    }
+    ~Node() { if (h_ >= 0) p2p_node_stop(h_); }
+    Node(const Node&) = delete;
+    Node& operator=(const Node&) = delete;
+
+    bool ok() const { return h_ >= 0; }
+    int64_t handle() const { return h_; }
+    int64_t id() const { return p2p_node_id(h_); }
+    std::string key() const {
+        char buf[64] = {0};
+        int n = p2p_node_key(h_, buf, sizeof(buf));
+        if (n < 0) return {};      /* 缓冲不足时可按 -n 扩容重取 */
+        return std::string(buf, n);
+    }
+    int nat() const { return p2p_node_nat(h_); }
+
+    int64_t connect(const std::string& peerId, const std::string& key) const {
+        return p2p_connect(h_, peerId.c_str(), key.c_str());
+    }
+    /* 群发：向全部活动会话发送；返回成功数 */
+    int broadcast(const std::string& data) const {
+        return p2p_broadcast_message(h_, data.data(), (int)data.size());
+    }
+    void stats_json(std::string& out) const { json([&](char* b, int c) { return p2p_get_stats(h_, b, c); }, out); }
+    void diagnose_json(std::string& out) const { json([&](char* b, int c) { return p2p_diagnose(h_, b, c); }, out); }
+
+private:
+    template <typename FN>
+    static void json(FN fn, std::string& out) {
+        std::vector<char> buf(65536);
+        int n = fn(buf.data(), (int)buf.size());
+        if (n > 0) out.assign(buf.data(), n);
+    }
+    int64_t h_ = -1;
+};
+
+/* RAII 会话：析构自动 p2p_close_session */
+class Session {
+public:
+    explicit Session(int64_t h) : h_(h) {}
+    ~Session() { if (h_ >= 0) p2p_close_session(h_); }
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+    bool ok() const { return h_ >= 0; }
+    int64_t handle() const { return h_; }
+    void send(const std::string& data) const { p2p_send(h_, data.data(), (int)data.size()); }
+    bool send_ack(const std::string& data, int timeoutMs) const {
+        return p2p_send_with_ack(h_, data.data(), (int)data.size(), timeoutMs) == 0;
+    }
+    int64_t send_file(const std::string& path) const { return p2p_send_file(h_, path.c_str()); }
+private:
+    int64_t h_;
+};
+
+} // namespace p2p
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        printf("用法: demo <服务器地址> <对端ID> <对端KEY>\n");
+        printf("用法: demo <服务器> <对端ID> <对端KEY> [发送的文件路径]\n");
         return 1;
     }
 
-    int64_t node = p2p_node_start(argv[1], "downloads", "");
-    if (node < 0) {
-        printf("启动失败: %s\n", last_error(node).c_str());
+    p2p::Node node(argv[1], "downloads", "");
+    if (!node.ok()) {
+        char err[8192] = {0};
+        p2p_last_error(err, sizeof(err));
+        printf("启动失败: %s\n", err);
         return 1;
     }
+    printf("本机 ID : %lld\n", (long long)node.id());
+    printf("本机 KEY: %s\n", node.key().c_str());
+    printf("本机 NAT: %d\n", node.nat());
 
-    char key[64];
-    p2p_node_key(node, key, sizeof(key));
-    printf("本机 ID : %lld\n", (long long)p2p_node_id(node));
-    printf("本机 KEY: %s\n", key);
-    printf("本机 NAT: %d\n", p2p_node_nat(node));
-
-    // 连接到对端
-    int64_t sess = p2p_connect(node, argv[2], argv[3]);
-    if (sess < 0) {
-        printf("连接失败:\n%s\n", last_error(node).c_str());
-        p2p_node_stop(node);
+    p2p::Session sess(node.connect(argv[2], argv[3]));
+    if (!sess.ok()) {
+        char err[8192] = {0};
+        p2p_last_error(err, sizeof(err));
+        printf("连接失败:\n%s\n", err);
         return 1;
     }
     printf("连接成功!\n");
 
-    // 发送消息
-    p2p_send(sess, "hello from C++", 14);
+    sess.send("hello from C++17");
+    printf("确认消息: %s\n", sess.send_ack("ack-required", 5000) ? "已确认" : "超时");
+    printf("群发完成: %d 个会话收到\n", node.broadcast("broadcast from C++"));
 
-    // 启动事件轮询线程
-    std::thread poll_thread([node]() {
+    if (argc > 4) {
+        int64_t fid = sess.send_file(argv[4]);
+        if (fid >= 0) printf("文件已提交（ID %lld）\n", (long long)fid);
+    }
+
+    /* 事件轮询线程 */
+    std::thread poller([&] {
         p2p_event ev;
-        while (true) {
-            if (p2p_poll_event(node, &ev) == 0) {
-                Sleep(20);
+        while (!g_stop.load()) {
+            if (p2p_poll_event(node.handle(), &ev) == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 continue;
             }
             switch (ev.ev_type) {
             case P2P_EV_MESSAGE:
-                printf("[消息] %.*s\n", ev.data_len, (const char*)ev.data);
+                printf("[消息·会话%lld] %.*s\n", (long long)ev.session,
+                       ev.data_len, reinterpret_cast<const char*>(ev.data));
                 break;
             case P2P_EV_SESSION_STATE:
-                printf(ev.num1 == 1 ? "[+] 会话连入\n" : "[-] 会话关闭\n");
+                printf(ev.num1 == 1 ? "[+] 会话连入: %s\n" : "[-] 会话关闭: %s\n",
+                       ev.text ? ev.text : "");
                 break;
             case P2P_EV_FILE_PROGRESS:
                 if (ev.num2 > 0)
-                    printf("\r[文件] %.1f%%  %.2f MB/s", ev.num1 * 100.0 / ev.num2, ev.speed / 1024 / 1024);
+                    printf("\r[文件] %.1f%% %.2f MB/s (P2P:%lld HTTP:%lld)",
+                           ev.num1 * 100.0 / ev.num2, ev.speed / 1024 / 1024,
+                           (long long)ev.num3, (long long)ev.num4);
                 break;
             case P2P_EV_FILE_DONE:
-                printf(ev.num1 == 1 ? "\n[文件] 完成\n" : "\n[文件] 失败\n");
+                printf(ev.num1 == 1 ? "\n[文件] 完成: %s\n" : "\n[文件] 失败: %s\n",
+                       ev.text ? ev.text : "");
                 break;
+            default: break;
             }
         }
     });
-    poll_thread.detach();
 
-    // 主线程读取用户输入
-    char line[1024];
-    while (true) {
-        if (!fgets(line, sizeof(line), stdin)) break;
-        line[strcspn(line, "\n")] = 0;
-        if (strcmp(line, "quit") == 0 || strcmp(line, "exit") == 0) break;
+    /* 运行约 20 秒后优雅退出 */
+    for (int i = 0; i < 1000 && !g_stop.load(); i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    g_stop.store(true);
+    if (poller.joinable()) poller.join();
 
-        if (strncmp(line, "sendfile ", 9) == 0) {
-            p2p_send_file(sess, line + 9);
-        } else {
-            p2p_send(sess, line, (int)strlen(line));
-        }
-    }
-
-    p2p_close_session(sess);
-    p2p_node_stop(node);
-    return 0;
+    std::string stats, diag;
+    node.stats_json(stats);
+    node.diagnose_json(diag);
+    printf("── 统计 ──\n%s\n── 诊断 ──\n%s\n", stats.c_str(), diag.c_str());
+    return 0;   /* Node/Session 析构自动清理 */
 }

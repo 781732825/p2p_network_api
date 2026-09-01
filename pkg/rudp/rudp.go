@@ -152,11 +152,6 @@ func UnmarshalFrameStrictMTU(b []byte, mtu int) (*Frame, error) {
 	}, nil
 }
 
-// UnmarshalFrameChecked is an optional-MTU alias for UnmarshalFrameStrict.
-func UnmarshalFrameChecked(b []byte, mtu ...int) (*Frame, error) {
-	return UnmarshalFrameStrict(b, mtu...)
-}
-
 // ---------- 参数 ----------
 
 type Params struct {
