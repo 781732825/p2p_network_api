@@ -172,6 +172,18 @@ type Server struct {
 	startedAt     time.Time
 	lifetime      *lifetimeStats
 	restart       atomic.Bool
+
+	// 缓存的内存统计（由 sample() 更新，避免每次 API 请求触发 runtime.GC）
+	memMu      sync.Mutex
+	cachedMem  cachedMemStats
+}
+
+type cachedMemStats struct {
+	HeapAllocMB float64
+	HeapInuseMB float64
+	SysMB       float64
+	Goroutines  int
+	Updated     time.Time
 }
 
 // conf 当前配置快照（原子读）。
@@ -455,6 +467,18 @@ func (s *Server) sample() {
 		}
 	}
 	s.mu.Unlock()
+	// 缓存内存统计（每轮采样更新，apiOverview 直接读缓存）
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	s.memMu.Lock()
+	s.cachedMem = cachedMemStats{
+		HeapAllocMB: float64(ms.HeapAlloc) / 1024 / 1024,
+		HeapInuseMB: float64(ms.HeapInuse) / 1024 / 1024,
+		SysMB:       float64(ms.Sys) / 1024 / 1024,
+		Goroutines:  runtime.NumGoroutine(),
+		Updated:     now,
+	}
+	s.memMu.Unlock()
 	if s.metrics != nil {
 		s.metrics.add(MetricSample{
 			Time:       now.Format(time.RFC3339),
@@ -463,6 +487,8 @@ func (s *Server) sample() {
 			ConnTotal:  s.connTotal.Load(),
 			SwarmUp:    up,
 			SwarmDown:  down,
+			MemMB:      float64(ms.HeapInuse) / 1024 / 1024,
+			Goroutines: runtime.NumGoroutine(),
 		})
 	}
 	s.lifetime.addSample(s.lifetime.currentSample(now))

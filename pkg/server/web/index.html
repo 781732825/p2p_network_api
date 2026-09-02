@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>P2P 信令服务器管理台</title>
 <link href="/assets/bootstrap.css" rel="stylesheet">
+<script src="/assets/echarts.min.js"></script>
 <style>
 body{background:#f0f2f5;font-size:.875rem;font-family:system-ui,sans-serif}
 .navbar{box-shadow:0 1px 4px rgba(0,0,0,.15)}
@@ -246,17 +247,23 @@ body.dark .copyable:hover{background:#16233f}
 <div class="table-responsive"><table class="table table-sm table-hover mb-0"><thead><tr><th>样本时间</th><th>UDP 尝试/成功</th><th>TCP 尝试/成功</th><th>会话成功</th><th>P2P 上传</th><th>P2P 下载</th></tr></thead><tbody><tr v-for="(s,i) in p2pSamples" :key="i"><td>{{ fmtTime(s.time) }}</td><td>{{ s.udp_attempts||0 }} / {{ s.udp_success||0 }}</td><td>{{ s.tcp_attempts||0 }} / {{ s.tcp_success||0 }}</td><td>{{ s.session_success||0 }}</td><td>{{ fmtBytes(s.p2p_upload_bytes||0) }}</td><td>{{ fmtBytes(s.p2p_download_bytes||0) }}</td></tr></tbody></table></div><div v-if="!p2pSamples.length" class="empty-state small">暂无样本</div></div>
 
 <div v-if="tab==='metrics'" class="row">
-<div class="col-md-6 mb-3"><div class="card p-3"><h6>在线 / 注册设备</h6><div class="chart-wrap"><canvas id="chartOnline" width="500" height="200" @mousemove="chartHover($event,'chartOnline')" @mouseleave="chartLeave('chartOnline')"></canvas></div></div></div>
-<div class="col-md-6 mb-3"><div class="card p-3"><h6>累计连接</h6><div class="chart-wrap"><canvas id="chartConn" width="500" height="200" @mousemove="chartHover($event,'chartConn')" @mouseleave="chartLeave('chartConn')"></canvas></div></div></div>
-<div class="col-md-6 mb-3"><div class="card p-3"><h6>P2P 流量速率（MB/分钟）</h6><div class="chart-wrap"><canvas id="chartSwarm" width="500" height="200" @mousemove="chartHover($event,'chartSwarm')" @mouseleave="chartLeave('chartSwarm')"></canvas></div></div></div>
-<div class="col-md-6 mb-3"><div class="card p-3"><h6>服务器</h6>
-<div class="d-flex justify-content-between py-1 border-bottom"><span>UDP 端口</span><span class="fw-bold">{{ ov.port }}</span></div>
-<div class="d-flex justify-content-between py-1 border-bottom"><span>TCP 观测</span><span>{{ ov.tcp_observe?'✅':'❌' }}</span></div>
-<div class="d-flex justify-content-between py-1 border-bottom"><span>第二 IP</span><span>{{ ov.ip2||'未配置' }}</span></div>
-<div class="d-flex justify-content-between py-1 border-bottom"><span>Go 版本</span><span class="mono">{{ ov.go_version||'-' }}</span></div>
-<div class="d-flex justify-content-between py-1 border-bottom"><span>内存占用</span><span>{{ ov.mem_mb?ov.mem_mb.toFixed(1)+' MB':'-' }}</span></div>
-<div class="d-flex justify-content-between py-1 border-bottom"><span>协程数</span><span>{{ ov.goroutines||'-' }}</span></div>
-<div class="d-flex justify-content-between py-1"><span>工作目录</span><span class="mono text-truncate" style="max-width:220px" :title="ov.workdir">{{ ov.workdir||'-' }}</span></div></div></div></div>
+<div class="col-md-6 mb-3"><div class="card p-3"><h6>📈 在线 / 注册设备</h6><div id="chartOnline" style="height:240px"></div></div></div>
+<div class="col-md-6 mb-3"><div class="card p-3"><h6>📈 累计连接</h6><div id="chartConn" style="height:240px"></div></div></div>
+<div class="col-md-6 mb-3"><div class="card p-3"><h6>📈 P2P 流量速率（MB/分钟）</h6><div id="chartSwarm" style="height:240px"></div></div></div>
+<div class="col-md-6 mb-3"><div class="card p-3"><h6>📈 内存占用（MB）</h6><div id="chartMem" style="height:240px"></div></div></div>
+<div class="col-12 mb-3"><div class="card p-3"><h6>🖥 服务器信息</h6>
+<div class="row g-2">
+<div class="col-sm-6 col-lg-3"><div class="group-card p-2"><div class="text-muted small">UDP 端口</div><div class="fw-bold">{{ ov.port }}</div></div></div>
+<div class="col-sm-6 col-lg-3"><div class="group-card p-2"><div class="text-muted small">TCP 观测</div><div class="fw-bold">{{ ov.tcp_observe?'✅':'❌' }}</div></div></div>
+<div class="col-sm-6 col-lg-3"><div class="group-card p-2"><div class="text-muted small">第二 IP</div><div class="fw-bold">{{ ov.ip2||'未配置' }}</div></div></div>
+<div class="col-sm-6 col-lg-3"><div class="group-card p-2"><div class="text-muted small">Go 版本</div><div class="fw-bold mono">{{ ov.go_version||'-' }}</div></div></div>
+<div class="col-sm-6 col-lg-3"><div class="group-card p-2"><div class="text-muted small">堆内存使用</div><div class="stats-value">{{ ov.mem_mb?ov.mem_mb.toFixed(1)+' MB':'-' }}</div></div></div>
+<div class="col-sm-6 col-lg-3"><div class="group-card p-2"><div class="text-muted small">堆内存分配</div><div class="fw-bold">{{ ov.heap_mb?ov.heap_mb.toFixed(1)+' MB':'-' }}</div></div></div>
+<div class="col-sm-6 col-lg-3"><div class="group-card p-2"><div class="text-muted small">系统内存</div><div class="fw-bold">{{ ov.sys_mb?ov.sys_mb.toFixed(1)+' MB':'-' }}</div></div></div>
+<div class="col-sm-6 col-lg-3"><div class="group-card p-2"><div class="text-muted small">协程数</div><div class="stats-value">{{ ov.goroutines||'-' }}</div></div></div>
+</div>
+<div class="text-muted small mt-2">工作目录：<span class="mono">{{ ov.workdir||'-' }}</span></div>
+</div></div></div>
 
 <div v-if="tab==='events'" class="card p-3">
 <div class="d-flex gap-2 mb-2 flex-wrap"><input v-model="evSearch" class="form-control form-control-sm" style="width:240px" placeholder="搜索事件（关键词 / 设备 ID）...">
@@ -310,7 +317,7 @@ body.dark .copyable:hover{background:#16233f}
 <div class="config-section"><h6>其他</h6>
 <div class="row g-2">
 <div class="col-sm-6"><label class="form-label">设备上限（0 = 不限）</label><input v-model.number="cfg.max_devices" type="number" class="form-control form-control-sm"></div>
-<div class="col-sm-6"><label class="form-label">事件保留条数</label><input v-model.number="cfg.event_max" type="number" class="form-control form-control-sm"></div>
+<div class="col-sm-6"><label class="form-label">事件保留条数（0=不限制）</label><input v-model.number="cfg.event_max" type="number" min="0" class="form-control form-control-sm"></div>
 <div class="col-sm-6"><label class="form-label">指标采样</label><div class="form-check form-switch mt-2"><input v-model="cfg.metrics_enabled" type="checkbox" class="form-check-input"></div>
 <div class="form-text text-muted">关闭后 P2P 统计页不再新增样本。</div></div>
 <div class="col-sm-6"><label class="form-label">采样间隔（分钟）</label><input v-model.number="cfg.metrics_interval_min" type="number" min="1" max="1440" class="form-control form-control-sm"></div>
@@ -467,29 +474,35 @@ const bitmapPct=(b,m)=>{const t=totalChunks(m);if(!b||!t)return 0;return Math.mi
 const totalChunks=m=>m?(m.chunk_hashes?m.chunk_hashes.length:(m.chunk_size>0?Math.ceil(m.size/m.chunk_size):0)):0;
 const chunkHolders=f=>{const t=Math.min(f.total_chunks||0,2000);const arr=new Array(t).fill(0);for(const p of(f.peers||[])){const b=b64Bytes(p.bitmap);if(!b)continue;for(let i=0;i<t;i++){if((b[i>>3]>>(i&7))&1)arr[i]++}}return arr};
 const cellColor=n=>n<=0?'#e2e8f0':(n===1?'#fde047':(n===2?'#4ade80':'#16a34a'));
-const chartStore={};
-const drawChart=(id,series)=>{const cv=document.getElementById(id);if(!cv)return;const ctx=cv.getContext('2d');ctx.clearRect(0,0,cv.width,cv.height);
-  const colors=['#0d6efd','#22c55e'];const all=series.flatMap(s=>s.data);
-  if(!all.length){ctx.fillStyle='#999';ctx.font='12px sans-serif';ctx.fillText('暂无数据',60,cv.height/2);chartStore[id]={series};return}
-  const max=Math.max(3,...all.filter(v=>isFinite(v)));const W=cv.width,H=cv.height;
-  const px=i=>50+i*(W-70)/Math.max(1,(series[0].data.length||1)-1);const py=v=>H-35-v*(H-55)/max;
-  ctx.strokeStyle='#eee';for(let g=0;g<=max;g+=Math.max(1,Math.ceil(max/5))){ctx.beginPath();ctx.moveTo(50,py(g));ctx.lineTo(W-20,py(g));ctx.stroke();ctx.fillStyle='#999';ctx.font='10px sans-serif';ctx.fillText(String(Math.round(g*100)/100),8,py(g)+4)}
-  series.forEach((s,si)=>{const c=colors[si%colors.length];ctx.strokeStyle=c;ctx.lineWidth=2;ctx.beginPath();s.data.forEach((v,i)=>i?ctx.lineTo(px(i),py(v)):ctx.moveTo(px(i),py(v)));ctx.stroke();ctx.fillStyle=c;s.data.forEach((v,i)=>{ctx.beginPath();ctx.arc(px(i),py(v),2.5,0,Math.PI*2);ctx.fill()})});
-  series.forEach((s,si)=>{ctx.fillStyle=colors[si%colors.length];ctx.fillRect(W-150,10+si*14,10,3);ctx.fillStyle='#666';ctx.fillText(s.name,W-136,15+si*14)});
-  chartStore[id]={series,px,py};if(chartStore[id].hover)drawHover(id)};
-const drawHover=id=>{const st=chartStore[id];if(!st||!st.hover||!st.series.length||!st.px)return;const cv=document.getElementById(id);if(!cv)return;drawChart(id,st.series);const ctx=cv.getContext('2d');const x=st.px(st.hover.i);ctx.strokeStyle='#94a3b8';ctx.setLineDash([4,3]);ctx.beginPath();ctx.moveTo(x,10);ctx.lineTo(x,cv.height-30);ctx.stroke();ctx.setLineDash([]);ctx.font='11px monospace';let ty=40;st.series.forEach((s,si)=>{const v=s.data[st.hover.i];if(v===undefined)return;const c=['#0d6efd','#22c55e'][si%2];ctx.fillStyle=c;ctx.fillText(s.name+': '+v,Math.min(x+6,cv.width-150),ty);ty+=14})};
-const chartHover=(ev,id)=>{const st=chartStore[id];if(!st||!st.series.length)return;const cv=document.getElementById(id);const rect=cv.getBoundingClientRect();const x=(ev.clientX-rect.left)*(cv.width/rect.width);const n=st.series[0].data.length;const i=Math.max(0,Math.min(n-1,Math.round((x-50)/((cv.width-70)/Math.max(1,n-1)))));st.hover={i};drawHover(id)};
-const chartLeave=id=>{const st=chartStore[id];if(st&&st.series){st.hover=null;drawChart(id,st.series)}};
-const swarmSeries=()=>{const s=samples.value;if(s.length<2)return[{name:'上传',data:[]},{name:'下载',data:[]}];
-  const rate=(key,i)=>Math.max(0,(s[i][key]-s[i-1][key])/60/1024/1024);
-  return[{name:'上传 MB/min',data:s.map((v,i)=>i?Math.round(rate('swarm_up',i)*100)/100:0)},{name:'下载 MB/min',data:s.map((v,i)=>i?Math.round(rate('swarm_down',i)*100)/100:0)}]};
-const drawCharts=()=>{drawChart('chartOnline',[{name:'在线',data:samples.value.map(s=>s.online)},{name:'注册',data:samples.value.map(s=>s.registered)}]);drawChart('chartConn',[{name:'累计连接',data:samples.value.map(s=>s.conn_total)}]);drawChart('chartSwarm',swarmSeries())};
+const echartTheme=()=>darkMode.value?{bg:'#161d2e',fg:'#c9d2e3',grid:'#243049',line:'#3b82f6'}:{bg:'#ffffff',fg:'#333',grid:'#e8ecf0',line:'#0d6efd'};
+const echartsInstances={};
+const makeEChart=(id,option)=>{const el=document.getElementById(id);if(!el)return;
+  if(echartsInstances[id]){echartsInstances[id].dispose();}
+  const c=echarts.init(el,darkMode.value?'dark':null);
+  c.setOption(option);echartsInstances[id]=c;
+  const ro=new ResizeObserver(()=>c.resize());ro.observe(el);c._ro=ro;};
+const makeEChartWithYAxis=(id,option,extraYAxis)=>{const merged=JSON.parse(JSON.stringify(option));if(extraYAxis)merged.yAxis=extraYAxis.yAxis;makeEChart(id,merged);};
+const drawCharts=()=>{const s=samples.value;const t=s.map(v=>fmtTime(v.time));const t2=t.map(s2=>s2?String(s2).replace(/.*(\d{2}:\d{2}).*/,'$1'):'');const th=echartTheme();
+  const baseOpt=(yAxisName,series)=>({backgroundColor:'transparent',textStyle:{color:th.fg,fontSize:11},
+    tooltip:{trigger:'axis',backgroundColor:darkMode.value?'#1e2a3f':'#fff',borderColor:th.grid,textStyle:{color:th.fg,fontSize:11}},
+    legend:{textStyle:{color:th.fg,fontSize:11},top:2},grid:{left:50,right:20,top:30,bottom:25},
+    xAxis:{type:'category',data:t2,axisLabel:{color:th.fg,fontSize:10},axisLine:{lineStyle:{color:th.grid}}},
+    yAxis:{type:'value',name:yAxisName,nameTextStyle:{color:th.fg,fontSize:10},axisLabel:{color:th.fg,fontSize:10},splitLine:{lineStyle:{color:th.grid}}},
+    series:series.map((si,idx)=>({name:si.name,type:'line',smooth:true,showSymbol:false,lineStyle:{width:2},
+      areaStyle:{opacity:0.15},data:si.data,
+      itemStyle:{color:['#3b82f6','#22c55e','#f59e0b','#ef4444'][idx%4]}}))});
+  makeEChart('chartOnline',baseOpt('设备数',[{name:'在线',data:s.map(v=>v.online||0)},{name:'注册',data:s.map(v=>v.registered||0)}]));
+  makeEChart('chartConn',baseOpt('连接数',[{name:'累计连接',data:s.map(v=>v.conn_total||0)}]));
+  const swarmRate=(key,i)=>{if(i===0)return 0;return Math.max(0,((s[i]||{})[key]||0)-((s[i-1]||{})[key]||0))/60/1024/1024};
+  makeEChart('chartSwarm',baseOpt('MB/min',[{name:'上传',data:s.map((_,i)=>Math.round(swarmRate('swarm_up',i)*100)/100)},{name:'下载',data:s.map((_,i)=>Math.round(swarmRate('swarm_down',i)*100)/100)}]));
+  makeEChartWithYAxis('chartMem',baseOpt('MB',[{name:'堆内存使用',data:s.map(v=>v.mem_mb?Number(v.mem_mb.toFixed(1)):0)},{name:'协程数',data:s.map(v=>v.goroutines||0),yAxisIndex:1}]),
+    {yAxis:[{type:'value',name:'MB',nameTextStyle:{color:th.fg},axisLabel:{color:th.fg},splitLine:{lineStyle:{color:th.grid}}},{type:'value',name:'协程',position:'right',nameTextStyle:{color:th.fg},axisLabel:{color:th.fg},splitLine:{show:false}}]});};
 onMounted(async()=>{document.body.classList.toggle('dark',darkMode.value);
 p2pClockTimer=setInterval(()=>{if(p2pStats.value.started_at)p2pClock.value++},1000);
 if(groupQuery.value){await refreshGroup();setInterval(refreshGroup,5000);return}
 if(token.value)await refresh();setInterval(()=>{if(token.value&&!paused.value)refresh()},5000)});
 watch(tab,v=>{if(v==='metrics')setTimeout(drawCharts,200)});
-watch(darkMode,v=>{localStorage.setItem('p2p_dark',v?'1':'0');document.body.classList.toggle('dark',v)});
-return{token,password,loginErr,busy,tab,tabList,ov,devices,events,sharedFiles,cfg,connTotal,swarmUpload,samples,devSearch,devStatus,evFilter,evStatus,evSearch,fileSearch,fileGroup,swarmKeysStr,expanded,expandedEvents,devDetail,darkMode,paused,p2pUptimeSec,devPage,filePage,evPage,devTotalPages,fileTotalPages,evTotalPages,devSort,groupQuery,groupData,gTab,gDevPage,gFilePage,gDevSearch,gFileSearch,gDevSort,gTotals,gStatCards,gTotalRows,gP2PStats,gP2PStatRows,gP2PSamples,gDevFiltered,gDevTotalPages,gDevPaged,gFileFiltered,gFileTotalPages,gFilePaged,toast,copyVal,evKinds,evStatuses,p2pStats,p2pSamples,p2pCounterCards,login,doLogout,doRestart,doSaveConfig,doKick,doUnban,doDelete,doDeleteSwarm,doClearSwarm,doCleanup,doSwitchTab,toggleExpand,toggleEventExpand,devShares,devEvents,refresh,statCards,filteredDevices,devPaged,filteredEvents,evPaged,devFiltered:filteredDevices,evFiltered:filteredEvents,fileFiltered,filePaged,fileGroups,drawCharts,chartHover,chartLeave,refreshGroup,fmtTime,fmtBytes,fmtRate,fmtUptime,relTime,shortNat,fileName,displayName,bitmapPct,chunkHolders,cellColor,eventTime,eventKind,eventAction,eventParty,eventStatus,eventStatusLabel,eventStatusClass,eventTransport,eventAddress,eventGroup,eventKey,eventDetail,downloadEvents};
+watch(darkMode,v=>{localStorage.setItem('p2p_dark',v?'1':'0');document.body.classList.toggle('dark',v);if(tab.value==='metrics')setTimeout(drawCharts,200)});
+return{token,password,loginErr,busy,tab,tabList,ov,devices,events,sharedFiles,cfg,connTotal,swarmUpload,samples,devSearch,devStatus,evFilter,evStatus,evSearch,fileSearch,fileGroup,swarmKeysStr,expanded,expandedEvents,devDetail,darkMode,paused,p2pUptimeSec,devPage,filePage,evPage,devTotalPages,fileTotalPages,evTotalPages,devSort,groupQuery,groupData,gTab,gDevPage,gFilePage,gDevSearch,gFileSearch,gDevSort,gTotals,gStatCards,gTotalRows,gP2PStats,gP2PStatRows,gP2PSamples,gDevFiltered,gDevTotalPages,gDevPaged,gFileFiltered,gFileTotalPages,gFilePaged,toast,copyVal,evKinds,evStatuses,p2pStats,p2pSamples,p2pCounterCards,login,doLogout,doRestart,doSaveConfig,doKick,doUnban,doDelete,doDeleteSwarm,doClearSwarm,doCleanup,doSwitchTab,toggleExpand,toggleEventExpand,devShares,devEvents,refresh,statCards,filteredDevices,devPaged,filteredEvents,evPaged,devFiltered:filteredDevices,evFiltered:filteredEvents,fileFiltered,filePaged,fileGroups,drawCharts,refreshGroup,fmtTime,fmtBytes,fmtRate,fmtUptime,relTime,shortNat,fileName,displayName,bitmapPct,chunkHolders,cellColor,eventTime,eventKind,eventAction,eventParty,eventStatus,eventStatusLabel,eventStatusClass,eventTransport,eventAddress,eventGroup,eventKey,eventDetail,downloadEvents};
 }}).mount('#app');
 </script></div></body></html>

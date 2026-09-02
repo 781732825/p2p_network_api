@@ -44,13 +44,13 @@ func newLifetimeEventLog(max int, runID string, sequence *atomic.Uint64) *eventL
 	if sequence == nil {
 		sequence = &atomic.Uint64{}
 	}
-	if max <= 0 {
-		max = 1000
+	// max <= 0 表示不限制（仅受内存约束）；运行时可通过 SetMax 动态调整。
+	if max < 0 {
+		max = 0
 	}
 	return &eventLog{ring: make([]Event, 0, max), max: max, runID: runID, sequence: sequence}
 }
 
-// addEvent 添加一条结构化快照。所有字段均为可选，time/kind/text 保持旧 API 兼容。
 func (el *eventLog) addEvent(ev Event) {
 	if ev.Time.IsZero() {
 		ev.Time = time.Now()
@@ -71,7 +71,7 @@ func (el *eventLog) addEvent(ev Event) {
 	}
 	el.mu.Lock()
 	el.ring = append(el.ring, ev)
-	if len(el.ring) > el.max {
+	if el.max > 0 && len(el.ring) > el.max {
 		el.ring = el.ring[len(el.ring)-el.max:]
 	}
 	el.mu.Unlock()
@@ -88,6 +88,19 @@ func (el *eventLog) add(kind, text string) {
 	el.addEvent(Event{Kind: kind, Text: text})
 }
 
+// SetMax 动态调整事件保留上限（0=不限制，可随时切换）。
+func (el *eventLog) SetMax(n int) {
+	el.mu.Lock()
+	if n < 0 {
+		n = 0
+	}
+	el.max = n
+	if n > 0 && len(el.ring) > n {
+		el.ring = el.ring[len(el.ring)-n:]
+	}
+	el.mu.Unlock()
+}
+
 func (el *eventLog) latest(n int) []Event {
 	el.mu.Lock()
 	defer el.mu.Unlock()
@@ -100,4 +113,10 @@ func (el *eventLog) latest(n int) []Event {
 		out[i], out[j] = out[j], out[i]
 	}
 	return out
+}
+
+func (el *eventLog) count() int {
+	el.mu.Lock()
+	defer el.mu.Unlock()
+	return len(el.ring)
 }

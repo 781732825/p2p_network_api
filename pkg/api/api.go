@@ -231,7 +231,7 @@ func StartNode(cfg Config) (*Node, error) {
 	n.refreshSecurity()
 
 	// 注册（同公钥重复注册幂等沿用原 ID；服务器重启后重新注册即恢复身份）
-	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, "", runtime.GOOS, runtime.GOARCH, "1")
+	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, st.Key, runtime.GOOS, runtime.GOARCH, "1")
 	if err != nil {
 		n.ep.Close()
 		return nil, fmt.Errorf("p2p: register: %w", err)
@@ -339,7 +339,7 @@ func (n *Node) relogin() bool {
 	// 登录失败：服务器可能重启过（设备表清空）→ 重新注册（同公钥幂等，deriveID 恢复原 ID）
 	salt, _ := hex.DecodeString(n.st.Salt)
 	proofHash := secure.KeyProofHash(n.st.Key, salt)
-	newID, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, n.st.Name, "", runtime.GOOS, runtime.GOARCH, "1")
+	newID, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, n.st.Name, n.key, runtime.GOOS, runtime.GOARCH, "1")
 	if err != nil {
 		return false
 	}

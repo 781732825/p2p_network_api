@@ -109,9 +109,10 @@ func atoiDefault(s string, def int) int {
 }
 
 func memAllocMB() float64 {
+	// 此函数仅在无缓存时兜底调用；正常情况下由 sample() 更新缓存，apiOverview 读缓存。
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	return float64(ms.HeapAlloc) / 1024 / 1024
+	return float64(ms.HeapInuse) / 1024 / 1024
 }
 
 func workdir() string {
@@ -291,10 +292,24 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 		uptime = int64(time.Since(startedAt).Seconds())
 	}
 	days := fc.EffectiveResetDays()
+	// 使用采样缓存的内存统计（避免每次请求触发 runtime.GC）
+	s.memMu.Lock()
+	cm := s.cachedMem
+	s.memMu.Unlock()
+	memMB := cm.HeapInuseMB
+	if memMB == 0 {
+		memMB = memAllocMB() // 缓存未初始化时兜底
+	}
+	goroutines := cm.Goroutines
+	if goroutines == 0 {
+		goroutines = runtime.NumGoroutine()
+	}
 	writeJSON(w, map[string]any{
 		"go_version":        runtime.Version(),
-		"mem_mb":            memAllocMB(),
-		"goroutines":        runtime.NumGoroutine(),
+		"mem_mb":            memMB,
+		"heap_mb":           cm.HeapAllocMB,
+		"sys_mb":            cm.SysMB,
+		"goroutines":        goroutines,
 		"workdir":           workdir(),
 		"port":              fc.Port,
 		"web_port":          fc.WebPort,
@@ -447,10 +462,8 @@ func (s *Server) apiEvents(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, []Event{})
 		return
 	}
-	limit := 300
-	if s.events != nil && s.events.max > 0 {
-		limit = s.events.max
-	}
+	// max=0 表示不限制，返回全部事件；否则返回 max 条
+	limit := s.events.max
 	writeJSON(w, s.events.latest(limit))
 }
 
