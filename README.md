@@ -100,7 +100,6 @@ SHA256 可选——提供则内容锚定并整包校验，留空跟随服务器�
 import (
     "p2p/pkg/api"         // StartNode / Node / Config
     "p2p/pkg/session"     // Session / FileResult 等类型
-    "p2p/pkg/natdisco"    // PunchError 诊断报告类型
 )
 
 node, err := api.StartNode(api.Config{    // 值类型，非指针
@@ -118,7 +117,7 @@ node.OnSession(func(s *session.Session) {   // 被连方向
 
 sess, report, err := node.Connect(841247632, "v82vxedy")  // 发起方向
 if err != nil {
-    var pe *natdisco.PunchError
+    var pe *api.PunchError
     if errors.As(err, &pe) { fmt.Println(pe.Report.String()) }  // 打洞失败诊断
     return
 }
