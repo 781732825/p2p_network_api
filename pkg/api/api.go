@@ -122,6 +122,7 @@ type Node struct {
 	sessSet   map[*session.Session]struct{}
 	closed    chan struct{}
 	closeOnce sync.Once // Close 幂等：双线程并发 p2p_node_stop 不得双重 close
+	stMu      sync.Mutex // n.st 的跨 goroutine 读写：relogin 写 ID vs ExportIdentity 读
 	logf      func(string, ...any)
 
 	dlMu    sync.Mutex
@@ -351,7 +352,9 @@ func (n *Node) relogin() bool {
 	if newID != n.id.Load() {
 		n.logf("服务器状态已重置：身份由 %d 恢复为 %d（KEY 不变），共享文件将重新申报", n.id.Load(), newID)
 		n.id.Store(newID)
+		n.stMu.Lock()
 		n.st.ID = newID
+		n.stMu.Unlock()
 		n.sigc.SetReportIdentity(newID, n.priv)
 	}
 	return true // 经历过失联 → 重新申报共享
@@ -370,7 +373,8 @@ func (n *Node) NATType() uint8 { return n.natType }
 func (n *Node) OnSession(fn func(*session.Session)) { n.onSession = fn }
 
 // BroadcastMessage 向当前所有已建立会话的连接群发消息（传输级可靠）。
-// 返回发送成功数；无活动会话返回 0。
+// 返回发送成功数；无活动会话返回 0。部分成功时返回 sent>0 且 err!=nil
+// （err 是第一个失败会话的错误，调用方可按 sent>0 视为部分成功）。
 func (n *Node) BroadcastMessage(data []byte) (int, error) {
 	n.sessMu.Lock()
 	sessions := make([]*session.Session, 0, len(n.sessSet))
@@ -384,6 +388,12 @@ func (n *Node) BroadcastMessage(data []byte) (int, error) {
 	var sent int
 	var firstErr error
 	for _, s := range sessions {
+		// 先滤掉已结束的会话：死会话的 SendMessage 必败且白白构造/加密帧
+		select {
+		case <-s.Done():
+			continue
+		default:
+		}
 		if err := s.SendMessage(data); err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -428,7 +438,9 @@ func (n *Node) trackerURL() string {
 // ExportIdentity 导出节点当前身份信息（JSON，含 ID/KEY/密钥对），仅返回到内存，
 // 框架自身不写任何文件。身份为一次性临时身份：每次启动自动注册获得新 ID/KEY。
 func (n *Node) ExportIdentity() []byte {
+	n.stMu.Lock()
 	data, _ := jsonMarshal(n.st)
+	n.stMu.Unlock()
 	return data
 }
 
@@ -637,6 +649,13 @@ func (n *Node) removePuncher(p *natdisco.Puncher) {
 }
 
 func (n *Node) trackSession(sess *session.Session) {
+	// Close 快照后新入站的会话会漏关：注册前先拒绝，入站握手在节点关闭后不再接入
+	select {
+	case <-n.closed:
+		sess.Close()
+		return
+	default:
+	}
 	n.sessMu.Lock()
 	n.sessSet[sess] = struct{}{}
 	n.sessMu.Unlock()
@@ -983,6 +1002,24 @@ func (n *Node) Close() {
 		n.sessMu.Unlock()
 		for _, s := range sessions {
 			s.Close()
+		}
+		// trackSession 与本快照存在竞态：Close 快照后新入站的会话不在其中。
+		// 二次重扫收取漏网者（trackSession 已在注册前检查 closed，这里的重扫是双保险）。
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			n.sessMu.Lock()
+			leftover := make([]*session.Session, 0, len(n.sessSet))
+			for s := range n.sessSet {
+				leftover = append(leftover, s)
+			}
+			n.sessMu.Unlock()
+			if len(leftover) == 0 {
+				break
+			}
+			for _, s := range leftover {
+				s.Close()
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
 		time.Sleep(100 * time.Millisecond) // 给 BYE 留出发送窗口
 

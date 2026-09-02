@@ -174,7 +174,9 @@ func (l *lifetimeStats) addSample(s P2PRuntimeSample) {
 	l.sampleMu.Lock()
 	l.samples = append(l.samples, s)
 	if len(l.samples) > l.samplesMax {
-		l.samples = l.samples[len(l.samples)-l.samplesMax:]
+		k := len(l.samples) - l.samplesMax
+		copy(l.samples, l.samples[k:]) // copy 裁剪释放头部，reslice 则驻留约 2 倍上限
+		l.samples = l.samples[:l.samplesMax]
 	}
 	l.sampleMu.Unlock()
 }
@@ -187,7 +189,9 @@ func (l *lifetimeStats) SetMax(n int) {
 	}
 	l.samplesMax = n
 	if len(l.samples) > l.samplesMax {
-		l.samples = l.samples[len(l.samples)-l.samplesMax:]
+		k := len(l.samples) - l.samplesMax
+		copy(l.samples, l.samples[k:])
+		l.samples = l.samples[:l.samplesMax]
 	}
 	l.sampleMu.Unlock()
 }

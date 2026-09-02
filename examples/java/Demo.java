@@ -129,12 +129,14 @@ public class Demo {
                 }
                 switch (ev.ev_type) {
                 case P2P_EV_MESSAGE: {
-                    byte[] msg = ev.data.getByteArray(0, ev.data_len);
-                    System.out.println("[消息·会话" + ev.session + "] " + new String(msg, StandardCharsets.UTF_8));
+                    String msg = ev.data == null ? ""
+                        : new String(ev.data.getByteArray(0, ev.data_len), StandardCharsets.UTF_8);
+                    System.out.println("[消息·会话" + ev.session + "] " + msg);
                     break;
                 }
                 case P2P_EV_SESSION_STATE:
-                    System.out.println(ev.num1 == 1 ? "[+] 会话连入" : "[-] 会话关闭");
+                    System.out.println((ev.num1 == 1 ? "[+] 会话连入: " : "[-] 会话关闭: ")
+                        + (ev.text == null ? "" : ev.text.getString(0)));
                     break;
                 case P2P_EV_FILE_PROGRESS:
                     if (ev.num2 > 0)
@@ -150,14 +152,9 @@ public class Demo {
         poller.setDaemon(true);
         poller.start();
 
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            p2p.p2p_close_session(sess);
-            p2p.p2p_node_stop(node);
-        }));
-
         Scanner scanner = new Scanner(System.in);
         try {
-            while (true) {
+            while (scanner.hasNextLine()) {
                 String line = scanner.nextLine();
                 if (line == null || line.equals("quit") || line.equals("exit")) break;
                 if (line.startsWith("sendfile ")) {

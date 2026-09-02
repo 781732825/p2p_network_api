@@ -27,7 +27,8 @@ func main() {
 		Name:        "",
 	})
 	if err != nil {
-		panic(err)
+		fmt.Println("启动节点失败:", err)
+		return
 	}
 	fmt.Printf("本机 ID : %d\n", node.ID())
 	fmt.Printf("本机 KEY: %s\n", node.Key())
@@ -92,9 +93,14 @@ func main() {
 				fmt.Println("对方已确认收到")
 			}
 		} else if line == "broadcast" {
-			// 群发空消息只是演示，实际可自行构造内容
-			sent, _ := node.BroadcastMessage([]byte("broadcast test"))
-			fmt.Printf("群发完成: %d 个会话\n", sent)
+			sent, err := node.BroadcastMessage([]byte("broadcast test"))
+			if err != nil && sent > 0 {
+				fmt.Printf("群发部分成功: %d 个会话（首个失败: %v）\n", sent, err)
+			} else if err != nil {
+				fmt.Println("群发失败:", err)
+			} else {
+				fmt.Printf("群发完成: %d 个会话\n", sent)
+			}
 		} else if line != "" {
 			sess.SendMessage([]byte(line))
 		}
@@ -105,6 +111,8 @@ func main() {
 
 func parseID(s string) uint32 {
 	var id uint32
-	fmt.Sscanf(s, "%d", &id)
+	if _, err := fmt.Sscanf(s, "%d", &id); err != nil {
+		fmt.Printf("警告: 对端 ID %q 解析失败（%v），将以 0 发起连接\n", s, err)
+	}
 	return id
 }

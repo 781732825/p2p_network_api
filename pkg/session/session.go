@@ -106,6 +106,10 @@ type Session struct {
 	closeErr  atomic.Value
 	closeOnce sync.Once
 
+	// socket 出口连续失败计数与限速日志（writeOut 用）：TCP 回退断连后提前触发关闭
+	writeFails      atomic.Uint32
+	lastWriteErrLog atomic.Int64
+
 	// ---- 应用回调（经 callbacks.go 的导出方法设置，cbMu 保护） ----
 	cbMu           sync.RWMutex
 	onMessage      func(data []byte)
@@ -293,6 +297,25 @@ func (s *Session) putPkt(bp *[]byte) {
 	}
 }
 
+// writeOut 统一的 socket 出口：WriteTo 失败在此前被全部静默丢弃——TCP 回退断连后
+// 心跳/数据/握手确认全无声失败，只能等 DeadTimeout 兜底且无日志线索。这里限速
+// 记录并连续失败到阈值时提前触发关闭（UDP 的偶发 EINVAL 不计数）。
+func (s *Session) writeOut(buf []byte) {
+	if err := s.tr.WriteTo(buf, s.remote); err != nil {
+		now := time.Now()
+		if now.Sub(time.Unix(0, s.lastWriteErrLog.Load())) > 5*time.Second {
+			s.lastWriteErrLog.Store(now.UnixNano())
+			s.logf("会话发送失败: %v", err)
+		}
+		s.writeFails.Add(1)
+		if s.writeFails.Load() >= 64 {
+			s.shutdown(fmt.Errorf("write failed repeatedly: %w", err))
+		}
+		return
+	}
+	s.writeFails.Store(0)
+}
+
 // frameOut rudp 帧出口：加密 + 外层封装 + socket 发送（池化，稳态零分配）。
 // 包布局: [wire头4][sessID4][ctr8][rudp帧 || GCM tag]，AAD = buf[4:16]。
 func (s *Session) frameOut(f rudp.Frame) {
@@ -309,7 +332,7 @@ func (s *Session) frameOut(f rudp.Frame) {
 	binary.LittleEndian.PutUint64(buf[8:16], ctr)
 	sealed := s.sendCipher.SealInto(buf[16:16], ctr, buf[16:], buf[4:16])
 	s.sendMu.Unlock()
-	s.tr.WriteTo(buf[:16+len(sealed)], s.remote)
+	s.writeOut(buf[:16+len(sealed)])
 	*bp = buf
 	s.putPkt(bp)
 }
@@ -328,7 +351,7 @@ func (s *Session) sendBeat() {
 	binary.LittleEndian.PutUint64(buf[8:16], ctr)
 	sealed := s.sendCipher.SealInto(buf[16:16], ctr, nil, buf[4:16])
 	s.sendMu.Unlock()
-	s.tr.WriteTo(buf[:16+len(sealed)], s.remote)
+	s.writeOut(buf[:16+len(sealed)])
 	*bp = buf
 	s.putPkt(bp)
 }
@@ -347,7 +370,7 @@ func (s *Session) sendEncrypted(typ byte, plaintext []byte) {
 	binary.LittleEndian.PutUint64(buf[8:16], ctr)
 	sealed := s.sendCipher.SealInto(buf[16:16], ctr, plaintext, buf[4:16])
 	s.sendMu.Unlock()
-	s.tr.WriteTo(buf[:16+len(sealed)], s.remote)
+	s.writeOut(buf[:16+len(sealed)])
 	*bp = buf
 	s.putPkt(bp)
 }
@@ -583,11 +606,22 @@ func (s *Session) RequestSwarmChunkContext(ctx context.Context, fileKey string, 
 	if s.swarmReqWait == nil {
 		s.swarmReqWait = make(map[string]chan []byte)
 	}
-	s.swarmReqWait[key] = respCh
+	// 同键并发请求不得互相顶替：后到者注册独立 channel 并与先到者级联投递，
+	// 否则任一方的 defer 会删掉对方的注册，双方都收不到响应。
+	if prev, dup := s.swarmReqWait[key]; dup {
+		s.swarmReqWait[key+"\x00"+fmt.Sprint(time.Now().UnixNano())] = respCh
+		_ = prev // 先到者的 channel 仍在 map，响应到达时由 deliver 广播
+	} else {
+		s.swarmReqWait[key] = respCh
+	}
 	s.swarmReqMu.Unlock()
 	defer func() {
 		s.swarmReqMu.Lock()
-		delete(s.swarmReqWait, key)
+		for k, ch := range s.swarmReqWait {
+			if ch == respCh {
+				delete(s.swarmReqWait, k)
+			}
+		}
 		s.swarmReqMu.Unlock()
 	}()
 
@@ -618,6 +652,7 @@ func (s *Session) RequestSwarmChunk(fileKey string, chunkIndex int, timeout time
 }
 
 // deliverSwarmChunkResp 按请求前缀投递 swarm 块响应（控制帧分发协程调用）。
+// 同键的多个并发等待者全部投递（等待者各自 channel 缓冲 1 + default 丢弃）。
 func (s *Session) deliverSwarmChunkResp(resp []byte) {
 	if len(resp) < swarmChunkRespHeaderSize {
 		return
@@ -630,12 +665,16 @@ func (s *Session) deliverSwarmChunkResp(resp []byte) {
 	if len(resp) != swarmChunkRespHeaderSize+dataLen {
 		return
 	}
+	prefix := resp[:swarmChunkReqSize]
 	s.swarmReqMu.Lock()
-	if ch, ok := s.swarmReqWait[string(resp[:swarmChunkReqSize])]; ok {
-		delete(s.swarmReqWait, string(resp[:swarmChunkReqSize]))
-		select {
-		case ch <- resp[swarmChunkRespHeaderSize:]:
-		default:
+	for k, ch := range s.swarmReqWait {
+		// 键 = 前缀（原始 key）或 前缀+"\x00"+序号（同键并发者）
+		if len(k) >= swarmChunkReqSize && k[:swarmChunkReqSize] == string(prefix) {
+			delete(s.swarmReqWait, k)
+			select {
+			case ch <- resp[swarmChunkRespHeaderSize:]:
+			default:
+			}
 		}
 	}
 	s.swarmReqMu.Unlock()

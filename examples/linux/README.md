@@ -31,7 +31,7 @@ make link      # 创建 libp2p.so -> dist 产物的软链，供动态链接器/c
 
 ```bash
 make c     # 编译 demo_c（源码 demo_linux.c，链接 -lp2p）
-./demo_c 127.0.0.1:9000 <对端ID> <对端KEY>
+./demo_c 127.0.0.1:9000   # 仅注册/上线/收事件；主动连接见 ../c/demo.c
 ```
 
 或运行时手动指定库路径（不创建软链时）：
@@ -55,9 +55,9 @@ LIBP2P_SO=./libp2p.so python3 ../python/dll_demo.py 127.0.0.1:9000 <对端ID> <�
 ```bash
 make java
 # 编译：
-javac -cp jna.jar ../java/Demo.java
+javac -cp jna.jar -d . ../java/Demo.java   # -d . 把 class 生成到当前目录，与运行 -cp 一致
 # 运行（jna.library.path 指向 so 所在目录）：
-java -cp .:jna.jar -Djna.library.path=. Demo 127.0.0.1:9000 <对端ID> <对端KEY>
+java -cp .:jna.jar -Djna.library.path=. -Djna.encoding=UTF-8 Demo 127.0.0.1:9000 <对端ID> <对端KEY>
 ```
 
 ### Go（可直接 import 源码，无需 so）

@@ -16,6 +16,28 @@ func FileKey(sha256Hex string) string {
 	return strings.ToLower(strings.TrimSpace(sha256Hex))
 }
 
+// shaPrefix 安全截取哈希前缀用于展示：长度不足时原样返回，
+// 杜绝外部短输入（CLI/DLL 层）触发 slice 越界 panic 的进程级崩溃。
+func shaPrefix(s string, n int) string {
+	if len(s) < n {
+		return s
+	}
+	return s[:n]
+}
+
+// validSHA256 校验是否为合法的 64 位十六进制 SHA256。
+func validSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // GroupHMAC 群组鉴权：HMAC-SHA256(GroupKey, body)。
 func GroupHMAC(groupKey string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(groupKey))

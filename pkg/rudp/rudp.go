@@ -591,6 +591,13 @@ func (c *Conn) pushInOrder(data []byte) {
 	c.cond.Broadcast()
 }
 
+// pushInOrderFromOOO 把失序缓存中的段转入按序读队列：这些字节在入缓存时已计入
+// bufN，这里只挪位置不得再计一次（否则失序场景下 bufN 永久虚高，接收窗口坍缩）。
+func (c *Conn) pushInOrderFromOOO(data []byte) {
+	c.readQ = append(c.readQ, chunk{data: data})
+	c.cond.Broadcast()
+}
+
 func (c *Conn) drainOOO() {
 	for {
 		s, ok := c.ooo[c.expected]
@@ -604,7 +611,7 @@ func (c *Conn) drainOOO() {
 			return
 		}
 		if len(s.data) > 0 {
-			c.pushInOrder(s.data)
+			c.pushInOrderFromOOO(s.data)
 		}
 		c.expected++
 	}
@@ -655,6 +662,12 @@ func (c *Conn) HandleAck(ack, sack uint32, wnd uint16, now time.Time) {
 		grow++
 	}
 	if diff := ack - c.lowUnacked; diff < 1<<31 { // 防回绕
+		// 前跳距离以上限距离为界：超过意味着 ack 乱造（在途序号不可能这么远），
+		// 持锁空转数十亿次 map 查找会冻结整个会话
+		if diff > uint32(len(c.unacked))+uint32(c.inflight)+1 {
+			c.mu.Unlock()
+			return
+		}
 		for seq := c.lowUnacked; seq != ack; seq++ {
 			if seg, ok := c.unacked[seq]; ok {
 				free(seg)

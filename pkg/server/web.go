@@ -40,9 +40,9 @@ func (s *Server) startWeb() error {
 	mux.HandleFunc("/api/login", s.apiLogin)
 	mux.HandleFunc("/api/overview", s.auth(s.apiOverview))
 	mux.HandleFunc("/api/devices", s.auth(s.apiDevices))
-	mux.HandleFunc("/api/device/delete", s.auth(s.apiDeviceDelete))
-	mux.HandleFunc("/api/device/kick", s.auth(s.apiDeviceKick))
-	mux.HandleFunc("/api/device/unban", s.auth(s.apiDeviceUnban))
+	mux.HandleFunc("/api/device/delete", s.auth(postOnly(s.apiDeviceDelete)))
+	mux.HandleFunc("/api/device/kick", s.auth(postOnly(s.apiDeviceKick)))
+	mux.HandleFunc("/api/device/unban", s.auth(postOnly(s.apiDeviceUnban)))
 	mux.HandleFunc("/api/events", s.auth(s.apiEvents))
 	mux.HandleFunc("/api/metrics", s.auth(s.apiMetrics))
 	mux.HandleFunc("/api/p2p-stats", s.auth(s.apiP2PStats))
@@ -50,12 +50,12 @@ func (s *Server) startWeb() error {
 	mux.HandleFunc("/api/swarm/files", s.auth(s.apiSwarmFiles))
 	mux.HandleFunc("/api/group", s.apiGroup)
 	mux.HandleFunc("/api/security", s.apiSecurity)
-	mux.HandleFunc("/api/swarm/delete", s.auth(s.apiSwarmDelete))
-	mux.HandleFunc("/api/swarm/clear", s.auth(s.apiSwarmClear))
+	mux.HandleFunc("/api/swarm/delete", s.auth(postOnly(s.apiSwarmDelete)))
+	mux.HandleFunc("/api/swarm/clear", s.auth(postOnly(s.apiSwarmClear)))
 	mux.HandleFunc("/api/config", s.auth(s.apiConfig))
-	mux.HandleFunc("/api/config/save", s.auth(s.apiConfigSave))
+	mux.HandleFunc("/api/config/save", s.auth(postOnly(s.apiConfigSave)))
 	mux.HandleFunc("/api/cleanup", s.auth(s.apiCleanup))
-	mux.HandleFunc("/api/restart", s.auth(s.apiRestart))
+	mux.HandleFunc("/api/restart", s.auth(postOnly(s.apiRestart)))
 
 	// 超时加固：登录/群组查询等公开端点可被慢速连接（slowloris）长期占用
 	s.webSrv = &http.Server{
@@ -93,9 +93,16 @@ func (s *Server) startTrackerOnly() {
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	// 先 Listen 成功再记录引用：ListenAndServe 内部才 Listen，若重启发生在
+	// goroutine 调度前，cleanup 读到 nil → 旧 listener 泄漏、新实例 bind 失败
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		s.logf("警告：tracker 端口绑定失败: %v", err)
+		return
+	}
 	s.trackerSrv = srv // 记录引用：重启/关闭时释放（此前泄漏，旧实例一直占用 web 端口）
 	s.logf("swarm tracker: http://0.0.0.0:%d（tracker-only 模式）", s.conf().WebPort)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		s.logf("警告：tracker 启动失败: %v", err)
 	}
 }
@@ -167,6 +174,18 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !tokenValid(r.Header.Get("X-Auth-Token")) {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// postOnly 变更类端点统一要求 POST：X-Auth-Token 头可防跨站读取，
+// 但浏览器对 GET 的预取/链接直达仍可能触发——GET 型删除/重启必须挡住。
+func postOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
 			return
 		}
 		next(w, r)
@@ -347,6 +366,9 @@ type deviceView struct {
 func (s *Server) apiDevices(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	out := make([]deviceView, 0, len(s.devices))
+	// uploadedTotal 可能触发周期清零重活（rollUploadCycle），不得在 s.mu 内逐设备
+	// 调用——那会阻塞全部 UDP 信令。先收集 ID，解锁后再补 Uploaded。
+	ids := make([]uint32, 0, len(s.devices))
 	for _, d := range s.devices {
 		online := d.addr != nil && time.Since(d.lastSeen) <= offlineAfter
 		addr, tcpPub := "", ""
@@ -361,12 +383,16 @@ func (s *Server) apiDevices(w http.ResponseWriter, r *http.Request) {
 			Online: online, Banned: d.banned, Addr: addr, TCPPub: tcpPub,
 			OS: d.rec.OS, Arch: d.rec.Arch, Version: d.rec.Version,
 			Key:      d.rec.Key,
-			Uploaded: s.swarmRegistry.uploadedTotal(d.rec.ID, s.conf().EffectiveResetDays()),
 			LastSeen: d.lastSeen.Format("2006-01-02 15:04:05"),
 			Created:  d.rec.Created.Format("2006-01-02 15:04"),
 		})
+		ids = append(ids, d.rec.ID)
 	}
 	s.mu.Unlock()
+	days := s.conf().EffectiveResetDays()
+	for i := range out {
+		out[i].Uploaded = s.swarmRegistry.uploadedTotal(ids[i], days)
+	}
 	groups := s.swarmRegistry.nodeGroups()
 	for i := range out {
 		out[i].Groups = groups[out[i].ID]
@@ -393,6 +419,13 @@ func (s *Server) apiDeviceDelete(w http.ResponseWriter, r *http.Request) {
 		delete(s.devices, req.ID)
 		if s.pubIdx[d.rec.Pub] == req.ID { // 同步清理公钥索引（防悬垂）
 			delete(s.pubIdx, d.rec.Pub)
+		}
+		// ID 段计数同步递减：否则长期增删后 idCount 单调虚高，
+		// 4 位段容量未满就跳 5 位段，ID 提前变长
+		if n := idDigits(req.ID); n > 0 {
+			if s.idCount[n] > 0 {
+				s.idCount[n]--
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -793,13 +826,26 @@ func (s *Server) apiConfigSave(w http.ResponseWriter, r *http.Request) {
 	if fc.MemoryCleanupHours > 720 {
 		fc.MemoryCleanupHours = 720
 	}
-	s.fcPtr.Store(&fc) // 原子替换：UDP 收包循环无锁读配置
-	err := SaveConfigFile(s.cfg.ConfigPath, &fc)
+	// 事件保留条数保护：负数一律归零（0=不限制是合法语义）；正数封顶防误配吞内存
+	if fc.EventMax < 0 {
+		fc.EventMax = 0
+	}
+	if fc.EventMax > 1000000 {
+		fc.EventMax = 1000000
+	}
 	s.mu.Unlock()
+
+	// 先写盘后生效：写盘失败（磁盘满/权限）时保持旧配置，避免"内存已换、
+	// 重启后静默回滚"的不一致。磁盘 I/O 不在 s.mu 内——那会阻塞全部 UDP 信令。
+	err := SaveConfigFile(s.cfg.ConfigPath, &fc)
 	if err != nil {
 		http.Error(w, `{"error":"save failed"}`, 500)
 		return
 	}
+	s.mu.Lock()
+	s.fcPtr.Store(&fc) // 原子替换：UDP 收包循环无锁读配置
+	s.mu.Unlock()
+	s.events.SetMax(fc.EventMax) // 立即按新上限裁剪/放行事件环形缓冲
 	// 上传清零周期以保存时刻为新锚点：从设置生效时开始统计
 	ResetUploadCycleAnchor()
 	s.addEvent(Event{Kind: "manage", Text: "配置已更新，等待重启生效", Status: "completed", Result: "config_updated"})

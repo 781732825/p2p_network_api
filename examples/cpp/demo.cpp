@@ -23,6 +23,15 @@
 
 static std::atomic<bool> g_stop{false};
 
+/* p2p_event ABI 编译期校验（32 位: num3@64 总长80；64 位: num3@72 总长88） */
+static_assert(sizeof(void*) == 4 ? offsetof(p2p_event, num3) == 64
+                                  : offsetof(p2p_event, num3) == 72,
+              "p2p_event.num3 offset mismatch");
+static_assert(offsetof(p2p_event, num4) == offsetof(p2p_event, num3) + sizeof(int64_t),
+              "p2p_event.num4 offset mismatch");
+static_assert(sizeof(p2p_event) == (sizeof(void*) == 4 ? 80 : 88),
+              "p2p_event size mismatch");
+
 namespace p2p {
 
 /* RAII 节点：析构自动 p2p_node_stop，杜绝泄漏 */
@@ -62,6 +71,13 @@ private:
     static void json(FN fn, std::string& out) {
         std::vector<char> buf(65536);
         int n = fn(buf.data(), (int)buf.size());
+        if (n < 0) { /* 负值 = 所需大小，扩容重取一次（上限 1MB） */
+            int need = -n;
+            if (need > 0 && need <= (1 << 20)) {
+                buf.resize(need);
+                n = fn(buf.data(), (int)buf.size());
+            }
+        }
         if (n > 0) out.assign(buf.data(), n);
     }
     int64_t h_ = -1;

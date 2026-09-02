@@ -157,7 +157,6 @@ type Config struct {
 | `(*Node) SetSwarmGroupKeys(keys []string)` / `AppendSwarmGroupKey(key string)` | 设置/追加 swarm 群组密钥 |
 | `(*Node) SetUploadLimit(bps int64)` / `SetDownloadLimit(bps int64)` | 传输限速 |
 | `(*Node) DownloadFile(task *swarm.DownloadTask) error` | P2P 加速下载 |
-| `(*Node) DownloadFiles(tasks []*swarm.DownloadTask) []error` | 批量下载 |
 | `(*Node) ShareFile(url, groupKey, path string) error` | 做种共享 |
 | `(*Node) SharedFiles() []SwarmShare` | 列出本机做种文件 |
 | `(*Node) SessionCount() int` | 活动会话数 |
@@ -208,8 +207,8 @@ sent, err := node.BroadcastMessage([]byte("服务器将维护，请保存工作"
 ```go
 task := &swarm.DownloadTask{
 	URL:      "http://mirror.example.com/ubuntu.iso",
-	Group:    "mygroup",   // 群组密钥（同组才能互拉块）
-	Output:   "ubuntu.iso",
+	GroupKey: "mygroup",   // 群组密钥（同组才能互拉块）
+	OutputPath: "ubuntu.iso",
 	SHA256:   "..." ,      // 可选：内容锚定并整包校验
 }
 err := node.DownloadFile(task)
@@ -238,7 +237,7 @@ err = node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/u
 | `p2p_node_id` | `int64_t p2p_node_id(int64_t node)` | 本机 ID |
 | `p2p_node_key` | `int p2p_node_key(int64_t node, char* buf, int cap)` | 复制 KEY；返回长度，不足返回负需求值 |
 | `p2p_node_nat` | `int p2p_node_nat(int64_t node)` | NAT 类型码 |
-| `p2p_connect` | `int64_t p2p_connect(int64_t node, const char* peerId, const char* key)` | 连接（同步阻塞 ≤15s）；`<0` 失败 |
+| `p2p_connect` | `int64_t p2p_connect(int64_t node, const char* peerId, const char* key)` | 连接（同步阻塞 ≤15s+10s：UDP 打洞 + TCP 回退）；`<0` 失败 |
 | `p2p_send` | `int p2p_send(int64_t session, const char* data, int len)` | 传输级可靠消息 |
 | `p2p_send_with_ack` | `int p2p_send_with_ack(int64_t session, const char* data, int len, int timeout_ms)` | 应用级确认 |
 | `p2p_broadcast_message` | `int p2p_broadcast_message(int64_t node, const char* data, int len)` | **群发**给全部会话；返回成功数 |

@@ -217,3 +217,39 @@ func TestFrameMarshalRoundTrip(t *testing.T) {
 		t.Fatal("IsPureAck wrong")
 	}
 }
+
+// TestOutOfOrderBufNNoDoubleCount 回归：失序帧缓存的字节转入读队列时不得重复计入
+// bufN，否则接收窗口在丢包/乱序链路上永久收缩（bufN 单调虚高）。
+func TestOutOfOrderBufNNoDoubleCount(t *testing.T) {
+	p := newPipe(0, 0)
+	defer p.close()
+
+	// 期望序号 0 的帧先不发（制造失序），直接发 1..5
+	for i := 1; i <= 5; i++ {
+		p.b.HandleFrame(&Frame{Channel: 0, Seq: uint32(i), Ack: 0, Payload: []byte("data")}, time.Now())
+	}
+	p.b.mu.Lock()
+	oooLen := len(p.b.ooo)
+	bufNAfterCache := p.b.bufN
+	p.b.mu.Unlock()
+	if oooLen != 5 {
+		t.Fatalf("expect 5 ooo frames, got %d", oooLen)
+	}
+	if bufNAfterCache != 20 {
+		t.Fatalf("bufN after cache = %d, want 20", bufNAfterCache)
+	}
+
+	// 补上缺失的 0 号帧：drainOOO 全部转入 readQ，bufN 应恰好等于转入字节数
+	p.b.HandleFrame(&Frame{Channel: 0, Seq: 0, Ack: 0, Payload: []byte("data")}, time.Now())
+	p.b.mu.Lock()
+	finalBufN := p.b.bufN
+	readQLen := len(p.b.readQ)
+	oooLen2 := len(p.b.ooo)
+	p.b.mu.Unlock()
+	if finalBufN != 24 {
+		t.Fatalf("bufN after drain = %d, want 24 (double-count bug if >24)", finalBufN)
+	}
+	if readQLen != 6 || oooLen2 != 0 {
+		t.Fatalf("readQ=%d ooo=%d, want 6/0", readQLen, oooLen2)
+	}
+}

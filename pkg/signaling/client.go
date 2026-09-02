@@ -71,7 +71,9 @@ func NewClient(ep *endpoint.Endpoint, server *net.UDPAddr) *Client {
 // SetLogf 设置日志回调（默认静默丢弃）。
 func (c *Client) SetLogf(f func(string, ...any)) {
 	if f != nil {
+		c.mu.Lock()
 		c.logf = f
+		c.mu.Unlock()
 	}
 }
 
@@ -113,7 +115,9 @@ func decodeConnectResponse(p []byte) (uint8, []wire.Cand, error) {
 
 // OnPunchReq 注册"服务器通知有授权连接进来"的回调（应答方向）。
 func (c *Client) OnPunchReq(fn func(ctrlID uint32, ctrlPublic *net.UDPAddr, ctrlNAT uint8, cands []wire.Cand, isSwarm bool)) {
+	c.mu.Lock()
 	c.onPunchReq = fn
+	c.mu.Unlock()
 }
 
 func (c *Client) route(sf *wire.SignFrame, addr net.Addr) {
@@ -137,14 +141,17 @@ func (c *Client) route(sf *wire.SignFrame, addr net.Addr) {
 	}
 	switch sf.Type {
 	case wire.SigPunchReq:
-		if c.onPunchReq != nil || c.onPunchReqWithNonce != nil {
+		c.mu.Lock()
+		punchReq, punchReqNonce := c.onPunchReq, c.onPunchReqWithNonce
+		c.mu.Unlock()
+		if punchReq != nil || punchReqNonce != nil {
 			ctrlID, ctrlPublic, ctrlNAT, chalNonce, isSwarm, cands, err := decodePunchReq(sf.Payload)
 			if err == nil {
 				go c.notify(wire.SigPunchAck, chalNonce)
-				if c.onPunchReqWithNonce != nil {
-					c.onPunchReqWithNonce(ctrlID, ctrlPublic, ctrlNAT, chalNonce, cands, isSwarm)
+				if punchReqNonce != nil {
+					punchReqNonce(ctrlID, ctrlPublic, ctrlNAT, chalNonce, cands, isSwarm)
 				} else {
-					c.onPunchReq(ctrlID, ctrlPublic, ctrlNAT, cands, isSwarm)
+					punchReq(ctrlID, ctrlPublic, ctrlNAT, cands, isSwarm)
 				}
 			} else {
 				// malformed unsolicited PUNCH_REQ is ignored; diagnostics are intentionally omitted
@@ -155,7 +162,9 @@ func (c *Client) route(sf *wire.SignFrame, addr net.Addr) {
 
 // OnPunchReqWithNonce 注册带连接挑战 nonce 的入站连接回调。
 func (c *Client) OnPunchReqWithNonce(fn func(ctrlID uint32, ctrlPublic *net.UDPAddr, ctrlNAT uint8, chalNonce []byte, cands []wire.Cand, isSwarm bool)) {
+	c.mu.Lock()
 	c.onPunchReqWithNonce = fn
+	c.mu.Unlock()
 }
 
 func addrIsServer(addr net.Addr, server *net.UDPAddr) bool {
@@ -189,7 +198,15 @@ func (c *Client) callTo(typ uint16, payload []byte, tries int, timeout time.Dura
 		pkt := make([]byte, 0, wire.HeaderSz+wire.SignFrameHdr+len(wirePayload))
 		pkt = pkt[:wire.HeaderSz]
 		wire.PutHeader(pkt, wire.TypeSignaling)
-		pkt = append(pkt, wire.MarshalSign(&frame, nil)...)
+		// Checked 变体：载荷超 64KB 时显式报错，静默截断会让长度字段回绕、对端拒收
+		enc, merr := wire.MarshalSignChecked(&frame, nil)
+		if merr != nil {
+			c.mu.Lock()
+			delete(c.pending, id)
+			c.mu.Unlock()
+			return nil, merr
+		}
+		pkt = append(pkt, enc...)
 		if err := c.ep.WriteTo(pkt, dest); err != nil {
 			c.mu.Lock()
 			delete(c.pending, id)
@@ -243,6 +260,16 @@ func applyServerSecurity(c *Client, msg string) bool {
 	return true
 }
 
+// logfSafe 线程安全地取回调：setter 可能与任意协程并发。
+func (c *Client) logfSafe(format string, args ...any) {
+	c.mu.Lock()
+	f := c.logf
+	c.mu.Unlock()
+	if f != nil {
+		f(format, args...)
+	}
+}
+
 // notify 发送不需要应答的通知帧。
 func (c *Client) notify(typ uint16, payload []byte) {
 	if sec := c.getAPISecret(); sec != "" {
@@ -252,9 +279,15 @@ func (c *Client) notify(typ uint16, payload []byte) {
 	pkt := make([]byte, 0, wire.HeaderSz+wire.SignFrameHdr+len(payload))
 	pkt = pkt[:wire.HeaderSz]
 	wire.PutHeader(pkt, wire.TypeSignaling)
-	pkt = append(pkt, wire.MarshalSign(&frame, nil)...)
+	// Checked 变体：载荷超 64KB 无法编码（长度字段 uint16 会回绕），静默丢弃
+	if enc, err := wire.MarshalSignChecked(&frame, nil); err != nil {
+		c.logfSafe("信令编码失败（载荷超限）: type=%d", typ)
+		return
+	} else {
+		pkt = append(pkt, enc...)
+	}
 	if err := c.ep.WriteTo(pkt, c.server); err != nil {
-		c.logf("信令发送失败: type=%d err=%v", typ, err)
+		c.logfSafe("信令发送失败: type=%d err=%v", typ, err)
 	}
 }
 
@@ -366,11 +399,14 @@ func (c *Client) StartHeartbeat(id uint32) {
 func (c *Client) heartbeat(id uint32) {
 	ts := uint64(c.NowUnix())
 	w := wire.NewBuf(96).U32(id).U64(ts).U8(uint8(c.natData.Load()))
-	if c.signer != nil {
-		w.Raw(c.signer(ts))
+	c.mu.Lock()
+	signer, candFn := c.signer, c.candFn
+	c.mu.Unlock()
+	if signer != nil {
+		w.Raw(signer(ts))
 	}
-	if c.candFn != nil {
-		encodeCands(w, c.candFn())
+	if candFn != nil {
+		encodeCands(w, candFn())
 	}
 	c.notify(wire.SigHeartbeatReq, w.Bytes()) // notify 内部统一附加安全信封
 }
@@ -378,7 +414,11 @@ func (c *Client) heartbeat(id uint32) {
 func (c *Client) SetNATClass(class uint8) { c.natData.Store(uint32(class)) }
 
 // SetSigner 设置心跳签名器（ed25519，证明设备身份）。
-func (c *Client) SetSigner(fn func(ts uint64) []byte) { c.signer = fn }
+func (c *Client) SetSigner(fn func(ts uint64) []byte) {
+	c.mu.Lock()
+	c.signer = fn
+	c.mu.Unlock()
+}
 
 // SetReportIdentity 设置连接结果上报所用的设备身份。
 func (c *Client) SetReportIdentity(id uint32, priv []byte) {
@@ -389,7 +429,11 @@ func (c *Client) SetReportIdentity(id uint32, priv []byte) {
 }
 
 // SetCandidateProvider 设置心跳时读取最新本地候选地址的函数。
-func (c *Client) SetCandidateProvider(fn func() []wire.Cand) { c.candFn = fn }
+func (c *Client) SetCandidateProvider(fn func() []wire.Cand) {
+	c.mu.Lock()
+	c.candFn = fn
+	c.mu.Unlock()
+}
 
 // ReportConnect 上报一次连接尝试的 UDP/TCP/最终会话结果。
 func (c *Client) ReportConnect(challenge []byte, targetID uint32, isSwarm bool, udpAttempt, udpSuccess, udpTimeout, tcpAttempt, tcpSuccess, tcpTimeout, sessionSuccess bool, transport string, durationMs uint64, requestID string) error {

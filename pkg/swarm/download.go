@@ -644,14 +644,19 @@ func (d *SwarmDownloader) Run() error {
 	}
 
 	if d.cfg.SHA256 != "" {
-		f, _ := os.Open(d.cfg.OutputPath)
-		if f != nil {
-			h := sha256.New()
-			io.Copy(h, f)
+		// 最终校验必须可感知失败：打开/读取出错时静默跳过会把未验证内容登记做种
+		f, err := os.Open(d.cfg.OutputPath)
+		if err != nil {
+			return fmt.Errorf("final sha256 verify: open: %w", err)
+		}
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
 			f.Close()
-			if hex.EncodeToString(h.Sum(nil)) != d.cfg.SHA256 {
-				return fmt.Errorf("sha256 mismatch")
-			}
+			return fmt.Errorf("final sha256 verify: read: %w", err)
+		}
+		f.Close()
+		if hex.EncodeToString(h.Sum(nil)) != d.cfg.SHA256 {
+			return fmt.Errorf("sha256 mismatch")
 		}
 	}
 

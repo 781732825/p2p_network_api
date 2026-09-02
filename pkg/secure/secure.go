@@ -425,7 +425,12 @@ func (c *Cipher) Open(ctr uint64, ciphertext, aad []byte) ([]byte, error) {
 	}
 	if ctr > c.recvMaxCtr {
 		// 水位推进时增量淘汰出窗计数器（此前超限整表清空，
-		// 窗口内旧计数器记录全丢，重放包可绕过检查）
+		// 窗口内旧计数器记录全丢，重放包可绕过检查）。
+		// 前跳距离以窗口倍数为上限：乱造的 ctr（如 2^60）会让循环空转
+		// 天文数字次冻结会话——合法加密流的前跳绝不可能超过窗口数倍。
+		if ctr-c.recvMaxCtr > recvWindow*4 {
+			return nil, errors.New("p2p: cipher counter jump too large")
+		}
 		for old := c.recvMaxCtr + 1; old <= ctr; old++ {
 			delete(c.recvSeen, old-recvWindow)
 		}

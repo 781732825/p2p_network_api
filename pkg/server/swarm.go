@@ -247,23 +247,31 @@ func (r *swarmRegistry) clear() {
 	r.presence = make(map[uint32]map[string]struct{})
 }
 
-func (r *swarmRegistry) addGroupCredit(group string, seederID uint32, bytes uint64) {
-	if group == "" || seederID == 0 || bytes == 0 {
-		return
-	}
+// sweepCreditSeen 清理过期的记账请求记录（全量）。供 gcLoop 周期调用。
+func (r *swarmRegistry) sweepCreditSeen(now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	stats := r.groupCredit[group]
-	if stats.uploadedBySeeder == nil {
-		stats.uploadedBySeeder = make(map[uint32]uint64)
+	for k, rec := range r.creditSeen {
+		if now.Sub(rec.at) > creditTimeWindow {
+			delete(r.creditSeen, k)
+		}
 	}
-	if ^uint64(0)-stats.downloaded >= bytes {
-		stats.downloaded += bytes
+}
+
+// sweepCreditSeenLocked 分摊式过期清理（调用方须持 r.mu）：最多清 limit 条，
+// 让热路径（每个新 credit 请求）避免持锁遍历十万级 map 阻塞其他端点。
+func (r *swarmRegistry) sweepCreditSeenLocked(now time.Time, limit int) {
+	for k, rec := range r.creditSeen {
+		if now.Sub(rec.at) > creditTimeWindow {
+			delete(r.creditSeen, k)
+			if limit > 0 {
+				limit--
+				if limit == 0 {
+					return
+				}
+			}
+		}
 	}
-	if ^uint64(0)-stats.uploadedBySeeder[seederID] >= bytes {
-		stats.uploadedBySeeder[seederID] += bytes
-	}
-	r.groupCredit[group] = stats
 }
 
 func (r *swarmRegistry) groupCreditSnapshot(group string) (uploaded, downloaded uint64, bySeeder map[uint32]uint64) {
@@ -730,11 +738,8 @@ func (s *Server) swarmCredit(w http.ResponseWriter, r *http.Request, group strin
 		writeJSON(w, map[string]any{"ok": rec.accepted, "accepted": rec.accepted, "duplicate": true})
 		return
 	}
-	for k, rec := range s.swarmRegistry.creditSeen {
-		if now.Sub(rec.at) > creditTimeWindow {
-			delete(s.swarmRegistry.creditSeen, k)
-		}
-	}
+	// 过期清理分摊：热路径最多清 64 条，全量扫描由 gcLoop 周期执行
+	s.swarmRegistry.sweepCreditSeenLocked(now, 64)
 	if len(s.swarmRegistry.creditSeen) >= maxCreditSeen {
 		s.swarmRegistry.mu.Unlock()
 		http.Error(w, `{"error":"credit request capacity reached"}`, http.StatusTooManyRequests)

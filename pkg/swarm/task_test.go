@@ -1,6 +1,8 @@
 package swarm
 
 import (
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -61,4 +63,27 @@ func TestDownloadCancelStopsWorker(t *testing.T) {
 func tempOut(t *testing.T) string {
 	t.Helper()
 	return t.TempDir() + "/out.bin"
+}
+
+// TestDownloadFileInvalidSHA 回归：短/非十六进制 SHA256 必须被入口拒绝而非
+// 在展示层 [:12] 切片处 panic（外部输入可触发进程级崩溃）。
+func TestDownloadFileInvalidSHA(t *testing.T) {
+	for _, bad := range []string{"abc", "", "z" + strings.Repeat("z", 63), "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcde"} {
+		if bad == "" {
+			continue // 空走 URL 必填校验，另测
+		}
+		task := &DownloadTask{SHA256: bad, OutputPath: filepath.Join(t.TempDir(), "x.bin")}
+		err := DownloadFile(task, 1, nil)
+		if err == nil {
+			t.Fatalf("SHA256=%q 应被拒绝", bad)
+		}
+		if task.state != "error" {
+			t.Fatalf("task.state=%q, want error", task.state)
+		}
+	}
+	// 空且无 URL：另一类错误
+	task := &DownloadTask{OutputPath: filepath.Join(t.TempDir(), "x.bin")}
+	if err := DownloadFile(task, 1, nil); err == nil {
+		t.Fatal("空 SHA + 空 URL 应报错")
+	}
 }

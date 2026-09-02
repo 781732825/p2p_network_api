@@ -417,6 +417,13 @@ func DownloadFile(task *DownloadTask, nodeID uint32, limits *Limits) error {
 		task.setState("error", err)
 		return err
 	}
+	// SHA256 是外部输入（CLI/DLL/HTTP），长度或格式非法时直接拒绝：
+	// 防止后续展示层 shaPrefix 截断与查询语义在非法值上静默漂移。
+	if fk != "" && !validSHA256(fk) {
+		err := fmt.Errorf("download: SHA256 非法（需 64 位十六进制）: %q", shaPrefix(fk, 64))
+		task.setState("error", err)
+		return err
+	}
 	task.ChunkSize = chunkSizeOrDefault(task.ChunkSize)
 	task.SetName(displayName(task.URL, task.OutputPath)) // 初始名：URL 文件名 / 本地输出名
 	task.setState("running", nil)
@@ -435,7 +442,7 @@ func DownloadFile(task *DownloadTask, nodeID uint32, limits *Limits) error {
 	if mErr != nil || manifest.FileKey != fk {
 		// 服务器无匹配的 swarm：回退 HTTP 下载，完成后校验内容哈希并登记
 		if task.URL == "" {
-			err := fmt.Errorf("服务器无 SHA256=%s… 的共享，且未提供 HTTP 兜底源", fk[:12])
+			err := fmt.Errorf("服务器无 SHA256=%s… 的共享，且未提供 HTTP 兜底源", shaPrefix(fk, 12))
 			task.setState("error", err)
 			return err
 		}
@@ -562,7 +569,7 @@ func httpDownloadAndRegister(ctx context.Context, task *DownloadTask, expectSHA 
 	// 完成：整包 SHA256 即 fileKey（内容即身份）
 	wholeSHA := hex.EncodeToString(wholeHash.Sum(nil))
 	if expectSHA != "" && wholeSHA != expectSHA {
-		e := fmt.Errorf("内容校验失败：实际 SHA256 %s… 与期望 %s… 不符", wholeSHA[:12], expectSHA[:12])
+		e := fmt.Errorf("内容校验失败：实际 SHA256 %s… 与期望 %s… 不符", shaPrefix(wholeSHA, 12), shaPrefix(expectSHA, 12))
 		task.setState("error", e)
 		return e
 	}
@@ -742,7 +749,7 @@ func httpDownloadWhole(ctx context.Context, task *DownloadTask, nodeID uint32, l
 
 	wholeSHA := hex.EncodeToString(whole.Sum(nil))
 	if task.SHA256 != "" && wholeSHA != task.SHA256 {
-		e := fmt.Errorf("内容校验失败：实际 SHA256 %s… 与期望 %s… 不符", wholeSHA[:12], task.SHA256[:12])
+		e := fmt.Errorf("内容校验失败：实际 SHA256 %s… 与期望 %s… 不符", shaPrefix(wholeSHA, 12), shaPrefix(task.SHA256, 12))
 		task.setState("error", e)
 		return e
 	}

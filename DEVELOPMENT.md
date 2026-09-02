@@ -129,7 +129,7 @@ go build -buildmode=c-shared -o libp2p.so ./cgo
 bash scripts/build-all.sh
 ```
 
-输出到 `dist/`：Windows amd64/386/arm64、Linux amd64/386/arm/arm64 的 server/node，以及 amd64/386 的 DLL + 头文件。
+输出到 `dist/`：Windows amd64/386/arm64、Linux amd64/386/arm/arm64 的 server/node，以及 amd64/386 的 DLL + 头文件；Linux so 仅在探测到对应 C 工具链时产出（交叉工具链，或 Linux 原生 gcc——见 examples/linux/README.md）。
 
 **构建脚本做的事**：
 1. 运行 ABI 检查（`python scripts/check-abi.py`）——比较 `exports_stdcall.c` 公开 wrapper 与 `p2p.h` 函数名，拒绝 `*_impl` 泄漏。

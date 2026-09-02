@@ -119,13 +119,22 @@ func (s *Session) sendFileSession(ch uint16, conn *rudp.Conn, f *os.File, abs st
 		return
 	}
 
-	// 等接收方决定断点（默认 0）
-	select {
-	case offset = <-rch:
-	case <-time.After(3 * time.Second):
-	case <-s.closed:
-		prepFail("session closed")
-		return
+	// 等接收方决定断点。RESUME_AT 走可靠控制通道，丢包时需重传，RTO 上限 3s——
+	// 超时绝不能默认 offset=0：接收方已按其断点 Seek，从头发送会造成数据整体错位
+	// 且 SHA 必败。改为重发 header 触发接收方重走断点协商（幂等），等待窗与 RTO 同量级。
+	offset = -1
+	for offset < 0 {
+		select {
+		case offset = <-rch:
+		case <-time.After(30 * time.Second):
+			if _, err := conn.Write(marshalCtrl(&FrameCtrl{Type: CtrlFileHeader, Payload: hb})); err != nil {
+				prepFail("resend header: " + err.Error())
+				return
+			}
+		case <-s.closed:
+			prepFail("session closed")
+			return
+		}
 	}
 	s.fmu.Lock()
 	delete(s.resumeCh, ch)
@@ -386,7 +395,11 @@ func (s *Session) readFile(ch uint16) {
 		return
 	}
 	if hex.EncodeToString(hash.Sum(nil)) != hdr.SHA256 {
-		fail("sha256 mismatch (partial kept)")
+		// 内容不匹配的 partial 是"中毒"状态：大小可能已完整但内容错位/损坏，
+		// meta 却匹配——保留会导致后续重试 offset=size 零字节传输且哈希必再失败。删除重来。
+		os.Remove(partial)
+		os.Remove(metaPath)
+		fail("sha256 mismatch (partial discarded, will restart from 0)")
 		return
 	}
 	if err := os.Rename(partial, final); err != nil {

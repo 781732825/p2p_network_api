@@ -64,6 +64,25 @@ linux_so() {
             go build -buildmode=c-shared -o "$OUT/libp2p-$label.so" ./cgo
         mv "$OUT/libp2p-$label.h" "$OUT/libp2p-$label.generated.h"
         cp cgo/p2p.h "$OUT/libp2p-$label.h"
+        return
+    fi
+    # 本机架构回退：在 Linux 原生环境（apt install golang gcc 即可）直接用系统 gcc。
+    # 仅当本机就是目标架构时才回退——本机 gcc 无法为其他架构产出 Linux so。
+    local native_label=""
+    case "$(go env GOOS 2>/dev/null)$( [ "$(go env GOARCH 2>/dev/null)" = "$goarch" ] && echo /native )" in
+        linux/native)
+            case "$goarch" in
+                amd64) native_label=linux-amd64 ;;
+                arm64) native_label=linux-arm64 ;;
+            esac
+            ;;
+    esac
+    if [ -n "$native_label" ] && [ "$native_label" = "$label" ] && command -v gcc >/dev/null 2>&1; then
+        echo "==> linux/$goarch so (c-shared, CC=系统 gcc 本机构建)"
+        CC=gcc GOOS=linux GOARCH=$goarch CGO_ENABLED=1 \
+            go build -buildmode=c-shared -o "$OUT/libp2p-$label.so" ./cgo
+        mv "$OUT/libp2p-$label.h" "$OUT/libp2p-$label.generated.h"
+        cp cgo/p2p.h "$OUT/libp2p-$label.h"
     else
         echo "跳过 linux/$goarch so：未找到交叉工具链 $cc（Linux 原生或装交叉 gcc 后自动产出）"
     fi

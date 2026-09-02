@@ -225,9 +225,8 @@ func (s *Session) dispatchCtrl(f *FrameCtrl) {
 			off := int64(binary.LittleEndian.Uint64(f.Payload[2:]))
 			s.fmu.Lock()
 			wait, exists := s.resumeCh[ch]
-			if exists {
-				delete(s.resumeCh, ch)
-			}
+			// 不删除注册：发送方在等待期间可能重发 header（接收方会重发 RESUME_AT），
+			// 删除后迟到的重复通知会被丢弃；channel 容量 1 + select default 保证幂等。
 			s.fmu.Unlock()
 			if exists {
 				select {

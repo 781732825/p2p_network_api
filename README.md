@@ -29,11 +29,11 @@ bin/p2pnode.exe -server 服务器IP:9000
 
 # 客户端启动后打印（身份一次性：每次启动自动注册获得新 ID/KEY，不写任何文件）：
 #   本机 ID : 841247632
-#   本机 KEY: v82vxedycd
+#   本机 KEY: v82vxedy
 #   本机 NAT: 端口受限锥形NAT (Port-Restricted Cone)   ← 自动检测
 
 # 4. 在另一个客户端的交互命令行里
-connect 841247632 v82vxedycd     # 验证 + 打洞 + 加密握手
+connect 841247632 v82vxedy     # 验证 + 打洞 + 加密握手
 send 你好                         # 传输级可靠消息
 ack 需要回执的消息                 # 应用级确认（对方收到才返回）
 sendfile D:\video\big.iso        # 大文件：流式、进度、SHA-256 校验、断点续传
@@ -51,7 +51,7 @@ SHA256 可选——提供则内容锚定并整包校验，留空跟随服务器�
 
 ### 服务器 config.json 与 Web 管理台
 
-服务器首次运行自动在当前目录生成 `config.json`（默认内容如下），修改后可在管理台"应用配置并重启"：
+服务器首次运行自动在当前目录生成 `config.json`（默认内容节选，完整字段含 metrics_*、sig_*、memory_cleanup_* 等，见 `pkg/server/config.go`），修改后可在管理台"应用配置并重启"：
 
 ```json
 { "port": 9000, "tcp_observe": true, "ip2": "", "web_enabled": true,
@@ -97,23 +97,35 @@ SHA256 可选——提供则内容锚定并整包校验，留空跟随服务器�
 ## 用 Go 库方式集成
 
 ```go
-node, err := p2p.StartNode(&p2p.Config{
+import (
+    "p2p/pkg/api"         // StartNode / Node / Config
+    "p2p/pkg/session"     // Session / FileResult 等类型
+    "p2p/pkg/natdisco"    // PunchError 诊断报告类型
+)
+
+node, err := api.StartNode(api.Config{    // 值类型，非指针
     Server: "signal.example.com:9000", DownloadDir: "downloads",
 })
+if err != nil {
+    return
+}
+defer node.Close()
 fmt.Println(node.ID(), node.Key(), node.NATType())
 
-node.OnSession(func(s *p2p.Session) {   // 被连方向
+node.OnSession(func(s *session.Session) {   // 被连方向
     s.OnMessage(func(msg []byte) { s.SendMessage([]byte("echo: " + string(msg))) })
 })
 
-sess, report, err := node.Connect(841247632, "v82vxedycd")  // 发起方向
+sess, report, err := node.Connect(841247632, "v82vxedy")  // 发起方向
 if err != nil {
-    var pe *p2p.PunchError
+    var pe *natdisco.PunchError
     if errors.As(err, &pe) { fmt.Println(pe.Report.String()) }  // 打洞失败诊断
+    return
 }
+defer sess.Close()
 sess.SendMessage([]byte("hello"))
 sess.SendMessageWithAck([]byte("cmd"), 3*time.Second)
-sess.SendFile("D:\\video\\big.iso")
+fid, err := sess.SendFile("D:\\video\\big.iso")  // 返回 (通道号, error)
 ```
 
 ### 传输与字节序契约
@@ -137,7 +149,7 @@ go build -buildmode=c-shared -o libp2p.so ./cgo      # Linux
 - **轮询模式**：`p2p_poll_event`（易语言、Python ctypes 等任何环境）
 - **回调模式**：`p2p_set_callbacks` 注册 C 函数指针（C# 委托等）
 - **ABI 检查**：`python scripts/check-abi.py` 比较 `cgo/exports_stdcall.c` 的公开 wrapper 与 `cgo/p2p.h` 的函数名，并拒绝 `*_impl` 泄漏；`scripts/build-all.sh` 在 Python 可用时自动运行。
-示例：[examples/c/demo.c](examples/c/demo.c)、[examples/cpp/demo.cpp](examples/cpp/demo.cpp)、[examples/csharp/DllDemo.cs](examples/csharp/DllDemo.cs)、[examples/python/dll_demo.py](examples/python/dll_demo.py)、[examples/java/Demo.java](examples/java/Demo.java)、[examples/go/demo.go](examples/go/demo.go)（Go 原生库）。
+示例：[examples/c/demo.c](examples/c/demo.c)、[examples/cpp/demo.cpp](examples/cpp/demo.cpp)、[examples/csharp/DllDemo.cs](examples/csharp/DllDemo.cs)、[examples/python/dll_demo.py](examples/python/dll_demo.py)（轮询模式）、[examples/python/callbacks_demo.py](examples/python/callbacks_demo.py)（回调模式 p2p_set_callbacks）、[examples/java/Demo.java](examples/java/Demo.java)、[examples/go/demo.go](examples/go/demo.go)（Go 原生库）；Linux so 见 [examples/linux/README.md](examples/linux/README.md)。
 Linux so 构建与使用：[examples/linux/README.md](examples/linux/README.md)（含 Makefile）。
 
 ## 项目结构
@@ -182,7 +194,7 @@ save := node.ExportIdentity()   // 当前身份 blob（含 ID/KEY/密钥对）�
 ## 身份 ID 与 KEY
 
 - **ID**：4~8 位纯数字。设备少时 4 位（如 `9243`）；4 位段占用达 80% 自动升 5 位，依次到 8 位，全程无需人工干预。
-- **KEY**：4~8 位字母数字（默认 6 位，去除易混淆字符），新注册时由 `-keylen` 或 `Config.KeyLength` 决定。
+- **KEY**：4~8 位字母数字（去除易混淆字符），新注册时长度由 `Config.KeyLength` 决定（库默认 8；CLI `-keylen` 默认 6）。
 - KEY 重置：重新注册即得新身份；服务器端同公钥重复注册沿用原 ID。
 
 ## 安全设计

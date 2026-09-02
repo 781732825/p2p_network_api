@@ -267,6 +267,11 @@ func Run(cfg Config) error {
 		if !restart {
 			return nil
 		}
+		// 重启后旧管理 token 一并失效：新实例是新 runID/新事件流，
+		// 保留旧登录态会与管理台重启语义冲突（跨实例的幽灵会话）
+		tokensMu.Lock()
+		tokens = make(map[string]time.Time)
+		tokensMu.Unlock()
 		s.logf("正在按新配置重启 ...")
 	}
 }
@@ -366,6 +371,7 @@ go s.gcLoop()
 	}
 
 	buf := make([]byte, 65535)
+	errBackoff := 0 // 持续读错误退避：socket 异常被外部关闭但 closed 未关时防 100% 忙旋
 	for {
 		n, addr, err := s.main.ReadFromUDP(buf)
 		if err != nil {
@@ -378,14 +384,20 @@ go s.gcLoop()
 				return false, nil
 			default:
 			}
+			errBackoff++
+			if errBackoff > 100 { // 持续失败 100 次：10ms 退避，避免空转烧 CPU
+				time.Sleep(10 * time.Millisecond)
+			}
 			continue
 		}
+		errBackoff = 0
 		s.handle(buf[:n], addr, s.main)
 	}
 }
 
 func (s *Server) serveAuxUDP(conn *net.UDPConn) {
 	buf := make([]byte, 65535)
+	errBackoff := 0
 	for {
 		n, addr, err := conn.ReadFromUDP(buf)
 		if err != nil {
@@ -394,8 +406,13 @@ func (s *Server) serveAuxUDP(conn *net.UDPConn) {
 				return
 			default:
 			}
+			errBackoff++
+			if errBackoff > 100 {
+				time.Sleep(10 * time.Millisecond)
+			}
 			continue
 		}
+		errBackoff = 0
 		s.handle(buf[:n], addr, conn)
 	}
 }
@@ -451,23 +468,12 @@ func (s *Server) metricsLoop() {
 }
 
 func (s *Server) sample() {
-	if s.lifetime == nil || !s.conf().MetricsEnabled {
-		// 指标采样关闭时既不记录 legacy 指标也不记录 P2P 统计样本。
+	if s.lifetime == nil {
 		return
 	}
 	now := time.Now()
-	s.metrics.SetMax(s.conf().MetricsMax)
-	s.lifetime.SetMax(s.conf().MetricsMax)
-	up, down := s.swarmRegistry.totals()
-	s.mu.Lock()
-	online, registered := 0, len(s.devices)
-	for _, d := range s.devices {
-		if d.addr != nil && time.Since(d.lastSeen) <= offlineAfter {
-			online++
-		}
-	}
-	s.mu.Unlock()
-	// 缓存内存统计（每轮采样更新，apiOverview 直接读缓存）
+	// 内存统计缓存与指标采样开关解耦：管理台 overview 依赖此缓存，若随采样关闭
+	// 而停止更新，内存/协程数会冻结在关闭前的旧值（或零值）。
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	s.memMu.Lock()
@@ -479,6 +485,21 @@ func (s *Server) sample() {
 		Updated:     now,
 	}
 	s.memMu.Unlock()
+	if !s.conf().MetricsEnabled {
+		// 指标采样关闭时既不记录 legacy 指标也不记录 P2P 统计样本。
+		return
+	}
+	s.metrics.SetMax(s.conf().MetricsMax)
+	s.lifetime.SetMax(s.conf().MetricsMax)
+	up, down := s.swarmRegistry.totals()
+	s.mu.Lock()
+	online, registered := 0, len(s.devices)
+	for _, d := range s.devices {
+		if d.addr != nil && time.Since(d.lastSeen) <= offlineAfter {
+			online++
+		}
+	}
+	s.mu.Unlock()
 	if s.metrics != nil {
 		s.metrics.add(MetricSample{
 			Time:       now.Format(time.RFC3339),
@@ -947,12 +968,13 @@ func (s *Server) onLogin(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDPCon
 	d.lastSeen = time.Now()
 	d.nat = nat
 	d.cands = cands
+	name := d.rec.Name // 持锁拷贝：锁外事件构造不得直接读共享字段（与重注册并发写构成 race）
 	s.mu.Unlock()
 	s.logf("上线: ID=%d 来自 %s NAT=%s", id, addr, wire.NATName(nat))
 	if !wasOnline { // 已在线期间的心跳式重登录不再刷“上线”事件
 		s.addEvent(Event{
 			Kind: "login", Text: fmt.Sprintf("上线: ID=%d 来自 %s", id, addr),
-			Status: "online", Result: "accepted", ActorID: id, ActorName: d.rec.Name, ActorAddr: addr.String(),
+			Status: "online", Result: "accepted", ActorID: id, ActorName: name, ActorAddr: addr.String(),
 		})
 
 	}
@@ -1134,6 +1156,7 @@ func (s *Server) onConnectReq(sf *wire.SignFrame, addr *net.UDPAddr, from *net.U
 	devNAT := d.nat
 	devCands := append([]wire.Cand(nil), d.cands...)
 	devOnline := d.addr != nil && time.Since(d.lastSeen) <= offlineAfter
+	targetName := d.rec.Name // 持锁拷贝：锁外事件构造不得直接读共享字段（与重注册并发写构成 race）
 	var ctrlCands []wire.Cand
 	ctrlNAT := uint8(wire.NATUnknown)
 	ctrlID := uint32(0)
@@ -1236,7 +1259,7 @@ func (s *Server) onConnectReq(sf *wire.SignFrame, addr *net.UDPAddr, from *net.U
 	s.addEvent(Event{
 		Kind: "connect", Text: fmt.Sprintf("连接建立: %s -> 设备 %d", addr, targetID),
 		Status: "authorized", Result: "signaling_authorized", ActorID: reporterID, ActorName: ctrlName,
-		TargetID: targetID, TargetName: d.rec.Name, ActorAddr: addr.String(), TargetAddr: devAddr.String(), Group: func() string {
+		TargetID: targetID, TargetName: targetName, ActorAddr: addr.String(), TargetAddr: devAddr.String(), Group: func() string {
 			if isSwarm {
 				return "swarm"
 			}
@@ -1529,6 +1552,9 @@ func (s *Server) gcLoop() {
 			s.rl.cleanup(10 * time.Minute)
 			s.lifetime.cleanupSwarmSeen()
 			s.loginGuard.cleanup()
+			if s.swarmRegistry != nil {
+				s.swarmRegistry.sweepCreditSeen(now)
+			}
 		case <-s.closed:
 			return
 		}
@@ -1556,7 +1582,9 @@ func (s *Server) cleanupLoop() {
 }
 
 // cleanupMemory 立即释放服务器上不需要的数据，减轻内存占用。
+// 在途状态（挑战/连接授权）只清过期的，全量清空会打断正在进行的合法连接。
 func (s *Server) cleanupMemory() {
+	now := time.Now()
 	// 清理抗重放 nonce 表
 	s.replayMu.Lock()
 	s.replaySeen = make(map[string]time.Time)
@@ -1564,14 +1592,20 @@ func (s *Server) cleanupMemory() {
 	// 清理打洞 ACK 等待表
 	s.mu.Lock()
 	s.punchAcks = make(map[string]chan struct{})
-	// 清理过期挑战
-	for k := range s.chalsByKey {
-		delete(s.chalsByKey, k)
+	// 只清已过期的挑战：全量清空会让在途连接的 ConnectReq 被"invalid or expired challenge"拒绝
+	for k, ch := range s.chalsByKey {
+		if now.After(ch.expire) {
+			delete(s.chalsByKey, k)
+		}
 	}
 	s.mu.Unlock()
-	// 清理连接授权记录
+	// 连接授权记录：同样只清过期（在途上报仍需校验 challenge 归属）
 	s.connectAuthMu.Lock()
-	s.connectAuth = make(map[string]*connectAuth)
+	for k, auth := range s.connectAuth {
+		if now.After(auth.expire) {
+			delete(s.connectAuth, k)
+		}
+	}
 	s.connectAuthMu.Unlock()
 	// 清理登录失败记录
 	s.loginGuard.cleanup()

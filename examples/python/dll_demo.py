@@ -109,6 +109,10 @@ def load(dll_path=None):
     bind("p2p_get_stats", [c.c_longlong, c.c_char_p, c.c_int], c.c_int)
     bind("p2p_diagnose", [c.c_longlong, c.c_char_p, c.c_int], c.c_int)
     bind("p2p_last_error", [c.c_char_p, c.c_int], c.c_int)
+    bind("p2p_set_api_secret", [c.c_char_p], None)
+    bind("p2p_download_file", [c.c_longlong, c.c_char_p, c.c_char_p, c.c_char_p], c.c_longlong)
+    bind("p2p_group_members", [c.c_longlong, c.c_char_p, c.c_int, c.c_int, c.c_char_p, c.c_int], c.c_int)
+    bind("p2p_set_download_workers", [c.c_int], None)
     return dll
 
 
@@ -158,7 +162,8 @@ def main():
         print("连接失败:\n", last_error(dll))
         dll.p2p_node_stop(node)
         return
-    print("连接成功! 输入消息发送；命令: sendfile <路径> / ack <文本> / bc <文本> / quit")
+    print("连接成功! 命令: sendfile <路径> / ack <文本> / bc <文本> / share <路径>")
+    print("             download <URL> <保存路径> / limit <B/s> / members / stats / diag / quit")
 
     # 群发演示：向全部活动会话发送
     sent = dll.p2p_broadcast_message(node, b"hello to all sessions", 21)
@@ -195,7 +200,8 @@ def main():
             if line.startswith("sendfile "):
                 dll.p2p_send_file(sess, line[9:].strip().encode())
             elif line.startswith("ack "):
-                ok = dll.p2p_send_with_ack(sess, line[4:].strip().encode(), 0, 5000) == 0
+                data = line[4:].strip().encode()
+                ok = dll.p2p_send_with_ack(sess, data, len(data), 5000) == 0
                 print("对方已确认收到" if ok else "未获确认（超时）")
             elif line.startswith("bc "):
                 data = line[3:].strip().encode()
@@ -204,6 +210,32 @@ def main():
                 print(read_json(dll.p2p_get_stats, node))
             elif line == "diag":
                 print(read_json(dll.p2p_diagnose, node))
+            elif line.startswith("share "):
+                path = line[6:].strip()
+                h = dll.p2p_share_file(node, path.encode(), b"", b"")
+                print("已申报共享: %s（句柄 %d）" % (path, h) if h >= 0
+                      else "共享失败: " + last_error(dll))
+            elif line.startswith("download "):
+                parts = line[9:].split()
+                if len(parts) >= 2:
+                    h = dll.p2p_download_file_sha(node, parts[0].encode(), b"", parts[1].encode(), b"")
+                    print("下载已开始（句柄 %d），进度见事件流" % h if h >= 0
+                          else "下载启动失败: " + last_error(dll))
+                else:
+                    print("用法: download <URL> <保存路径>")
+            elif line.startswith("limit "):
+                try:
+                    bps = int(line[6:].strip())
+                    dll.p2p_set_upload_limit(node, bps)
+                    dll.p2p_set_download_limit(node, bps)
+                    print("限速已设置: %d B/s（上下行）" % bps)
+                except ValueError:
+                    print("用法: limit <字节/秒>")
+            elif line == "members":
+                buf = ctypes.create_string_buffer(4096)
+                n = dll.p2p_group_members(node, b"", 1, 20, buf, len(buf))
+                print(buf.value.decode("utf-8", "replace") if n >= 0
+                      else "查询失败: " + last_error(dll))
             elif line:
                 data = line.encode("utf-8")
                 dll.p2p_send(sess, data, len(data))

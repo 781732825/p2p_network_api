@@ -71,10 +71,20 @@ func (el *eventLog) addEvent(ev Event) {
 	}
 	el.mu.Lock()
 	el.ring = append(el.ring, ev)
-	if el.max > 0 && len(el.ring) > el.max {
-		el.ring = el.ring[len(el.ring)-el.max:]
-	}
+	trimEventRing(el)
 	el.mu.Unlock()
+}
+
+// trimEventRing 把 ring 裁剪到 max 条。直接 reslice（ring[n-max:]）不释放
+// 底层数组头部——最坏驻留约 2 倍上限的内存且周期性扩容复制；copy 到满容量
+// 前缀让被淘汰条目可被 GC 回收。
+func trimEventRing(el *eventLog) {
+	if el.max <= 0 || len(el.ring) <= el.max {
+		return
+	}
+	k := len(el.ring) - el.max
+	copy(el.ring, el.ring[k:])
+	el.ring = el.ring[:el.max]
 }
 
 // addEvent 统一写入服务端结构化事件；测试和精简 Server 实例可能没有事件日志。
@@ -95,9 +105,7 @@ func (el *eventLog) SetMax(n int) {
 		n = 0
 	}
 	el.max = n
-	if n > 0 && len(el.ring) > n {
-		el.ring = el.ring[len(el.ring)-n:]
-	}
+	trimEventRing(el)
 	el.mu.Unlock()
 }
 
