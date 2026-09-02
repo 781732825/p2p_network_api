@@ -203,6 +203,55 @@ func TestEOFAfterFIN(t *testing.T) {
 	}
 }
 
+// TestAckSkipOverSackedSegments 回归：缺口后的段被 SACK 释放后，最终累计 ACK
+// 的前跳距离可超过 2×len(unacked)+1，不得被当作乱造 ACK 丢弃（否则缺口段只能
+// RTO 重传直至超限，整条通道被强杀）。
+func TestAckSkipOverSackedSegments(t *testing.T) {
+	p := newPipe(0, 0)
+	defer p.close()
+
+	// 发送端 A 发 10 段，接收端 B 已收 0 和 4..9（1..3 缺失）
+	payloads := make([][]byte, 10)
+	for i := range payloads {
+		payloads[i] = []byte{byte('A' + i)}
+		p.a.Write(payloads[i])
+	}
+	// 在 B 端注入 0 与 4..9（乱序缓存 4..9，0 按序消费）
+	p.b.HandleFrame(&Frame{Channel: 0, Seq: 0, Ack: 0, Payload: payloads[0]}, time.Now())
+	for i := 4; i < 10; i++ {
+		p.b.HandleFrame(&Frame{Channel: 0, Seq: uint32(i), Ack: 0, Payload: payloads[i]}, time.Now())
+	}
+	// A 端模拟收到 B 的 ACK(1)+SACK(位 3..8)：4..9 被确认释放出 unacked
+	sack := uint32(0)
+	for i := 3; i < 9; i++ { // SACK 位 i 对应 seq = ack + i + 1 = 1 + i + 1
+		sack |= 1 << uint(i)
+	}
+	p.a.HandleAck(1, sack, 64, time.Now())
+	p.a.mu.Lock()
+	inflightAfterSack := p.a.inflight
+	p.a.mu.Unlock()
+	// seq 0..9 共 10 段（cwnd=1 时逐段写出）：ACK=1 释放 0，SACK 释放 4..9
+	// → 未确认的只剩缺口 1,2,3（段 9 是否已被 SACK 取决于位图位 8 是否覆盖 seq9）
+	if inflightAfterSack < 3 || inflightAfterSack > 4 {
+		t.Fatalf("inflight after ACK+SACK = %d, want 3 or 4", inflightAfterSack)
+	}
+
+	// B 补收 1..3 后回最终累计 ACK(10)：前跳距离 = 10-1 = 9 > 2×3+1（旧上限），
+	// 修复后必须被接受并释放全部 unacked
+	for i := 1; i <= 3; i++ {
+		p.b.HandleFrame(&Frame{Channel: 0, Seq: uint32(i), Ack: 0, Payload: payloads[i]}, time.Now())
+	}
+	p.a.HandleAck(10, 0, 64, time.Now())
+	p.a.mu.Lock()
+	inflightFinal := p.a.inflight
+	lowUnacked := p.a.lowUnacked
+	p.a.mu.Unlock()
+	if inflightFinal != 0 || lowUnacked != 10 {
+		t.Fatalf("final cumulative ACK rejected: inflight=%d lowUnacked=%d (want 0/10)",
+			inflightFinal, lowUnacked)
+	}
+}
+
 func TestFrameMarshalRoundTrip(t *testing.T) {
 	f := Frame{Channel: 7, Seq: 123456, Ack: 654321, Sack: 0xdeadbeef, Wnd: 999, Flags: FlagFIN, Payload: []byte("hello")}
 	b := MarshalFrame(&f)

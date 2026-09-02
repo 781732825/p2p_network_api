@@ -247,6 +247,16 @@ func (r *swarmRegistry) clear() {
 	r.presence = make(map[uint32]map[string]struct{})
 }
 
+// sweepPeers 清除各 swarm 内长时间未活动的 peer 登记条目（保留清单与 presence：
+// 客户端不会因内存清理重新申报，清掉清单会让 P2P 下载退化且无自愈路径）。
+func (r *swarmRegistry) sweepPeers(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, sf := range r.files {
+		r.sweepExpired(sf, now)
+	}
+}
+
 // sweepCreditSeen 清理过期的记账请求记录（全量）。供 gcLoop 周期调用。
 func (r *swarmRegistry) sweepCreditSeen(now time.Time) {
 	r.mu.Lock()

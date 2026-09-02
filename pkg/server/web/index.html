@@ -158,7 +158,7 @@ body.dark .copyable:hover{background:#16233f}
 <div class="d-flex justify-content-between align-items-start mb-2">
 <h6 class="fw-bold mb-0">设备详情：<span class="copyable" @click="copyVal(devDetail.id,'身份ID')">{{ devDetail.id }}</span>（{{ devDetail.name||'未命名' }}）</h6>
 <button class="btn btn-sm btn-outline-secondary py-0" @click="devDetail=null">关闭</button></div>
-<div class="row small mb-2"><div class="col">KEY：<span class="mono copyable" @click="copyVal(devDetail.key||'','KEY')">{{ devDetail.key||'-' }}</span></div><div class="col">UDP：<span class="copyable" @click="copyVal(devDetail.addr||'')">{{ devDetail.addr||'-' }}</span></div><div class="col">TCP：<span class="copyable" @click="copyVal(devDetail.tcp_pub||'')">{{ devDetail.tcp_pub||'-' }}</span></div><div class="col">系统：{{ devDetail.os||'-' }} / {{ devDetail.arch||'-' }} {{ devDetail.version||'' }}</div><div class="col">最近活动：{{ fmtTime(devDetail.last_seen) }}</div></div>
+<div class="row small mb-2"><div class="col">KEY：<span class="mono text-muted" title="出于安全考虑 KEY 已脱敏（仅保留前 2 位）">{{ devDetail.key||'-' }}</span></div><div class="col">UDP：<span class="copyable" @click="copyVal(devDetail.addr||'')">{{ devDetail.addr||'-' }}</span></div><div class="col">TCP：<span class="copyable" @click="copyVal(devDetail.tcp_pub||'')">{{ devDetail.tcp_pub||'-' }}</span></div><div class="col">系统：{{ devDetail.os||'-' }} / {{ devDetail.arch||'-' }} {{ devDetail.version||'' }}</div><div class="col">最近活动：{{ fmtTime(devDetail.last_seen) }}</div></div>
 <div class="small mb-2">累计上传：<span class="copyable" @click="copyVal(fmtBytes(devDetail.uploaded||0))">{{ fmtBytes(devDetail.uploaded||0) }}</span></div>
 <div class="small mb-2">NAT：{{ devDetail.nat }}　群组：<span v-for="g in (devDetail.groups||[])" :key="g" class="badge bg-info text-dark badge-sm me-1">{{ g }}</span><span v-if="!(devDetail.groups||[]).length" class="text-muted">无</span></div>
 <div class="small fw-bold mt-2">该设备参与的共享（做种/下载）：</div>
@@ -175,7 +175,7 @@ body.dark .copyable:hover{background:#16233f}
 <td class="copyable" @click.stop="copyVal(d.nat||'', 'NAT类型')">{{ shortNat(d.nat) }}</td>
 <td @click.stop><span class="dot" :class="d.online?'dot-on':'dot-off'"></span>{{ d.banned?'封禁':(d.online?'在线':'离线') }}</td>
 <td @click.stop><span v-for="g in (d.groups||[])" :key="g" class="badge bg-info text-dark badge-sm me-1">{{ g }}</span><span v-if="!(d.groups||[]).length" class="text-muted">-</span></td>
-<td class="mono small copyable" @click.stop="copyVal(d.key||'', 'KEY')">{{ d.key||'-' }}</td>
+<td class="mono small text-muted" :title="'出于安全考虑 KEY 已脱敏（仅保留前 2 位）'">{{ d.key||'-' }}</td>
 <td class="copyable" @click.stop="copyVal(fmtBytes(d.uploaded||0), '累计上传')">{{ fmtBytes(d.uploaded||0) }}</td>
 <td class="mono small copyable" @click.stop="copyVal(d.addr||'', 'UDP地址')">{{ d.addr }}</td>
 <td class="mono small copyable" @click.stop="copyVal(d.tcp_pub||'', 'TCP地址')">{{ d.tcp_pub }}</td>
@@ -379,7 +379,13 @@ const refresh=async()=>{try{
   p2pClock.value=0;
   sharedFiles.value=results[5];
   let up=0;for(const f of sharedFiles.value){for(const p of(f.peers||[])){up+=(p.uploaded||0)}}swarmUpload.value=up;
-  if(!Object.keys(cfg.value).length){cfg.value=results[6];swarmKeysStr.value=(cfg.value.swarm_group_keys||[]).join(',');cfg.value.admin_password=''}
+  // cfg 每次刷新都与服务端同步（admin_password 后端脱敏返回空串，覆盖安全）：
+  // 只在首次填充时这样会导致双开标签页/外部改配置后，旧 cfg 一键保存把新值写回。
+  // swarmKeysStr 除外——避免打断正在编辑群组密钥的内容。
+  const newCfg=results[6]||{};
+  if(!Object.keys(cfg.value).length){swarmKeysStr.value=(newCfg.swarm_group_keys||[]).join(',')}
+  newCfg.admin_password='';
+  cfg.value=newCfg;
   if(devDetail.value){const cur=devices.value.find(d=>d.id===devDetail.value.id);devDetail.value=cur||null}
   if(tab.value==='metrics')drawCharts();
 }catch(e){refreshFails++;if(refreshFails===3)toast.value='刷新失败，检查服务器连接';if(refreshFails>9){refreshFails=1;toast.value=''}}};
@@ -387,9 +393,9 @@ const login=async()=>{loginErr.value='';busy.value=true;try{const r=await fetch(
 const doLogout=()=>{token.value='';localStorage.removeItem('p2p_token')};
 const doRestart=async()=>{if(!confirm('确认重启？'))return;busy.value=true;await api('/api/restart',{method:'POST'}).catch(()=>{});setTimeout(()=>{busy.value=false;doLogout()},2000)};
 const doSaveConfig=async()=>{busy.value=true;cfg.value.swarm_group_keys=swarmKeysStr.value.split(',').map(s=>s.trim()).filter(s=>s);try{await api('/api/config/save',{method:'POST',body:JSON.stringify(cfg.value)});alert('已保存，重启生效')}catch(e){alert('失败')}busy.value=false};
-const doKick=async d=>{await api('/api/device/kick',{method:'POST',body:JSON.stringify({id:d.id})});refresh()};
-const doUnban=async d=>{await api('/api/device/unban',{method:'POST',body:JSON.stringify({id:d.id})});refresh()};
-const doDelete=async d=>{if(!confirm('删除设备 '+d.id+'？'))return;await api('/api/device/delete',{method:'POST',body:JSON.stringify({id:d.id})});refresh()};
+const doKick=async d=>{try{await api('/api/device/kick',{method:'POST',body:JSON.stringify({id:d.id})})}catch(e){toast.value='下线失败'+(e&&e.message==='unauth'?'（登录已过期）':'')}refresh()};
+const doUnban=async d=>{try{await api('/api/device/unban',{method:'POST',body:JSON.stringify({id:d.id})})}catch(e){toast.value='解封失败'+(e&&e.message==='unauth'?'（登录已过期）':'')}refresh()};
+const doDelete=async d=>{if(!confirm('删除设备 '+d.id+'？'))return;try{await api('/api/device/delete',{method:'POST',body:JSON.stringify({id:d.id})})}catch(e){toast.value='删除失败'+(e&&e.message==='unauth'?'（登录已过期）':'')}refresh()};
 const doDeleteSwarm=async f=>{if(!confirm('删除 swarm 登记 '+(f.manifest.name||f.file_key.slice(0,16))+'？删除后该文件的下载者将回退 HTTP 源。'))return;await api('/api/swarm/delete',{method:'POST',body:JSON.stringify({file_key:f.file_key})}).catch(e=>{});refresh()};
 const doClearSwarm=async()=>{if(!confirm('清空全部 swarm 登记？所有共享文件的下载者将回退各自的 HTTP 源。'))return;await api('/api/swarm/clear',{method:'POST'}).catch(e=>{});refresh()};
 const doCleanup=async()=>{if(!confirm('确认清理内存？将释放服务器缓存的临时数据（不影响已注册设备与在线连接）。'))return;busy.value=true;try{await api('/api/cleanup',{method:'POST'});toast.value='内存清理完成';setTimeout(()=>toast.value='',2000)}catch(e){alert('清理失败')}busy.value=false;refresh()};
@@ -458,9 +464,11 @@ const gDevPaged=computed(()=>{if(gDevPage.value>gDevTotalPages.value)gDevPage.va
 const gFileFiltered=computed(()=>{let l=groupData.value.files||[];if(gFileSearch.value){const q=gFileSearch.value.toLowerCase();l=l.filter(f=>(f.name||'').toLowerCase().includes(q)||(f.sha256||'').includes(q))}return l});
 const gFileTotalPages=computed(()=>Math.max(1,Math.ceil(gFileFiltered.value.length/PAGE)));
 const gFilePaged=computed(()=>{if(gFilePage.value>gFileTotalPages.value)gFilePage.value=gFileTotalPages.value;return gFileFiltered.value.slice((gFilePage.value-1)*PAGE,gFilePage.value*PAGE)});
-const refreshGroup=async()=>{try{const sort=gDevSort.value==='up'?'&sort=uploaded_desc':'';const r=await fetch('/api/group?qz='+encodeURIComponent(groupQuery.value)+'&size=100&page='+(gDevPage.value||1)+sort);if(!r.ok)throw new Error('group query failed');groupData.value=await r.json()}catch(e){groupData.value={devices:[],files:[],devices_total:0,devices_total_pages:1,totals:{},p2p_stats:{}}}};
-[gDevSearch,gFileSearch,gDevSort].forEach(w=>watch(w,()=>{gDevPage.value=1;gFilePage.value=1}));
-watch(gDevPage,v=>{if(!gDevSearch.value&&groupQuery.value)refreshGroup()}); // 服务端分页：翻页重新拉取
+const refreshGroup=async()=>{try{const sort=gDevSort.value==='up'?'&sort=uploaded_desc':'';const r=await fetch('/api/group?qz='+encodeURIComponent(groupQuery.value)+'&size=100&page='+(gDevPage.value||1)+sort);if(!r.ok)throw new Error('group query failed');groupData.value=await r.json()}catch(e){
+    // 瞬时网络抖动不清空已展示数据：只跳过本次刷新（连续失败会随下次成功自愈）
+  }};
+[gDevSearch,gFileSearch,gDevSort].forEach(w=>watch(w,()=>{gDevPage.value=1;gFilePage.value=1;refreshGroup()})); // 搜索/排序变化即重新拉取（排序由服务端全局生效）
+watch(gDevPage,v=>{refreshGroup()}); // 服务端分页：翻页重新拉取
 // ── 通用工具 ──
 const fmtTime=t=>{if(!t)return'';const c=String(t).replace(/(\.\d{3})\d+/,'$1');return c.replace('T',' ').slice(0,19)};
 const fmtBytes=n=>{if(!n||n<=0)return'0 B';const u=['B','KB','MB','GB','TB'];let i=0,v=n;while(v>=1024&&i<u.length-1){v/=1024;i++}return v.toFixed(1)+' '+u[i]};
@@ -499,9 +507,13 @@ const drawCharts=()=>{const s=samples.value;const t=s.map(v=>fmtTime(v.time));co
   makeEChartWithYAxis('chartMem',baseOpt('MB',[{name:'堆内存使用',data:s.map(v=>v.mem_mb?Number(v.mem_mb.toFixed(1)):0)},{name:'协程数',data:s.map(v=>v.goroutines||0),yAxisIndex:1}]),
     {yAxis:[{type:'value',name:'MB',nameTextStyle:{color:th.fg},axisLabel:{color:th.fg},splitLine:{lineStyle:{color:th.grid}}},{type:'value',name:'协程',position:'right',nameTextStyle:{color:th.fg},axisLabel:{color:th.fg},splitLine:{show:false}}]});};
 onMounted(async()=>{document.body.classList.toggle('dark',darkMode.value);
+// 定时刷新用 Date.now() 步进校准：setInterval 挂在整分边界（如 23:59:59.x）时，
+// 下一次触发目标落在分钟交界附近会被浏览器静默推迟约 1 分钟，刷新停摆
+const beat=(fn,last)=>{const now=Date.now();if(now-(last.t||0)>=4500){last.t=now;fn()}};
+const t1={t:Date.now()},t2={t:Date.now()};
 p2pClockTimer=setInterval(()=>{if(p2pStats.value.started_at)p2pClock.value++},1000);
-if(groupQuery.value){await refreshGroup();setInterval(refreshGroup,5000);return}
-if(token.value)await refresh();setInterval(()=>{if(token.value&&!paused.value)refresh()},5000)});
+if(groupQuery.value){await refreshGroup();setInterval(()=>beat(refreshGroup,t2),5000);return}
+if(token.value)await refresh();setInterval(()=>{if(token.value&&!paused.value)beat(refresh,t1)},5000)});
 watch(tab,v=>{if(v==='metrics')setTimeout(drawCharts,200)});
 watch(darkMode,v=>{localStorage.setItem('p2p_dark',v?'1':'0');document.body.classList.toggle('dark',v);if(tab.value==='metrics')setTimeout(drawCharts,200)});
 return{token,password,loginErr,busy,tab,tabList,ov,devices,events,sharedFiles,cfg,connTotal,swarmUpload,samples,devSearch,devStatus,evFilter,evStatus,evSearch,fileSearch,fileGroup,swarmKeysStr,expanded,expandedEvents,devDetail,darkMode,paused,p2pUptimeSec,devPage,filePage,evPage,devTotalPages,fileTotalPages,evTotalPages,devSort,groupQuery,groupData,gTab,gDevPage,gFilePage,gDevSearch,gFileSearch,gDevSort,gTotals,gStatCards,gTotalRows,gP2PStats,gP2PStatRows,gP2PSamples,gDevFiltered,gDevTotalPages,gDevPaged,gFileFiltered,gFileTotalPages,gFilePaged,toast,copyVal,evKinds,evStatuses,p2pStats,p2pSamples,p2pCounterCards,login,doLogout,doRestart,doSaveConfig,doKick,doUnban,doDelete,doDeleteSwarm,doClearSwarm,doCleanup,doSwitchTab,toggleExpand,toggleEventExpand,devShares,devEvents,refresh,statCards,filteredDevices,devPaged,filteredEvents,evPaged,devFiltered:filteredDevices,evFiltered:filteredEvents,fileFiltered,filePaged,fileGroups,drawCharts,refreshGroup,fmtTime,fmtBytes,fmtRate,fmtUptime,relTime,shortNat,fileName,displayName,bitmapPct,chunkHolders,cellColor,eventTime,eventKind,eventAction,eventParty,eventStatus,eventStatusLabel,eventStatusClass,eventTransport,eventAddress,eventGroup,eventKey,eventDetail,downloadEvents};

@@ -176,6 +176,11 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
+		// 统一请求体上限：已认证端点的 JSON 解码仍需封顶（超大单值 JSON 会
+		// 整块进内存，apiConfigSave 是仅剩的内存放大点）
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
 		next(w, r)
 	}
 }
@@ -366,8 +371,18 @@ type deviceView struct {
 	Created  string   `json:"created"`
 }
 
-func (s *Server) apiDevices(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
+// maskKey 设备 KEY 脱敏：保留前 2 位 + 掩码（空值原样返回）。
+func maskKey(key string) string {
+	if key == "" {
+		return ""
+	}
+	if len(key) <= 2 {
+		return "**"
+	}
+	return key[:2] + strings.Repeat("*", 6)
+}
+
+func (s *Server) apiDevices(w http.ResponseWriter, r *http.Request) {	s.mu.Lock()
 	out := make([]deviceView, 0, len(s.devices))
 	// uploadedTotal 可能触发周期清零重活（rollUploadCycle），不得在 s.mu 内逐设备
 	// 调用——那会阻塞全部 UDP 信令。先收集 ID，解锁后再补 Uploaded。
@@ -385,7 +400,10 @@ func (s *Server) apiDevices(w http.ResponseWriter, r *http.Request) {
 			ID: d.rec.ID, Name: d.rec.Name, NAT: wire.NATName(d.nat),
 			Online: online, Banned: d.banned, Addr: addr, TCPPub: tcpPub,
 			OS: d.rec.OS, Arch: d.rec.Arch, Version: d.rec.Version,
-			Key:      d.rec.Key,
+			// KEY 脱敏：只保留前 2 位（KEY 是打洞/握手认证的唯一秘密，任何持
+			// token 的登录者都能看到全量 KEY 意味着可批量拖走全部旧设备凭据）。
+			// 新客户端已不上送 KEY，存量记录同样不回显。
+			Key:      maskKey(d.rec.Key),
 			LastSeen: d.lastSeen.Format("2006-01-02 15:04:05"),
 			Created:  d.rec.Created.Format("2006-01-02 15:04"),
 		})
@@ -833,8 +851,22 @@ func (s *Server) apiConfigSave(w http.ResponseWriter, r *http.Request) {
 	if fc.EventMax < 0 {
 		fc.EventMax = 0
 	}
-	if fc.EventMax > 1000000 {
-		fc.EventMax = 1000000
+	if fc.EventMax > 100000 {
+		fc.EventMax = 100000
+	}
+	// 端口/设备数/最低版本保护：非法端口会让重启后 net.ListenUDP 失败，
+	// 服务器永久起不来（只能手改 config.json）；误配 min_api_version 会静默拒收全部客户端
+	if fc.Port < 0 || fc.Port > 65535 {
+		fc.Port = s.conf().Port
+	}
+	if fc.WebPort < 1 || fc.WebPort > 65535 {
+		fc.WebPort = s.conf().WebPort
+	}
+	if fc.MinAPIVer > 1000000 {
+		fc.MinAPIVer = s.conf().MinAPIVer
+	}
+	if fc.MaxDevices < 0 {
+		fc.MaxDevices = 0
 	}
 	s.mu.Unlock()
 

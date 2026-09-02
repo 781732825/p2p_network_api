@@ -3,6 +3,7 @@ package session
 import (
 	"bufio"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -318,6 +319,26 @@ func (s *Session) readFile(ch uint16) {
 	partial := final + filePartSuffix
 	metaPath := final + fileMetaSuffix
 
+	// 同名并发接收互斥：两个协程按 os.Stat 各自算出同一个 partial 路径会交叉
+	// 写同一文件，双方哈希全败。partial 已被占用时后来者直接失败退出。
+	key := filepath.Clean(partial)
+	s.fmu.Lock()
+	if s.partialBusy[key] > 0 {
+		s.fmu.Unlock()
+		fail("concurrent transfer of the same filename in progress")
+		return
+	}
+	s.partialBusy[key]++
+	s.fmu.Unlock()
+	defer func() {
+		s.fmu.Lock()
+		s.partialBusy[key]--
+		if s.partialBusy[key] <= 0 {
+			delete(s.partialBusy, key)
+		}
+		s.fmu.Unlock()
+	}()
+
 	// 断点判断
 	var offset int64
 	if fi, err := os.Stat(partial); err == nil {
@@ -358,6 +379,9 @@ func (s *Session) readFile(ch uint16) {
 	rf.done = offset
 	s.logf("接收文件: %s (%d 字节, 断点 %d)", rf.name, rf.size, offset)
 
+	// 供流中重复 header 识别：重发帧的 payload 与首帧 header JSON 完全一致
+	hbJSON, _ := json.Marshal(&hdr)
+
 	buf := make([]byte, fileChunkSize)
 	var lastFlush int64
 	for rf.done < rf.size {
@@ -367,6 +391,22 @@ func (s *Session) readFile(ch uint16) {
 		}
 		n, rerr := conn.Read(buf[:want])
 		if n > 0 {
+			// 发送方断点协商超时会重发 CtrlFileHeader（新帧、同内容）。
+			// 重复 header 若被当作文件数据写盘，之后全部字节错位、SHA 必败。
+			// 接收方在流中再次识别到 header 时重走断点协商：重发 RESUME_AT，
+			// 发送方收到后从头按断点重发——self-healing 而非静默损坏。
+			if n >= ctrlHdrSz && buf[0] == CtrlFileHeader {
+				if fl := binary.LittleEndian.Uint32(buf[6:10]); int(fl) <= len(hbJSON) && fl == uint32(len(hbJSON)) &&
+					string(buf[ctrlHdrSz:ctrlHdrSz+len(hbJSON)]) == string(hbJSON) {
+					s.logf("文件 %s 收到重发的 header：重发断点 %d", rf.name, offset)
+					rp2 := wire.NewBuf(12).U16(ch).U64(uint64(offset)).Bytes()
+					select {
+					case s.ctrlSend <- marshalCtrl(&FrameCtrl{Type: CtrlResumeAt, Payload: rp2}):
+					default:
+					}
+					continue
+				}
+			}
 			// 接收方向限速（令牌桶节流）
 			if s.p.RateLimit != nil {
 				s.p.RateLimit(false, n)

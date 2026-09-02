@@ -174,9 +174,9 @@ type Server struct {
 	restart       atomic.Bool
 
 	// 缓存的内存统计（由 sample() 更新，避免每次 API 请求触发 runtime.GC）
-	memMu      sync.Mutex
-	cachedMem  cachedMemStats
-	saveMu     sync.Mutex // 配置保存互斥：写盘+生效段串行化，防并发保存交错
+	memMu     sync.Mutex
+	cachedMem cachedMemStats
+	saveMu    sync.Mutex // 配置保存互斥：写盘+生效段串行化，防并发保存交错
 }
 
 type cachedMemStats struct {
@@ -301,13 +301,13 @@ func (s *Server) serve(fc *FileConfig) (restart bool, err error) {
 		}
 		s.logf("提示：本机无 IPv6 栈，仅监听 IPv4")
 	}
-s.main = main
-		if err := main.SetReadBuffer(4 << 20); err != nil {
-			s.logf("警告: 设置 UDP 读缓冲失败: %v", err)
-		}
-		if err := main.SetWriteBuffer(1 << 20); err != nil {
-			s.logf("警告: 设置 UDP 写缓冲失败: %v", err)
-		}
+	s.main = main
+	if err := main.SetReadBuffer(4 << 20); err != nil {
+		s.logf("警告: 设置 UDP 读缓冲失败: %v", err)
+	}
+	if err := main.SetWriteBuffer(1 << 20); err != nil {
+		s.logf("警告: 设置 UDP 写缓冲失败: %v", err)
+	}
 	port := main.LocalAddr().(*net.UDPAddr).Port
 	s.logf("信令服务器监听 UDP :%d（双栈 IPv4+IPv6，副端口 :%d 用于 NAT 检测）", port, port+1)
 	s.addEvent(Event{
@@ -337,10 +337,10 @@ s.main = main
 			s.logf("警告：第二IP %s 不是合法 IPv4", fc.IP2)
 		}
 	}
-go s.gcLoop()
-		// Lifetime sampling is independent of the legacy metrics endpoint.
-		go s.metricsLoop()
-		go s.cleanupLoop()
+	go s.gcLoop()
+	// Lifetime sampling is independent of the legacy metrics endpoint.
+	go s.metricsLoop()
+	go s.cleanupLoop()
 
 	// Web 管理台
 	if fc.WebEnabled && !s.cfg.WebDisabled {
@@ -440,7 +440,6 @@ func (s *Server) replayOK(ts int64, nonce []byte) (ok, stale bool) {
 	// 窗口内条目全部未过期、惰性清理失效，无上限则 map 无界增长。
 	// 超限时拒收新 nonce（该包按重放处理）：容量换安全，HMAC+限速仍兜底。
 	if len(s.replaySeen) > maxReplaySeen {
-		s.replayMu.Unlock()
 		return false, false
 	}
 	if len(s.replaySeen) > 4096 {
@@ -1631,8 +1630,11 @@ func (s *Server) cleanupMemory() {
 	s.loginGuard.cleanup()
 	// 清理速率限制器
 	s.rl.cleanup(0)
-	// 清理 swarm 登记（含 presence 组归属）
-	s.swarmRegistry.clear()
+	// swarm 登记只清过期 peer 与过期 credit 记账——清单/位图/presence 不能清：
+	// 客户端仅在"服务器重启失联"（relogin 返回 true）时才重新申报，登录正常的
+	// 定时清理若把 tracker 数据抹掉，P2P 下载会退化/失败且无自愈路径。
+	s.swarmRegistry.sweepPeers(now)
+	s.swarmRegistry.sweepCreditSeen(now)
 	// 主动触发 GC 回收
 	runtime.GC()
 	s.addEvent(Event{Kind: "system", Text: "内存清理完成", Status: "completed", Result: "memory_cleaned"})

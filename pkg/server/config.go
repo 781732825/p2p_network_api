@@ -36,6 +36,10 @@ type FileConfig struct {
 	APISecret       string   `json:"api_secret"`        // 信令 HMAC 密钥（留空时开启安全开关自动生成；客户端自动获取，无需手工配置）
 	MemoryCleanupEnabled bool `json:"memory_cleanup_enabled"` // 定时清理内存开关
 	MemoryCleanupHours int   `json:"memory_cleanup_hours"`   // 自动清理间隔（小时，1~720，默认 24）
+
+	// uploadResetDaysExplicit 配置文件中显式写了 upload_reset_days（临时加载标记，
+	// 不序列化）：显式设置 0=不清零时，旧字段 upload_reset 不再参与换算覆盖。
+	uploadResetDaysExplicit bool
 }
 
 // defaultConfig 默认配置。
@@ -144,6 +148,12 @@ func LoadConfigFile(path string) (*FileConfig, bool, error) {
 			if _, ok := raw["sig_replay"]; !ok && fc.SigSecure {
 				fc.SigReplay = true
 			}
+			// 同理：显式写了 upload_reset_days 的新配置不受旧字段 upload_reset 换算影响
+			//（否则手工设置 0=不清零会被残留的 "daily" 每次启动改回 1 天）
+			fc.uploadResetDaysExplicit = false
+			if _, ok := raw["upload_reset_days"]; ok {
+				fc.uploadResetDaysExplicit = true
+			}
 		}
 	}
 	migrated := false
@@ -151,7 +161,7 @@ func LoadConfigFile(path string) (*FileConfig, bool, error) {
 		fc.AdminPassword = HashPassword(fc.AdminPassword)
 		migrated = true
 	}
-	if fc.UploadResetDays == 0 {
+	if fc.UploadResetDays == 0 && !fc.uploadResetDaysExplicit {
 		// 新配置（默认 upload_reset=daily → 1 天）与旧配置文件均按 upload_reset 换算；
 		// 管理台保存时写入 upload_reset=days/none，带 upload_reset_days 的配置不会走到这里
 		switch fc.UploadReset {

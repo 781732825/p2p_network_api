@@ -663,8 +663,12 @@ func (c *Conn) HandleAck(ack, sack uint32, wnd uint16, now time.Time) {
 	}
 	if diff := ack - c.lowUnacked; diff < 1<<31 { // 防回绕
 		// 前跳距离以上限距离为界：超过意味着 ack 乱造（在途序号不可能这么远），
-		// 持锁空转数十亿次 map 查找会冻结整个会话
-		if diff > uint32(len(c.unacked))+uint32(c.inflight)+1 {
+		// 持锁空转数十亿次 map 查找会冻结整个会话。
+		// 合法前跳最大为 len(unacked) + 32：缺口之后的段可能已先被 SACK 位图
+		// （32 位）释放出 unacked，不再计入长度——若上限只按 len(unacked) 计，
+		// 补齐缺口后对端回的最终累计 ACK 会被误判为乱造而整帧丢弃，缺口段只能
+		// RTO 重传直至超限强杀通道。多出的 32 覆盖全部已被 SACK 释放的段。
+		if diff > uint32(len(c.unacked))+32+1 {
 			c.mu.Unlock()
 			return
 		}

@@ -127,6 +127,7 @@ type Session struct {
 	readers       map[uint16]bool
 	finished      map[uint16]bool // 已结束（成功/失败）的接收通道（防 FIN 重传重复回调）
 	sendFiles     map[uint16]*fileSend
+	partialBusy   map[string]int // 正在接收的 .p2ppart 归一化路径 → 占用计数（同名并发接收互斥）
 	swarmProvider SwarmFileProvider
 	swarmReqMu    sync.Mutex             // swarm 块请求等待表锁
 	swarmReqWait  map[string]chan []byte // 键=请求前缀(fileKey32+idx4)，并发请求互不串扰
@@ -166,6 +167,7 @@ func newSession(id uint32, initiator bool, tr endpoint.PacketTransport, remote n
 		readers:       make(map[uint16]bool),
 		finished:      make(map[uint16]bool),
 		sendFiles:     make(map[uint16]*fileSend),
+		partialBusy:   make(map[string]int),
 		ctrlSend:      make(chan []byte, 256),
 		dispCh:        make(chan func(), 512),
 	}
@@ -243,11 +245,20 @@ func (s *Session) logf(f string, a ...any) {
 
 // ---------- 通道管理 ----------
 
+// maxConnsPerSession 单会话 rudp.Conn 数上限：已认证对端可伪造任意通道号制造
+// 无限 Conn（每个含发送泵协程 + 4MB 窗口额度）+ 永久阻塞的读协程，构成资源消耗。
+func maxConnsPerSession() int { return 64 }
+
 func (s *Session) getConn(ch uint16) *rudp.Conn {
 	s.connsMu.Lock()
 	defer s.connsMu.Unlock()
 	c := s.conns[ch]
 	if c == nil {
+		// 已认证对端资源消耗防护：连接数超限时拒绝新通道（控制通道 0 恒放行）
+		if ch != ChanControl && len(s.conns) >= maxConnsPerSession() {
+			s.logf("通道数已达上限 %d，拒绝新通道 %d", maxConnsPerSession(), ch)
+			return nil
+		}
 		p := rudp.DefaultParams()
 		p.MTU = s.p.MTU
 		if s.mode == "tcp" {

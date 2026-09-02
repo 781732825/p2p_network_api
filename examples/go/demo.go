@@ -34,7 +34,7 @@ func main() {
 	fmt.Printf("本机 KEY: %s\n", node.Key())
 	fmt.Printf("本机 NAT: %d\n", node.NATType())
 
-	// 被连方向：别人连入时自动触发
+	// 所有会话统一接线（含主动 Connect 的会话——OnSession 对两种方向都会触发）
 	node.OnSession(func(s *session.Session) {
 		s.OnMessage(func(msg []byte) {
 			fmt.Printf("[消息 from %d] %s\n", s.ID(), string(msg))
@@ -48,7 +48,7 @@ func main() {
 		})
 	})
 
-	// 主动连接
+	// 主动连接（该会话也会触发上面的 OnSession，这里无需再重复注册）
 	sess, report, err := node.Connect(parseID(peerID), peerKey)
 	if err != nil {
 		fmt.Println("连接失败:", err)
@@ -59,17 +59,6 @@ func main() {
 		return
 	}
 	fmt.Println("连接成功! 命令: sendfile <路径> / ack <文本> / broadcast / sessions / disconnect <ID> / disconnect-all / quit")
-
-	sess.OnMessage(func(msg []byte) {
-		fmt.Printf("[消息] %s\n", string(msg))
-	})
-	sess.OnFileDone(func(r session.FileResult) {
-		if r.OK {
-			fmt.Printf("[文件] 完成: %s\n", r.Name)
-		} else {
-			fmt.Printf("[文件] 失败: %s\n", r.Err)
-		}
-	})
 
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {

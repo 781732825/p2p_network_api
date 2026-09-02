@@ -166,6 +166,7 @@ def main():
         return
     print("连接成功! 命令: sendfile <路径> / ack <文本> / bc <文本> / share <路径> / dc <对端ID> / dall")
     print("             download <URL> <保存路径> / limit <B/s> / members / stats / diag / quit")
+    print("(注: 主动连接的会话同样触发 SESSION_STATE 事件——事件轮询是唯一接线方式)")
 
     # 群发演示：向全部活动会话发送
     sent = dll.p2p_broadcast_message(node, b"hello to all sessions", 21)

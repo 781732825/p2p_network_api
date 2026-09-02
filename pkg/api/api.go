@@ -120,10 +120,16 @@ type Node struct {
 	tcpStops  map[chan struct{}]*sync.Once
 	sessMu    sync.Mutex
 	sessSet   map[*session.Session]struct{}
-	closed    chan struct{}
-	closeOnce sync.Once // Close 幂等：双线程并发 p2p_node_stop 不得双重 close
-	stMu      sync.Mutex // n.st 的跨 goroutine 读写：relogin 写 ID vs ExportIdentity 读
-	logf      func(string, ...any)
+	// watchGen（wgMu 保护下的 watchGlobalGen/watchPeerGen）：主动断开时递增，
+	// 使在途的 watchLink 自动重连作废——否则断开与重连尝试窗口重叠时，
+	// 重连成功的新会话会把刚断开的连接悄悄拉回来
+	wgMu           sync.Mutex
+	watchGlobalGen uint64
+	watchPeerGen   map[uint32]uint64
+	closed         chan struct{}
+	closeOnce      sync.Once  // Close 幂等：双线程并发 p2p_node_stop 不得双重 close
+	stMu           sync.Mutex // n.st 的跨 goroutine 读写：relogin 写 ID vs ExportIdentity 读
+	logf           func(string, ...any)
 
 	dlMu    sync.Mutex
 	dlTasks map[*swarm.DownloadTask]struct{} // 进行中的下载任务（Close 时统一取消）
@@ -154,6 +160,7 @@ func StartNode(cfg Config) (*Node, error) {
 		cfg.MTU = 1200
 	}
 	n := &Node{cfg: cfg, hub: session.NewHSHub(), punchers: make(map[*natdisco.Puncher]bool), punchReqs: make(map[string]struct{}), tcpStops: make(map[chan struct{}]*sync.Once), sessSet: make(map[*session.Session]struct{}), swarmFiles: make(map[string]*swarmShare), dlTasks: make(map[*swarm.DownloadTask]struct{}), closed: make(chan struct{}), logf: cfg.Logf}
+	n.watchPeerGen = make(map[uint32]uint64)
 
 	serverAddr, err := net.ResolveUDPAddr("udp", cfg.Server)
 	if err != nil {
@@ -168,13 +175,13 @@ func StartNode(cfg Config) (*Node, error) {
 		}
 		n.logf("提示：本机无 IPv6 栈，仅 IPv4")
 	}
-// 大缓冲：突发在途数据不因内核接收缓冲溢出而丢弃（Windows 默认较小）
-		if err := conn.SetReadBuffer(4 << 20); err != nil {
-			n.logf("警告: 设置 UDP 读缓冲失败: %v", err)
-		}
-		if err := conn.SetWriteBuffer(4 << 20); err != nil {
-			n.logf("警告: 设置 UDP 写缓冲失败: %v", err)
-		}
+	// 大缓冲：突发在途数据不因内核接收缓冲溢出而丢弃（Windows 默认较小）
+	if err := conn.SetReadBuffer(4 << 20); err != nil {
+		n.logf("警告: 设置 UDP 读缓冲失败: %v", err)
+	}
+	if err := conn.SetWriteBuffer(4 << 20); err != nil {
+		n.logf("警告: 设置 UDP 写缓冲失败: %v", err)
+	}
 	var pc net.PacketConn = conn
 	if cfg.LossOut > 0 || cfg.LossIn > 0 || cfg.Delay > 0 {
 		pc = lossy.Wrap(conn, cfg.LossOut, cfg.LossIn, cfg.Delay)
@@ -406,8 +413,9 @@ func (n *Node) BroadcastMessage(data []byte) (int, error) {
 }
 
 // DisconnectPeer 主动断开与指定对端（数字 ID）的全部会话，返回实际关闭的会话数。
-// 发起方向与被连方向的会话都在管理范围内。
+// 发起方向与被连方向的会话都在管理范围内；同时使该对端的在途自动重连作废。
 func (n *Node) DisconnectPeer(peerID uint32) int {
+	n.bumpWatchGen(peerID)
 	n.sessMu.Lock()
 	sessions := make([]*session.Session, 0, len(n.sessSet))
 	for s := range n.sessSet {
@@ -424,8 +432,10 @@ func (n *Node) DisconnectPeer(peerID uint32) int {
 
 // DisconnectAll 主动断开当前全部会话，返回关闭的会话数。
 // 典型用途：应用退出前优雅下线、切换群组前清空连接。
-// 与 Node.Close 不同：只关会话，节点继续运行，之后仍可 Connect/被连入。
+// 与 Node.Close 不同：只关会话，节点继续运行，之后仍可 Connect/被连入；
+// 全部在途自动重连一并作废。
 func (n *Node) DisconnectAll() int {
+	n.bumpWatchGen(0)
 	n.sessMu.Lock()
 	sessions := make([]*session.Session, 0, len(n.sessSet))
 	for s := range n.sessSet {
@@ -436,6 +446,37 @@ func (n *Node) DisconnectAll() int {
 		s.Close()
 	}
 	return len(sessions)
+}
+
+// bumpWatchGen 递增重连代数：peerID>0 只递增该对端的记录，0 递增全局代数。
+// watchLink 在重连成功后核对自己启动时的代数，不一致则立即关闭新会话。
+func (n *Node) bumpWatchGen(peerID uint32) {
+	n.wgMu.Lock()
+	if peerID == 0 {
+		n.watchGlobalGen++
+	} else {
+		n.watchPeerGen[peerID]++
+	}
+	n.wgMu.Unlock()
+}
+
+// watchCancelled 返回自 gen 记录以来该对端（或全局）是否发生过主动断开。
+func (n *Node) watchCancelled(gen uint64, globalGen uint64, peerID uint32) bool {
+	n.wgMu.Lock()
+	defer n.wgMu.Unlock()
+	if n.watchGlobalGen != globalGen {
+		return true
+	}
+	if n.watchPeerGen[peerID] != gen {
+		return true
+	}
+	// 节点已关闭：重连无意义
+	select {
+	case <-n.closed:
+		return true
+	default:
+	}
+	return false
 }
 
 var defaultAPISecret atomic.Value // string：DLL 等外部宿主在启动前注入的信令 HMAC 密钥
@@ -571,6 +612,10 @@ func (n *Node) connect(peerID uint32, key string, autoWatch bool) (*session.Sess
 			return nil, report, err
 		}
 		n.trackSession(sess)
+		// 与入站/重连路径一致：主动 Connect 建立的会话同样通知应用
+		if n.onSession != nil {
+			n.onSession(sess)
+		}
 		sessionSuccess = true
 		transport = "udp"
 		if autoWatch && n.cfg.AutoReconnect {
@@ -609,6 +654,9 @@ func (n *Node) connect(peerID uint32, key string, autoWatch bool) (*session.Sess
 	report.Outcome += "；UDP 打洞失败，已自动回退 TCP 直连"
 	n.logf("TCP 直连成功（TCP 模式会话）")
 	n.trackSession(sess)
+	if n.onSession != nil {
+		n.onSession(sess)
+	}
 	sessionSuccess = true
 	transport = "tcp"
 	if autoWatch && n.cfg.AutoReconnect {
@@ -794,11 +842,16 @@ func min(a, b int) int {
 }
 
 // watchLink 发起会话的断线自动重连：指数退避重试，重连成功后自动续传未完成文件。
+// 主动断开（DisconnectPeer/DisconnectAll）会递增对应代数，使在途重连作废。
 func (n *Node) watchLink(sess *session.Session, peerID uint32, key string) {
 	<-sess.Done()
 	if sess.Err() == session.ErrSessionClosed {
 		return // 本端主动关闭，不重连
 	}
+	// 记录启动时的重连代数：重连成功后发现代数已变（期间发生过主动断开），立即放弃
+	n.wgMu.Lock()
+	gen, globalGen := n.watchPeerGen[peerID], n.watchGlobalGen
+	n.wgMu.Unlock()
 	max := n.cfg.ReconnectAttempts
 	if max <= 0 {
 		max = 3
@@ -820,6 +873,11 @@ func (n *Node) watchLink(sess *session.Session, peerID uint32, key string) {
 		if err != nil {
 			n.logf("自动重连失败: %v", err)
 			continue
+		}
+		if n.watchCancelled(gen, globalGen, peerID) {
+			n.logf("重连成功但期间发生过主动断开，关闭新会话 -> 设备 %d", peerID)
+			sess2.Close()
+			return
 		}
 		for _, path := range sess.UnfinishedFiles() {
 			n.logf("自动续传文件: %s", path)
