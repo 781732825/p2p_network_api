@@ -154,6 +154,9 @@ type Config struct {
 | `(*Node) ConnectSwarm(peerID uint32, groupKey string) (*session.Session, error)` | 群组内连接（群组密钥鉴权，免设备 KEY） |
 | `(*Node) OnSession(fn func(*session.Session))` | 被连入会话回调 |
 | `(*Node) BroadcastMessage(data []byte) (int, error)` | **群发**：向所有已建立会话发送消息，返回成功数 |
+| `(*Node) DisconnectPeer(peerID uint32) int` | **主动断开**与指定对端的全部会话（含被连方向），返回关闭数 |
+| `(*Node) DisconnectAll() int` | **主动断开**全部会话（节点继续运行），返回关闭数 |
+| `(*Node) Sessions() []PeerSession` | 枚举活动会话（对端 ID + 是否本端发起） |
 | `(*Node) SetSwarmGroupKeys(keys []string)` / `AppendSwarmGroupKey(key string)` | 设置/追加 swarm 群组密钥 |
 | `(*Node) SetUploadLimit(bps int64)` / `SetDownloadLimit(bps int64)` | 传输限速 |
 | `(*Node) DownloadFile(task *swarm.DownloadTask) error` | P2P 加速下载 |
@@ -202,6 +205,25 @@ sent, err := node.BroadcastMessage([]byte("服务器将维护，请保存工作"
 // sent = 实际送达的会话数；无活动会话返回 0；个别会话失败不影响其他会话。
 ```
 
+### 2.6.1 主动断开会话
+
+```go
+// 断开与指定对端的全部会话（发起方向与被连方向都算），返回关闭数
+n := node.DisconnectPeer(841247632)
+
+// 断开全部会话（节点继续运行，之后仍可 Connect/被连入），返回关闭数
+n = node.DisconnectAll()
+
+// 枚举当前活动会话
+for _, ps := range node.Sessions() {
+    fmt.Printf("对端 %d（本端发起=%v）
+", ps.PeerID, ps.Initiate)
+}
+```
+
+与 `node.Close()` 的区别：Close 停止整个节点（信令心跳、NAT 映射、下载任务全部终止）；
+Disconnect 系列只关数据会话，节点保持在线。
+
 ### 2.7 swarm P2P 加速下载/做种
 
 ```go
@@ -240,7 +262,7 @@ err = node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/u
 | `p2p_connect` | `int64_t p2p_connect(int64_t node, const char* peerId, const char* key)` | 连接（同步阻塞 ≤15s+10s：UDP 打洞 + TCP 回退）；`<0` 失败 |
 | `p2p_send` | `int p2p_send(int64_t session, const char* data, int len)` | 传输级可靠消息 |
 | `p2p_send_with_ack` | `int p2p_send_with_ack(int64_t session, const char* data, int len, int timeout_ms)` | 应用级确认 |
-| `p2p_broadcast_message` | `int p2p_broadcast_message(int64_t node, const char* data, int len)` | **群发**给全部会话；返回成功数 |
+| `p2p_broadcast_message` | `int p2p_broadcast_message(int64_t node, const char* data, int len)` | **群发**给全部会话；返回成功数（任一会话失败返回 -1；Go 层 (sent, err) 可区分部分成功） |
 | `p2p_send_file` | `int64_t p2p_send_file(int64_t session, const char* path)` | 大文件（异步）；返回文件 ID |
 | `p2p_download_file` | `int64_t p2p_download_file(node, url, groupKey, outputPath)` | P2P 加速下载（异步）；返回任务句柄 |
 | `p2p_download_file_sha` | `int64_t p2p_download_file_sha(node, url, groupKey, outputPath, sha256Hex)` | 同上 + SHA256 锚定 |
@@ -252,6 +274,8 @@ err = node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/u
 | `p2p_group_members` | `int p2p_group_members(node, group, page, size, buf, cap)` | 群组成员（JSON） |
 | `p2p_set_download_workers` | `void p2p_set_download_workers(int workers)` | 下载并发块数 |
 | `p2p_close_session` | `void p2p_close_session(int64_t session)` | 关闭会话 |
+| `p2p_close_peer` | `int p2p_close_peer(int64_t node, const char* peerId)` | 断开与对端全部会话（含被连方向）；返回关闭数 |
+| `p2p_disconnect_all` | `int p2p_disconnect_all(int64_t node)` | 断开全部会话（节点继续运行）；返回关闭数 |
 | `p2p_poll_event` | `int p2p_poll_event(int64_t node, p2p_event* ev)` | 轮询事件；1=取到 0=无 |
 | `p2p_set_callbacks` | `int p2p_set_callbacks(node, msgCB, stateCB, progCB, doneCB)` | 回调模式（传 0 禁用对应回调） |
 | `p2p_get_stats` | `int p2p_get_stats(int64_t node, char* buf, int cap)` | 会话统计（JSON） |
@@ -350,7 +374,7 @@ GET /api/group?qz=<群组名>&size=100&page=1[&sort=uploaded_desc]
 ### 4.4 信令安全协商接口
 
 ```
-GET /api/security  →  {"secure":bool,"replay":bool,"secret":"...","server_time":unix}
+GET /api/security  →  {"enabled":bool,"secure":bool,"replay":bool,"window_min":int,"secret":"...","server_now":unix}   # 客户端按 enabled/secure/replay/window_min/secret/server_now 解码
 ```
 
 客户端启动时自动获取；密钥不符时由服务器错误应答（`SEC:密钥|窗口|服务器时间`）自动下发并重试，全程对开发者无感。
@@ -418,6 +442,9 @@ UDP 打洞失败会自动尝试 TCP 直连回退；若 TCP 也被过滤则返回
 
 **Q：身份会持久化吗？**
 默认不落盘，进程退出即失效。需要固定身份时用 `DeviceKey` 确定性派生。
+
+**Q：如何主动断开某个会话？**
+`DisconnectPeer(peerID)` 关闭与该对端的全部会话（对端会收到 BYE 并触发其会话关闭回调）；`DisconnectAll()` 清空全部会话。两者只影响数据会话，节点保持在线。
 
 **Q：群发消息会阻塞吗？**
 `BroadcastMessage` 对每个活动会话调用 `SendMessage`（传输级可靠），无应用级等待；返回实际送达数。

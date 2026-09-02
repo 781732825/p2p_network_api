@@ -128,3 +128,10 @@ func (el *eventLog) count() int {
 	defer el.mu.Unlock()
 	return len(el.ring)
 }
+
+// currentMax 线程安全读取当前保留上限（0=不限制）。
+func (el *eventLog) currentMax() int {
+	el.mu.Lock()
+	defer el.mu.Unlock()
+	return el.max
+}

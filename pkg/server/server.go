@@ -176,6 +176,7 @@ type Server struct {
 	// 缓存的内存统计（由 sample() 更新，避免每次 API 请求触发 runtime.GC）
 	memMu      sync.Mutex
 	cachedMem  cachedMemStats
+	saveMu     sync.Mutex // 配置保存互斥：写盘+生效段串行化，防并发保存交错
 }
 
 type cachedMemStats struct {
@@ -435,7 +436,13 @@ func (s *Server) replayOK(ts int64, nonce []byte) (ok, stale bool) {
 		return false, false
 	}
 	s.replaySeen[key] = now
-	// 惰性清理过期 nonce
+	// 惰性清理过期 nonce + 硬上限：长窗口（默认 1440 分钟）+ 高合法速率下
+	// 窗口内条目全部未过期、惰性清理失效，无上限则 map 无界增长。
+	// 超限时拒收新 nonce（该包按重放处理）：容量换安全，HMAC+限速仍兜底。
+	if len(s.replaySeen) > maxReplaySeen {
+		s.replayMu.Unlock()
+		return false, false
+	}
 	if len(s.replaySeen) > 4096 {
 		cutoff := now.Add(-win)
 		for k, t0 := range s.replaySeen {
@@ -446,6 +453,9 @@ func (s *Server) replayOK(ts int64, nonce []byte) (ok, stale bool) {
 	}
 	return true, false
 }
+
+// maxReplaySeen 防重放 nonce 表硬上限（超限拒收，防内存耗尽）。
+const maxReplaySeen = 65536
 
 // metricsLoop 按配置的采样间隔采集在线/注册/连接指标与 P2P 统计样本。
 // 间隔与开关动态生效（无需重启）：关闭指标采样或采样间隔修改即时生效。
@@ -1585,9 +1595,19 @@ func (s *Server) cleanupLoop() {
 // 在途状态（挑战/连接授权）只清过期的，全量清空会打断正在进行的合法连接。
 func (s *Server) cleanupMemory() {
 	now := time.Now()
-	// 清理抗重放 nonce 表
+	win := time.Duration(s.conf().SigReplayMin) * time.Minute
+	// 重放 nonce 表按值清理：全量清空会让重放窗口内已见过的合法信封全部失效，
+	// 被捕获的 register/login/connect 包可短暂重放成功
+	if win <= 0 {
+		win = 1440 * time.Minute
+	}
+	cutoff := now.Add(-win)
 	s.replayMu.Lock()
-	s.replaySeen = make(map[string]time.Time)
+	for k, t0 := range s.replaySeen {
+		if t0.Before(cutoff) {
+			delete(s.replaySeen, k)
+		}
+	}
 	s.replayMu.Unlock()
 	// 清理打洞 ACK 等待表
 	s.mu.Lock()

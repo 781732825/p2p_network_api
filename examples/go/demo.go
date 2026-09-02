@@ -58,7 +58,7 @@ func main() {
 		node.Close()
 		return
 	}
-	fmt.Println("连接成功! 输入消息发送，输入 ? 查看命令")
+	fmt.Println("连接成功! 命令: sendfile <路径> / ack <文本> / broadcast / sessions / disconnect <ID> / disconnect-all / quit")
 
 	sess.OnMessage(func(msg []byte) {
 		fmt.Printf("[消息] %s\n", string(msg))
@@ -100,6 +100,16 @@ func main() {
 				fmt.Println("群发失败:", err)
 			} else {
 				fmt.Printf("群发完成: %d 个会话\n", sent)
+			}
+		} else if strings.HasPrefix(line, "disconnect ") {
+			// 断开与指定对端的全部会话（含被连方向）
+			fmt.Printf("已断开 %d 个会话\n", node.DisconnectPeer(parseID(strings.TrimSpace(line[11:]))))
+		} else if line == "disconnect-all" {
+			// 断开全部会话（节点继续运行，之后仍可被连入）
+			fmt.Printf("已断开全部 %d 个会话\n", node.DisconnectAll())
+		} else if line == "sessions" {
+			for _, ps := range node.Sessions() {
+				fmt.Printf("  对端 %d（本端发起=%v）\n", ps.PeerID, ps.Initiate)
 			}
 		} else if line != "" {
 			sess.SendMessage([]byte(line))

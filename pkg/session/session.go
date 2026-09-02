@@ -106,8 +106,8 @@ type Session struct {
 	closeErr  atomic.Value
 	closeOnce sync.Once
 
-	// socket 出口连续失败计数与限速日志（writeOut 用）：TCP 回退断连后提前触发关闭
-	writeFails      atomic.Uint32
+	// socket 出口持续失败检测（writeOut 用）：首败时间戳，10s 窗口判定
+	firstWriteErr   atomic.Int64
 	lastWriteErrLog atomic.Int64
 
 	// ---- 应用回调（经 callbacks.go 的导出方法设置，cbMu 保护） ----
@@ -226,6 +226,9 @@ func (s *Session) controlWriter() {
 // ID 返回会话 ID。
 func (s *Session) ID() uint32 { return s.id }
 
+// Initiator 返回本端是否为连接发起方（true = 主动 Connect 侧；false = 被连入侧）。
+func (s *Session) Initiator() bool { return s.initiator }
+
 // Remote 返回对端地址。
 func (s *Session) Remote() net.Addr { return s.remote }
 
@@ -299,21 +302,25 @@ func (s *Session) putPkt(bp *[]byte) {
 
 // writeOut 统一的 socket 出口：WriteTo 失败在此前被全部静默丢弃——TCP 回退断连后
 // 心跳/数据/握手确认全无声失败，只能等 DeadTimeout 兜底且无日志线索。这里限速
-// 记录并连续失败到阈值时提前触发关闭（UDP 的偶发 EINVAL 不计数）。
+// 记录；持续失败超过 10 秒（首败起算）才提前触发关闭——纯次数阈值会把活跃传输
+// 时的秒级网络抖动放大成会话拆除，时间窗判定可扛瞬时中断、仍快于 DeadTimeout。
 func (s *Session) writeOut(buf []byte) {
 	if err := s.tr.WriteTo(buf, s.remote); err != nil {
 		now := time.Now()
+		if s.firstWriteErr.Load() == 0 {
+			s.firstWriteErr.CompareAndSwap(0, now.UnixNano())
+		}
 		if now.Sub(time.Unix(0, s.lastWriteErrLog.Load())) > 5*time.Second {
 			s.lastWriteErrLog.Store(now.UnixNano())
 			s.logf("会话发送失败: %v", err)
 		}
-		s.writeFails.Add(1)
-		if s.writeFails.Load() >= 64 {
-			s.shutdown(fmt.Errorf("write failed repeatedly: %w", err))
+		if first := time.Unix(0, s.firstWriteErr.Load()); now.Sub(first) > 10*time.Second {
+			s.firstWriteErr.Store(0) // 触发后复位，shutdown 幂等
+			s.shutdown(fmt.Errorf("write failing for over 10s: %w", err))
 		}
 		return
 	}
-	s.writeFails.Store(0)
+	s.firstWriteErr.Store(0)
 }
 
 // frameOut rudp 帧出口：加密 + 外层封装 + socket 发送（池化，稳态零分配）。

@@ -141,7 +141,7 @@ go build -buildmode=c-shared -o libp2p.so ./cgo      # Linux
 # 或直接运行 scripts/build-dll.cmd
 ```
 
-导出函数（29 个公开 `p2p_*` 符号）：`p2p_version / p2p_version_string / p2p_node_start / p2p_set_api_secret / p2p_node_start_id / p2p_node_stop / p2p_node_id / p2p_node_key / p2p_node_nat / p2p_connect / p2p_send / p2p_send_with_ack / p2p_broadcast_message / p2p_send_file / p2p_download_file / p2p_download_file_sha / p2p_download_cancel / p2p_share_file / p2p_set_upload_limit / p2p_set_download_limit / p2p_set_swarm_keys / p2p_group_members / p2p_set_download_workers / p2p_close_session / p2p_poll_event / p2p_set_callbacks / p2p_get_stats / p2p_diagnose / p2p_last_error`。
+导出函数（31 个公开 `p2p_*` 符号）：`p2p_version / p2p_version_string / p2p_node_start / p2p_set_api_secret / p2p_node_start_id / p2p_node_stop / p2p_node_id / p2p_node_key / p2p_node_nat / p2p_connect / p2p_send / p2p_send_with_ack / p2p_broadcast_message / p2p_send_file / p2p_download_file / p2p_download_file_sha / p2p_download_cancel / p2p_share_file / p2p_set_upload_limit / p2p_set_download_limit / p2p_set_swarm_keys / p2p_group_members / p2p_set_download_workers / p2p_close_session / p2p_close_peer / p2p_disconnect_all / p2p_poll_event / p2p_set_callbacks / p2p_get_stats / p2p_diagnose / p2p_last_error`。
 
 `p2p_*_impl` 仅是 cgo 内部实现符号，不属于发布 ABI。`cgo/p2p.h` 是稳定 public header；`scripts/build-all.sh` 生成 DLL 后把它复制为 `dist/p2p-windows-amd64.h` 和 `dist/p2p-windows-386.h`，自动生成头另存为对应的 `.generated.h`。
 
@@ -184,7 +184,7 @@ go test ./...          # 全部：RUDP 丢包注入（20%/40%）+ 端到端（�
 进程退出身份即失效。`ExportIdentity()` 仅把当前身份导出到内存 blob 供应用查询/自管：
 
 ```go
-node, _ := p2p.StartNode(&p2p.Config{Server: "x:9000"})
+node, _ := api.StartNode(api.Config{Server: "x:9000"})   // 值类型，非指针
 save := node.ExportIdentity()   // 当前身份 blob（含 ID/KEY/密钥对），仅返回内存，框架不落盘
 ```
 

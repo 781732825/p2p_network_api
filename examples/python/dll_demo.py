@@ -105,6 +105,8 @@ def load(dll_path=None):
     bind("p2p_set_download_limit", [c.c_longlong, c.c_longlong], None)
     bind("p2p_set_swarm_keys", [c.c_longlong, c.c_char_p], c.c_int)
     bind("p2p_close_session", [c.c_longlong], None)
+    bind("p2p_close_peer", [c.c_longlong, c.c_char_p], c.c_int)
+    bind("p2p_disconnect_all", [c.c_longlong], c.c_int)
     bind("p2p_poll_event", [c.c_longlong, c.POINTER(P2PEvent)], c.c_int)
     bind("p2p_get_stats", [c.c_longlong, c.c_char_p, c.c_int], c.c_int)
     bind("p2p_diagnose", [c.c_longlong, c.c_char_p, c.c_int], c.c_int)
@@ -162,7 +164,7 @@ def main():
         print("连接失败:\n", last_error(dll))
         dll.p2p_node_stop(node)
         return
-    print("连接成功! 命令: sendfile <路径> / ack <文本> / bc <文本> / share <路径>")
+    print("连接成功! 命令: sendfile <路径> / ack <文本> / bc <文本> / share <路径> / dc <对端ID> / dall")
     print("             download <URL> <保存路径> / limit <B/s> / members / stats / diag / quit")
 
     # 群发演示：向全部活动会话发送
@@ -211,8 +213,10 @@ def main():
             elif line == "diag":
                 print(read_json(dll.p2p_diagnose, node))
             elif line.startswith("share "):
+                # 签名 p2p_share_file(node, url, groupKey, path)：path 在第 4 槽，
+                # url 可空（纯本地做种）。此前把 path 传进 url 槽导致必然失败。
                 path = line[6:].strip()
-                h = dll.p2p_share_file(node, path.encode(), b"", b"")
+                h = dll.p2p_share_file(node, b"", b"", path.encode())
                 print("已申报共享: %s（句柄 %d）" % (path, h) if h >= 0
                       else "共享失败: " + last_error(dll))
             elif line.startswith("download "):
@@ -236,6 +240,12 @@ def main():
                 n = dll.p2p_group_members(node, b"", 1, 20, buf, len(buf))
                 print(buf.value.decode("utf-8", "replace") if n >= 0
                       else "查询失败: " + last_error(dll))
+            elif line.startswith("dc "):
+                # 断开与指定对端的全部会话（含被连方向）
+                print("已断开 %d 个会话" % dll.p2p_close_peer(node, line[3:].strip().encode()))
+            elif line == "dall":
+                # 断开全部会话（节点继续运行）
+                print("已断开全部 %d 个会话" % dll.p2p_disconnect_all(node))
             elif line:
                 data = line.encode("utf-8")
                 dll.p2p_send(sess, data, len(data))

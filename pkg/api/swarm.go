@@ -184,6 +184,19 @@ func (n *Node) registerDownloadedHash(task *swarm.DownloadTask) {
 	n.registerShare(*m, task.OutputPath, task.GroupKey)
 }
 
+// validFileKeyHex 校验 fileKey 为 64 位小写十六进制（内容身份格式）。
+func validFileKeyHex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func fullBitmap(total int) []byte {
 	if total <= 0 {
 		return nil
@@ -237,8 +250,16 @@ func (n *Node) ShareFile(url, groupKey, path string) error {
 // registerShare 登记（申报）一个共享文件：写 tracker 清单 + 公告全量持有 +
 // 记入本机注册表（服务器重连后自动重新申报）。
 func (n *Node) registerShare(m swarm.Manifest, path, groupKey string) error {
-	if m.FileKey == "" {
-		return fmt.Errorf("share: manifest fileKey empty")
+	// FileKey 来自 tracker HTTP 响应（外部输入）：必须校验为 64 位 hex。
+	// 非 hex 的短值会污染 swarmFiles 注册表（shared 展示/serveSwarmChunk 寻址）
+	// 并把坏清单扩散到注册链路。
+	if !validFileKeyHex(m.FileKey) {
+		return fmt.Errorf("share: manifest fileKey invalid: %q", func() string {
+			if len(m.FileKey) > 32 {
+				return m.FileKey[:32]
+			}
+			return m.FileKey
+		}())
 	}
 	n.AppendSwarmGroupKey(groupKey)
 	tc := swarm.NewTrackerClient(n.trackerURL(), groupKey)
@@ -247,7 +268,9 @@ func (n *Node) registerShare(m swarm.Manifest, path, groupKey string) error {
 	}
 	tc.AnnounceEx(m.FileKey, n.id.Load(), fullBitmap(len(m.ChunkHashes)), 0, 0, 0, 0)
 	n.swarmMu.Lock()
-	n.swarmFiles[m.FileKey] = &swarmShare{Manifest: m, Path: path, Group: groupKey}
+	// ChunkSize 须从清单带入：serveSwarmChunk 按它读块，恒 0 会退化为默认
+	// 256KB——未来非默认块大小的清单会导致做种方按错误边界读块、下载方哈希全败
+	n.swarmFiles[m.FileKey] = &swarmShare{Manifest: m, Path: path, Group: groupKey, ChunkSize: m.ChunkSize}
 	n.swarmMu.Unlock()
 	return nil
 }
@@ -331,6 +354,23 @@ func (f *swarmSessionFetcher) ReportGood(n int) {
 // SessionCount 返回活动会话数。
 func (n *Node) SessionCount() int {
 	return int(n.sessCount.Load())
+}
+
+// PeerSession 活动会话的快照信息（Sessions 枚举返回）。
+type PeerSession struct {
+	PeerID   uint32 // 对端数字 ID
+	Initiate bool   // true = 本端主动连接；false = 对端连入
+}
+
+// Sessions 返回当前全部活动会话的快照（配合 DisconnectPeer/DisconnectAll 使用）。
+func (n *Node) Sessions() []PeerSession {
+	n.sessMu.Lock()
+	out := make([]PeerSession, 0, len(n.sessSet))
+	for s := range n.sessSet {
+		out = append(out, PeerSession{PeerID: s.ID(), Initiate: s.Initiator()})
+	}
+	n.sessMu.Unlock()
+	return out
 }
 
 // GroupMembers 查询群组成员（在线用户名称 + 身份 ID），分页。

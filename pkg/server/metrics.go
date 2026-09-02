@@ -58,7 +58,10 @@ func (m *metricsLog) SetMax(n int) {
 	}
 	m.max = n
 	if len(m.ring) > m.max {
-		m.ring = m.ring[len(m.ring)-m.max:]
+		// copy 裁剪而非 reslice：reslice 不释放底层数组头部（最坏驻留约 2 倍上限）
+		k := len(m.ring) - m.max
+		copy(m.ring, m.ring[k:])
+		m.ring = m.ring[:m.max]
 	}
 	m.mu.Unlock()
 }

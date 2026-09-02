@@ -282,6 +282,9 @@ func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req loginReq
+	// 公开端点请求体限长（超长密码字段整体读入会构成低强度内存 DoS 面，
+	// 与 swarm 端点的 1MB 限制对齐）
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || HashPassword(req.Password) != s.conf().AdminPassword {
 		s.loginGuard.fail(ip)
 		http.Error(w, `{"error":"密码错误"}`, http.StatusUnauthorized)
@@ -495,9 +498,9 @@ func (s *Server) apiEvents(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, []Event{})
 		return
 	}
-	// max=0 表示不限制，返回全部事件；否则返回 max 条
-	limit := s.events.max
-	writeJSON(w, s.events.latest(limit))
+	// max=0 表示不限制，返回全部事件；否则返回 max 条。
+	// 经 eventLog 内部方法读取 max，避免与 SetMax 的数据竞争。
+	writeJSON(w, s.events.latest(s.events.currentMax()))
 }
 
 func (s *Server) apiMetrics(w http.ResponseWriter, r *http.Request) {
@@ -837,6 +840,10 @@ func (s *Server) apiConfigSave(w http.ResponseWriter, r *http.Request) {
 
 	// 先写盘后生效：写盘失败（磁盘满/权限）时保持旧配置，避免"内存已换、
 	// 重启后静默回滚"的不一致。磁盘 I/O 不在 s.mu 内——那会阻塞全部 UDP 信令。
+	// 保存互斥：并发保存各自基于旧配置归一化，无互斥时"写盘+生效"可能交错
+	// 成内存与磁盘来自不同请求。归一化仍在 s.mu 内，串行化只覆盖本段。
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	err := SaveConfigFile(s.cfg.ConfigPath, &fc)
 	if err != nil {
 		http.Error(w, `{"error":"save failed"}`, 500)

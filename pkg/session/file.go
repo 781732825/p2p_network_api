@@ -121,9 +121,17 @@ func (s *Session) sendFileSession(ch uint16, conn *rudp.Conn, f *os.File, abs st
 
 	// 等接收方决定断点。RESUME_AT 走可靠控制通道，丢包时需重传，RTO 上限 3s——
 	// 超时绝不能默认 offset=0：接收方已按其断点 Seek，从头发送会造成数据整体错位
-	// 且 SHA 必败。改为重发 header 触发接收方重走断点协商（幂等），等待窗与 RTO 同量级。
+	// 且 SHA 必败。改为重发 header 触发接收方重走断点协商（幂等），重发有上限：
+	// 接收方拒绝/本地失败时不会回 RESUME_AT，无限等待会泄漏协程与文件句柄。
 	offset = -1
-	for offset < 0 {
+	for retries := 0; offset < 0; retries++ {
+		if retries >= 3 {
+			s.fmu.Lock()
+			delete(s.resumeCh, ch)
+			s.fmu.Unlock()
+			prepFail("resume negotiation: no answer after 3 header resends (peer rejected or offline)")
+			return
+		}
 		select {
 		case offset = <-rch:
 		case <-time.After(30 * time.Second):

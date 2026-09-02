@@ -756,6 +756,16 @@ func (s *Server) swarmCredit(w http.ResponseWriter, r *http.Request, group strin
 	}
 	s.swarmRegistry.mu.Lock()
 	if accepted {
+		// groupCredit 条目上限：开放模式下 req.Group 取请求体任意值，
+		// 每个新 group 名都会创建永不过期的记录——不设上限可被撑爆内存
+		//（其余 registry 表均有上限，此处补齐）。超限拒绝记账。
+		if _, known := s.swarmRegistry.groupCredit[req.Group]; !known &&
+			len(s.swarmRegistry.groupCredit) >= maxGroupCredit {
+			s.swarmRegistry.mu.Unlock()
+			close(ready)
+			http.Error(w, `{"error":"group credit capacity reached"}`, http.StatusTooManyRequests)
+			return
+		}
 		stats := s.swarmRegistry.groupCredit[req.Group]
 		if stats.uploadedBySeeder == nil {
 			stats.uploadedBySeeder = make(map[uint32]uint64)
@@ -771,8 +781,11 @@ func (s *Server) swarmCredit(w http.ResponseWriter, r *http.Request, group strin
 	s.swarmRegistry.creditSeen[key] = creditRecord{at: now, accepted: accepted}
 	close(ready)
 	s.swarmRegistry.mu.Unlock()
-writeJSON(w, map[string]any{"ok": accepted, "accepted": accepted})
+	writeJSON(w, map[string]any{"ok": accepted, "accepted": accepted})
 }
+
+// maxGroupCredit groupCredit 记录条目上限（与其他 registry 表的 5 万量级对齐）。
+const maxGroupCredit = 50000
 
 func validFileKey(v string) bool {
 	if len(v) != 64 {

@@ -101,6 +101,8 @@ type cgoNode struct {
 	cbState  C.p2p_cb_state
 	cbProg   C.p2p_cb_progress
 	cbDone   C.p2p_cb_done
+	stopped    bool        // node_stop 已发起：emit 停止入队/回调（防宿主侧 use-after-free）
+	stoppedMu  sync.Mutex
 	sessions map[int64]*cgoSession
 }
 
@@ -158,6 +160,14 @@ func (n *cgoNode) wireSession(sess *session.Session, sh int64) {
 }
 
 func (n *cgoNode) emit(ev *evData) {
+	// node_stop 已发起后停止入队/回调：迟到的 SESSION_STATE 会
+	// 触发宿主侧对象释放后的 use-after-free（closeOnce 防重复）
+	n.stoppedMu.Lock()
+	if n.stopped {
+		n.stoppedMu.Unlock()
+		return
+	}
+	n.stoppedMu.Unlock()
 	n.mu.Lock()
 	switch ev.typ {
 	case C.P2P_EV_MESSAGE:
@@ -397,7 +407,41 @@ func p2p_close_session_impl(sessH C.longlong) {
 	}
 }
 
-// p2p_node_stop 停止节点。
+// p2p_close_peer 断开与指定对端（数字 ID，十进制字符串）的全部会话。
+// 返回关闭的会话数；节点句柄无效返回 -1。被动连入的会话同样会被关闭。
+//
+//export p2p_close_peer_impl
+func p2p_close_peer_impl(h C.longlong, peerID *C.char) C.int {
+	regMu.Lock()
+	n := nodes[int64(h)]
+	regMu.Unlock()
+	if n == nil || peerID == nil {
+		return -1
+	}
+	var id uint64
+	if _, err := fmt.Sscanf(C.GoString(peerID), "%d", &id); err != nil {
+		return -1
+	}
+	return C.int(n.node.DisconnectPeer(uint32(id)))
+}
+
+// p2p_disconnect_all 断开当前全部会话。返回关闭的会话数；节点句柄无效返回 -1。
+// 只关会话，节点继续运行，之后仍可 p2p_connect / 被连入。
+//
+//export p2p_disconnect_all_impl
+func p2p_disconnect_all_impl(h C.longlong) C.int {
+	regMu.Lock()
+	n := nodes[int64(h)]
+	regMu.Unlock()
+	if n == nil {
+		return -1
+	}
+	return C.int(n.node.DisconnectAll())
+}
+
+// p2p_node_stop 停止节点。返回前先清空回调注册并同步等待在途回调排空：
+// Close 之后 session.shutdown 的 go cb(err) 仍会异步触发——若宿主在
+// p2p_node_stop 返回后立即释放宿主侧对象，迟到的回调就是 use-after-free。
 //
 //export p2p_node_stop_impl
 func p2p_node_stop_impl(h C.longlong) {
@@ -405,7 +449,22 @@ func p2p_node_stop_impl(h C.longlong) {
 	n := nodes[int64(h)]
 	regMu.Unlock()
 	if n != nil {
+		// 0. 标记停止：emit 立即拒绝新事件（回调与轮询队列都不再进）
+		n.stoppedMu.Lock()
+		n.stopped = true
+		n.stoppedMu.Unlock()
+		// 1. 先清回调：此后 emit 不再调用任何 C 函数指针（nil 判断跳过调用）
+		n.mu.Lock()
+		n.cbMsg = nil
+		n.cbState = nil
+		n.cbProg = nil
+		n.cbDone = nil
+		n.mu.Unlock()
+		// 2. 关节点（内部会触发最后一批 SESSION_STATE 事件，但回调已清空，
+		//    事件只会进 evCh 被丢弃；给 dispatch 协程一点排空时间）
 		n.node.Close()
+		time.Sleep(300 * time.Millisecond)
+		// 3. 释放 poll 指针契约内的内存并从注册表移除
 		n.mu.Lock()
 		if n.lastText != nil {
 			C.free(unsafe.Pointer(n.lastText))
@@ -414,6 +473,12 @@ func p2p_node_stop_impl(h C.longlong) {
 		n.mu.Unlock()
 		regMu.Lock()
 		delete(nodes, int64(h))
+		// 清理该节点名下的会话句柄
+		for sh, cs := range sessions {
+			if cs.node == n {
+				delete(sessions, sh)
+			}
+		}
 		regMu.Unlock()
 	}
 }

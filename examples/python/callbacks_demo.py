@@ -98,10 +98,10 @@ def main():
     finally:
         print("── 统计 ──")
         print(read_json(dll.p2p_get_stats, node))
+        # 先清回调再停节点：node_stop 会把句柄从注册表删除，之后再调
+        # p2p_set_callbacks 返回 -1 无效。传 None = p2p.h "传 0 不启用" 语义。
+        dll.p2p_set_callbacks(node, None, None, None, None)
         dll.p2p_node_stop(node)
-        # 退出前把回调清空，避免 node_stop 期间新事件回调进已死的解释器状态
-        null_cb = CB_MESSAGE(lambda *a: None)
-        dll.p2p_set_callbacks(node, null_cb, null_cb, null_cb, null_cb)
 
 
 if __name__ == "__main__":

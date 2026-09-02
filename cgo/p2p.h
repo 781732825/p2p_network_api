@@ -102,6 +102,8 @@ int P2P_CALL p2p_set_swarm_keys(int64_t node, const char *keys_json);
 int P2P_CALL p2p_group_members(int64_t node, const char *group, int page, int size, char *buf, int cap);
 void P2P_CALL p2p_set_download_workers(int workers);
 void P2P_CALL p2p_close_session(int64_t session);
+int P2P_CALL p2p_close_peer(int64_t node, const char *peerId); /* 断开与对端全部会话；返回关闭数 -1=失败 */
+int P2P_CALL p2p_disconnect_all(int64_t node);                 /* 断开全部会话（节点继续运行）；返回关闭数 */
 
 /* 事件 */
 int P2P_CALL p2p_poll_event(int64_t node, p2p_event *ev);          /* 1=取到 0=无 */

@@ -107,9 +107,9 @@ body.dark .copyable:hover{background:#16233f}
 <div class="d-flex gap-2 mb-2"><input v-model="gFileSearch" class="form-control form-control-sm" style="width:220px" placeholder="搜索 文件名 / SHA256...">
 <button class="btn btn-sm btn-outline-secondary" @click="refreshGroup()">刷新</button></div>
 <table class="table table-sm table-hover mb-0"><thead><tr><th>文件名</th><th>大小</th><th>块数</th><th>节点数</th><th>P2P上传</th><th>SHA256</th></tr></thead>
-<tbody><tr v-for="f in gFilePaged" :key="f.sha256"><td class="copyable" @click="copyVal(f.name||'', '文件名')">{{ f.name||'-' }}</td>
+<tbody><tr v-for="f in gFilePaged" :key="f.sha256||f.name"><td class="copyable" @click="copyVal(f.name||'', '文件名')">{{ f.name||'-' }}</td>
 <td>{{ fmtBytes(f.size) }}</td><td>{{ f.chunks }}</td><td>{{ f.peers }}</td><td>{{ fmtBytes(f.uploaded) }}</td>
-<td class="mono small copyable" @click="copyVal(f.sha256,'SHA256')">{{ f.sha256.slice(0,16) }}…</td></tr></tbody></table>
+<td class="mono small copyable" @click="copyVal(f.sha256||'','SHA256')">{{ (f.sha256||'').slice(0,16) }}…</td></tr></tbody></table>
 <div v-if="!gFileFiltered.length" class="empty-state small">暂无共享文件</div>
 <div class="pager"><span>共 {{ gFileFiltered.length }} 条</span>
 <button class="btn btn-sm btn-outline-secondary" :disabled="gFilePage<=1" @click="gFilePage--">上一页</button>
@@ -355,6 +355,7 @@ const p2pUptimeSec=computed(()=>Math.max(0,Number(p2pStats.value.uptime_sec||0)+
 const samples=ref([]);const p2pSamples=computed(()=>p2pStats.value.samples||[]);const devSearch=ref('');const devStatus=ref('');const devSort=ref('');const evFilter=ref('');const evStatus=ref('');const evSearch=ref('');const fileSearch=ref('');
 const swarmKeysStr=ref('');const fileGroup=ref('');const expanded=ref({});const expandedEvents=ref({});const devDetail=ref(null);
 const darkMode=ref(localStorage.getItem('p2p_dark')==='1');const paused=ref(false);
+let refreshFails=0;
 // 分页状态（每页 100）
 const devPage=ref(1),filePage=ref(1),evPage=ref(1);
 const PAGE=100;
@@ -381,7 +382,7 @@ const refresh=async()=>{try{
   if(!Object.keys(cfg.value).length){cfg.value=results[6];swarmKeysStr.value=(cfg.value.swarm_group_keys||[]).join(',');cfg.value.admin_password=''}
   if(devDetail.value){const cur=devices.value.find(d=>d.id===devDetail.value.id);devDetail.value=cur||null}
   if(tab.value==='metrics')drawCharts();
-}catch(e){}};
+}catch(e){refreshFails++;if(refreshFails===3)toast.value='刷新失败，检查服务器连接';if(refreshFails>9){refreshFails=1;toast.value=''}}};
 const login=async()=>{loginErr.value='';busy.value=true;try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:password.value})});if(r.ok){const j=await r.json();token.value=j.token;localStorage.setItem('p2p_token',j.token);refresh()}else{const j=await r.json().catch(()=>({}));loginErr.value=j.error||'密码错误'}}catch(e){loginErr.value='网络错误'}busy.value=false};
 const doLogout=()=>{token.value='';localStorage.removeItem('p2p_token')};
 const doRestart=async()=>{if(!confirm('确认重启？'))return;busy.value=true;await api('/api/restart',{method:'POST'}).catch(()=>{});setTimeout(()=>{busy.value=false;doLogout()},2000)};
@@ -454,7 +455,7 @@ const gDevFiltered=computed(()=>{let l=groupData.value.devices||[];if(gDevSearch
 const gDevFiltered2=computed(()=>{const l=gDevFiltered.value;if(gDevSort.value==='up')return [...l].sort((a,b)=>(b.uploaded||0)-(a.uploaded||0));return l});
 const gDevTotalPages=computed(()=>Math.max(1,gDevSearch.value?Math.ceil(gDevFiltered2.value.length/PAGE):(groupData.value.devices_total_pages||1)));
 const gDevPaged=computed(()=>{if(gDevPage.value>gDevTotalPages.value)gDevPage.value=gDevTotalPages.value;return gDevFiltered2.value.slice((gDevPage.value-1)*PAGE,gDevPage.value*PAGE)});
-const gFileFiltered=computed(()=>{let l=groupData.value.files||[];if(gFileSearch.value){const q=gFileSearch.value.toLowerCase();l=l.filter(f=>(f.name||'').toLowerCase().includes(q)||f.sha256.includes(q))}return l});
+const gFileFiltered=computed(()=>{let l=groupData.value.files||[];if(gFileSearch.value){const q=gFileSearch.value.toLowerCase();l=l.filter(f=>(f.name||'').toLowerCase().includes(q)||(f.sha256||'').includes(q))}return l});
 const gFileTotalPages=computed(()=>Math.max(1,Math.ceil(gFileFiltered.value.length/PAGE)));
 const gFilePaged=computed(()=>{if(gFilePage.value>gFileTotalPages.value)gFilePage.value=gFileTotalPages.value;return gFileFiltered.value.slice((gFilePage.value-1)*PAGE,gFilePage.value*PAGE)});
 const refreshGroup=async()=>{try{const sort=gDevSort.value==='up'?'&sort=uploaded_desc':'';const r=await fetch('/api/group?qz='+encodeURIComponent(groupQuery.value)+'&size=100&page='+(gDevPage.value||1)+sort);if(!r.ok)throw new Error('group query failed');groupData.value=await r.json()}catch(e){groupData.value={devices:[],files:[],devices_total:0,devices_total_pages:1,totals:{},p2p_stats:{}}}};
@@ -477,7 +478,7 @@ const cellColor=n=>n<=0?'#e2e8f0':(n===1?'#fde047':(n===2?'#4ade80':'#16a34a'));
 const echartTheme=()=>darkMode.value?{bg:'#161d2e',fg:'#c9d2e3',grid:'#243049',line:'#3b82f6'}:{bg:'#ffffff',fg:'#333',grid:'#e8ecf0',line:'#0d6efd'};
 const echartsInstances={};
 const makeEChart=(id,option)=>{const el=document.getElementById(id);if(!el)return;
-  if(echartsInstances[id]){echartsInstances[id].dispose();}
+  if(echartsInstances[id]){const old=echartsInstances[id];if(old._ro)old._ro.disconnect();old.dispose();}
   const c=echarts.init(el,darkMode.value?'dark':null);
   c.setOption(option);echartsInstances[id]=c;
   const ro=new ResizeObserver(()=>c.resize());ro.observe(el);c._ro=ro;};

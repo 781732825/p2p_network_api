@@ -405,6 +405,39 @@ func (n *Node) BroadcastMessage(data []byte) (int, error) {
 	return sent, firstErr
 }
 
+// DisconnectPeer 主动断开与指定对端（数字 ID）的全部会话，返回实际关闭的会话数。
+// 发起方向与被连方向的会话都在管理范围内。
+func (n *Node) DisconnectPeer(peerID uint32) int {
+	n.sessMu.Lock()
+	sessions := make([]*session.Session, 0, len(n.sessSet))
+	for s := range n.sessSet {
+		if s.ID() == peerID {
+			sessions = append(sessions, s)
+		}
+	}
+	n.sessMu.Unlock()
+	for _, s := range sessions {
+		s.Close() // OnClosed 回调负责从 sessSet 移除并递减计数
+	}
+	return len(sessions)
+}
+
+// DisconnectAll 主动断开当前全部会话，返回关闭的会话数。
+// 典型用途：应用退出前优雅下线、切换群组前清空连接。
+// 与 Node.Close 不同：只关会话，节点继续运行，之后仍可 Connect/被连入。
+func (n *Node) DisconnectAll() int {
+	n.sessMu.Lock()
+	sessions := make([]*session.Session, 0, len(n.sessSet))
+	for s := range n.sessSet {
+		sessions = append(sessions, s)
+	}
+	n.sessMu.Unlock()
+	for _, s := range sessions {
+		s.Close()
+	}
+	return len(sessions)
+}
+
 var defaultAPISecret atomic.Value // string：DLL 等外部宿主在启动前注入的信令 HMAC 密钥
 
 // SetDefaultAPISecret 设置后续 StartNode 的默认信令 HMAC 密钥（须在启动节点前调用）。

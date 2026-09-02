@@ -191,6 +191,8 @@ L4  应用 API  ：SendMessage / SendFile / 事件回调
 
 ## 5. 对外 API 设计
 
+> 本节为早期设计稿，接口以 [API.md](API.md) 为准：真实入口是 `p2p/pkg/api`（`api.StartNode(api.Config{...})` 值类型），导出数与签名见 `cgo/p2p.h`。
+
 ### 5.1 Go 原生 API（高层门面，单一 Node 模型）
 
 ```go
@@ -226,7 +228,7 @@ sess.Close()
 
 ### 5.2 Windows DLL（cgo 导出，C ABI）
 
-稳定的 public header 为 `cgo/p2p.h`，发布时复制为 `dist/p2p-windows-amd64.h` / `dist/p2p-windows-386.h`。Go cgo 自动生成的 `*_impl` 声明只保留为 `.generated.h` 供核对，不能作为调用方 ABI。公开导出全部为 `p2p_*`，共 28 个；32 位 Windows 由 `cgo/exports_stdcall.c` 以 `__stdcall` 包装，64 位 Windows 和 Linux 使用默认调用约定。
+稳定的 public header 为 `cgo/p2p.h`，发布时复制为 `dist/p2p-windows-amd64.h` / `dist/p2p-windows-386.h`。Go cgo 自动生成的 `*_impl` 声明只保留为 `.generated.h` 供核对，不能作为调用方 ABI。公开导出全部为 `p2p_*`，共 31 个；32 位 Windows 由 `cgo/exports_stdcall.c` 以 `__stdcall` 包装，64 位 Windows 和 Linux 使用默认调用约定。
 
 事件轮询结构 `p2p_event` 的字段顺序固定为 `ev_type, session, file_id, num1, num2, speed, text, data, data_len, num3, num4`。其中 32 位总长为 80 字节、`num3/num4` 位于 64/72 字节；64 位总长为 88 字节、`num3/num4` 位于 72/80 字节。`num3` 和 `num4` 分别是进度事件的 P2P 块数与 HTTP 兜底块数。
 
