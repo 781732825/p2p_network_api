@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -761,4 +762,32 @@ func TestE2EDisconnectStopsReconnect(t *testing.T) {
 	case <-time.After(3 * time.Second):
 	}
 	t.Log("主动断开后自动重连已终止验证通过")
+}
+
+// TestE2EKickedErrorSemantics 关闭语义可区分：
+// 对端调用 Close/Disconnect 后，本端 Session.Err() 应为 session.ErrKicked
+// （此前所有关闭原因都混在普通错误文本里，宿主无法判断是否被对端拒绝）。
+func TestE2EKickedErrorSemantics(t *testing.T) {
+	srv := startServer(t)
+	a := newNode(t, srv, "kickA")
+	defer a.Close()
+	b := newNode(t, srv, "kickB")
+	defer b.Close()
+
+	sessCh := make(chan *session.Session, 4)
+	a.OnSession(func(s *session.Session) { sessCh <- s })
+
+	sB, _, err := b.Connect(a.ID(), a.Key())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	sA := waitSession(t, sessCh, 10*time.Second)
+
+	// a 主动关闭 → b 侧应收到 ErrKicked
+	sA.Close()
+	waitFor(t, 20*time.Second, "BYE propagation", func() bool { return sB.Err() != nil })
+	if !errors.Is(sB.Err(), session.ErrKicked) {
+		t.Fatalf("expect ErrKicked, got %v", sB.Err())
+	}
+	t.Logf("被踢语义验证通过: %v", sB.Err())
 }

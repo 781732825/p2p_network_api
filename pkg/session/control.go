@@ -245,6 +245,6 @@ func (s *Session) dispatchCtrl(f *FrameCtrl) {
 		// 按请求前缀（fileKey32+idx4）投递给等待中的 RequestSwarmChunk
 		s.deliverSwarmChunkResp(f.Payload)
 	case CtrlBye:
-		s.shutdown(errors.New("p2p: closed by peer"))
+		s.shutdown(ErrKicked)
 	}
 }

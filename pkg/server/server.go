@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -142,6 +143,7 @@ type Server struct {
 	mu      sync.Mutex
 	devices map[uint32]*device
 	pubIdx  map[string]uint32 // 公钥(base64) → 设备 ID（注册幂等查询 O(1)，此前每 60s 探活全表 O(n) 扫描）
+	addrIdx map[string]uint32 // "IP:Port" → 设备 ID（connect 热路径按地址查设备 O(1)）
 	// 在途连接挑战：键 = 挑战 nonce（支持同一设备被多个连接方并发连接）
 	chalsByKey map[string]*challenge
 	idCount    map[int]int // 各长度已分配 ID 数（4~8 位）
@@ -235,6 +237,7 @@ func Run(cfg Config) error {
 			cfg:         cfg,
 			devices:     make(map[uint32]*device),
 			pubIdx:      make(map[string]uint32),
+			addrIdx:     make(map[string]uint32),
 			chalsByKey:  make(map[string]*challenge),
 			idCount:     make(map[int]int),
 			rl:          newRateLimiter(),
@@ -973,6 +976,7 @@ func (s *Server) onLogin(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDPCon
 	if d.addr == nil || !d.addr.IP.Equal(addr.IP) || d.addr.Port != addr.Port {
 		d.tcpAddr = nil
 	}
+	s.setAddrIdx(d, id, addr) // 地址迁移时维护 O(1) 索引
 	d.addr = addr
 	d.lastSeen = time.Now()
 	d.nat = nat
@@ -1046,6 +1050,7 @@ func (s *Server) onHeartbeat(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UD
 	// 设备可能已被删除——重查后再写，避免写悬垂对象。
 	s.mu.Lock()
 	if cur := s.devices[id]; cur != nil {
+		s.setAddrIdx(cur, id, addr) // 地址迁移时维护 O(1) 索引
 		cur.addr = addr
 		cur.lastSeen = time.Now()
 		cur.nat = nat
@@ -1447,13 +1452,29 @@ func udpOfTCP(t *net.TCPAddr) net.UDPAddr {
 }
 
 // lookupByAddrLocked 按地址查找设备（调用方须持有 s.mu）。
+// addrIdx 提供 O(1) 查询（connect 热路径此前每包全表 O(n) 扫描）。
 func (s *Server) lookupByAddrLocked(addr *net.UDPAddr) *device {
-	for _, d := range s.devices {
-		if d.addr != nil && d.addr.IP.Equal(addr.IP) && d.addr.Port == addr.Port {
+	if id, ok := s.addrIdx[addrKey(addr)]; ok {
+		if d := s.devices[id]; d != nil {
 			return d
 		}
 	}
 	return nil
+}
+
+// addrKey 地址的 map 键（IP 文本 + 端口）。
+func addrKey(addr *net.UDPAddr) string { return addr.IP.String() + ":" + itoa(addr.Port) }
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+// setAddrIdx 维护地址→设备索引（调用方须持有 s.mu）：设备迁移地址时清理旧键。
+func (s *Server) setAddrIdx(d *device, id uint32, newAddr *net.UDPAddr) {
+	if d.addr != nil {
+		if old := addrKey(d.addr); old != addrKey(newAddr) && s.addrIdx[old] == id {
+			delete(s.addrIdx, old)
+		}
+	}
+	s.addrIdx[addrKey(newAddr)] = id
 }
 
 func (s *Server) sendPunchReq(targetID uint32, devAddr, ctrlAddr *net.UDPAddr, ctrlNAT uint8, ctrlCands []wire.Cand, chalNonce []byte, isSwarm bool) {

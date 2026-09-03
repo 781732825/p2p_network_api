@@ -48,8 +48,8 @@ func (s *Server) startWeb() error {
 	mux.HandleFunc("/api/p2p-stats", s.auth(s.apiP2PStats))
 	s.mountSwarmEndpoints(mux)
 	mux.HandleFunc("/api/swarm/files", s.auth(s.apiSwarmFiles))
-	mux.HandleFunc("/api/group", s.apiGroup)
-	mux.HandleFunc("/api/security", s.apiSecurity)
+	mux.HandleFunc("/api/group", s.publicLimit(s.apiGroup))
+	mux.HandleFunc("/api/security", s.publicLimit(s.apiSecurity))
 	mux.HandleFunc("/api/swarm/delete", s.auth(postOnly(s.apiSwarmDelete)))
 	mux.HandleFunc("/api/swarm/clear", s.auth(postOnly(s.apiSwarmClear)))
 	mux.HandleFunc("/api/config", s.auth(s.apiConfig))
@@ -83,7 +83,7 @@ func (s *Server) startWeb() error {
 // 端口沿用 web_port；不挂管理台页面与任何管理接口。
 func (s *Server) startTrackerOnly() {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/security", s.apiSecurity) // 公开端点：客户端自动适配信令安全（无管理台时也要可用）
+	mux.HandleFunc("/api/security", s.publicLimit(s.apiSecurity)) // 公开端点：客户端自动适配信令安全（无管理台时也要可用）
 	s.mountSwarmEndpoints(mux)
 	srv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", s.conf().WebPort),
@@ -170,6 +170,22 @@ func randHex(n int) string {
 }
 
 // auth 简单 token 校验中间件。
+// publicLimit 公开端点按 IP 限速（/api/group、/api/security 等无需登录的接口）：
+// 这些端点有 O(设备数/清单数) 计算，无限速时可被脚本批量拉取拖慢信令。
+func (s *Server) publicLimit(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		if host != "" && !s.rl.allow("http|"+host, 60, time.Minute) {
+			http.Error(w, `{"error":"too many requests"}`, http.StatusTooManyRequests)
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !tokenValid(r.Header.Get("X-Auth-Token")) {
@@ -441,6 +457,9 @@ func (s *Server) apiDeviceDelete(w http.ResponseWriter, r *http.Request) {
 		delete(s.devices, req.ID)
 		if s.pubIdx[d.rec.Pub] == req.ID { // 同步清理公钥索引（防悬垂）
 			delete(s.pubIdx, d.rec.Pub)
+		}
+		if d.addr != nil && s.addrIdx[addrKey(d.addr)] == req.ID { // 同步清理地址索引
+			delete(s.addrIdx, addrKey(d.addr))
 		}
 		// ID 段计数同步递减：否则长期增删后 idCount 单调虚高，
 		// 4 位段容量未满就跳 5 位段，ID 提前变长

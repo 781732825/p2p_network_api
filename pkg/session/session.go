@@ -22,6 +22,13 @@ import (
 // ErrSessionClosed 本端主动关闭。
 var ErrSessionClosed = errors.New("p2p: session closed")
 
+// ErrKicked 被对端主动断开（收到 BYE，如对端调用了 DisconnectPeer/DisconnectAll）。
+// 宿主可据此区分"对端拒绝了本连接"（不应自动重连）与普通网络断开。
+var ErrKicked = errors.New("p2p: closed by peer")
+
+// ErrTimeout 对端无响应超时（死链检测触发，网络层面不可达）。
+var ErrTimeout = errors.New("p2p: peer timeout")
+
 // Params 会话参数。
 type Params struct {
 	MTU               int
@@ -443,8 +450,13 @@ func (s *Session) Incoming(sessID uint32, ctr uint64, typ byte, aad, body []byte
 
 // ---------- 心跳与死链检测 ----------
 
+// tickLoop 心跳、死链检测与通道周期任务（约 10ms 一次 tick）。
+// 通道快照与 Tick 每 3 个 tick（~30ms）执行一次：RUDP 内部 deadline 粒度本就
+// 远大于 10ms（延迟确认/重传计时），逐 tick 快照是每会话每秒 100 次锁竞争 +
+// 分配，纯粹浪费；心跳/死链检测保持每 tick 检查。
 func (s *Session) tickLoop() {
 	lastBeat := time.Now()
+	tickCount := 0
 	for {
 		select {
 		case now := <-s.ticker.C:
@@ -454,8 +466,13 @@ func (s *Session) tickLoop() {
 			}
 			last := time.Unix(0, s.lastRecv.Load())
 			if now.Sub(last) > s.p.DeadTimeout {
-				s.shutdown(errors.New("p2p: 对端无响应超时（" + s.p.DeadTimeout.String() + " 未收到任何包）"))
+				// 包装 ErrTimeout 保留判定细节：宿主用 errors.Is 区分关闭原因
+				s.shutdown(fmt.Errorf("p2p: 对端无响应超时（%s 未收到任何包）%w", s.p.DeadTimeout, ErrTimeout))
 				return
+			}
+			tickCount++
+			if tickCount%3 != 0 {
+				continue
 			}
 			s.connsMu.Lock()
 			conns := make([]*rudp.Conn, 0, len(s.conns))

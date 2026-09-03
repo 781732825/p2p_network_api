@@ -374,8 +374,13 @@ func (n *Node) relogin() bool {
 // ID 返回本机数字 ID。
 func (n *Node) ID() uint32 { return n.id.Load() }
 
-// Key 返回本机 KEY（展示给可信用户）。
-func (n *Node) Key() string { return n.key }
+// Key 返回本机 KEY（展示给可信用户）。RotateKey 运行时会更新它，读走 stMu 防竞态。
+func (n *Node) Key() string {
+	n.stMu.Lock()
+	k := n.key
+	n.stMu.Unlock()
+	return k
+}
 
 // RotateKey 在线更换本机 KEY（不断开服务器连接、ID 与密钥对不变）。
 // 原理：服务器按公钥幂等注册——同公钥重新注册会更新记录中的 KEY 哈希与 KEY，
@@ -403,9 +408,9 @@ func (n *Node) RotateKey() (string, error) {
 	if id != n.id.Load() {
 		return "", fmt.Errorf("p2p: rotate key: server returned unexpected id %d (want %d)", id, n.id.Load())
 	}
-	// 落定新 KEY：n.key 与 st.Key 同步更新（relogin/ExportIdentity 走 stMu 快照）
-	n.key = newKey
+	// 落定新 KEY：n.key 与 st.Key 同步更新（Key()/relogin/handlePunchReq 读均走 stMu）
 	n.stMu.Lock()
+	n.key = newKey
 	n.st.Key = newKey
 	n.stMu.Unlock()
 	n.logf("KEY 已轮换（ID 不变），新 KEY: %s", newKey)
@@ -423,6 +428,8 @@ func (n *Node) OnSession(fn func(*session.Session)) { n.onSession = fn }
 // BroadcastMessage 向当前所有已建立会话的连接群发消息（传输级可靠）。
 // 返回发送成功数；无活动会话返回 0。部分成功时返回 sent>0 且 err!=nil
 // （err 是第一个失败会话的错误，调用方可按 sent>0 视为部分成功）。
+// 有界并发投递：单个对端发送窗口满会阻塞其 SendMessage——串行群发会让
+// 最慢的对端拖住全部投递，延迟为各对端耗时之和；并发后降为最慢单个。
 func (n *Node) BroadcastMessage(data []byte) (int, error) {
 	n.sessMu.Lock()
 	sessions := make([]*session.Session, 0, len(n.sessSet))
@@ -433,8 +440,13 @@ func (n *Node) BroadcastMessage(data []byte) (int, error) {
 	if len(sessions) == 0 {
 		return 0, nil
 	}
-	var sent int
-	var firstErr error
+	type result struct {
+		ok  bool
+		err error
+	}
+	results := make(chan result, len(sessions))
+	live := 0
+	sem := make(chan struct{}, 8) // 并发上限：多会话时避免瞬时打满本机套接字缓冲
 	for _, s := range sessions {
 		// 先滤掉已结束的会话：死会话的 SendMessage 必败且白白构造/加密帧
 		select {
@@ -442,13 +454,31 @@ func (n *Node) BroadcastMessage(data []byte) (int, error) {
 			continue
 		default:
 		}
-		if err := s.SendMessage(data); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
+		live++
+		select {
+		case sem <- struct{}{}:
+			go func(s *session.Session) {
+				defer func() { <-sem }()
+				err := s.SendMessage(data)
+				results <- result{err == nil, err}
+			}(s)
+		default:
+			// 并发槽满时本条退化为同步发送（保证不无界开协程）
+			go func(s *session.Session) {
+				err := s.SendMessage(data)
+				results <- result{err == nil, err}
+			}(s)
 		}
-		sent++
+	}
+	var sent int
+	var firstErr error
+	for i := 0; i < live; i++ {
+		r := <-results
+		if r.ok {
+			sent++
+		} else if firstErr == nil {
+			firstErr = r.err
+		}
 	}
 	return sent, firstErr
 }
@@ -884,6 +914,9 @@ func min(a, b int) int {
 
 // watchLink 发起会话的断线自动重连：指数退避重试，重连成功后自动续传未完成文件。
 // 主动断开（DisconnectPeer/DisconnectAll）会递增对应代数，使在途重连作废。
+// 对端 BYE（ErrKicked）：宿主可经 Session.Err() 区分，自动重连行为不受影响——
+// BYE 只是"对端会话此刻关闭"，发送方 Close/重启/丢包都会产生，不足以判定对端
+// 永久拒绝本连接（自动续传等场景依赖重连）。
 func (n *Node) watchLink(sess *session.Session, peerID uint32, key string) {
 	<-sess.Done()
 	if sess.Err() == session.ErrSessionClosed {
@@ -962,7 +995,11 @@ func (n *Node) handlePunchReqWithNonce(ctrlID uint32, ctrlPublic *net.UDPAddr, c
 			n.mu.Unlock()
 		}()
 
-		authKeys := []string{n.key}
+		// n.key 运行时可被 RotateKey 更新：读走 stMu 快照防竞态
+		n.stMu.Lock()
+		selfKey := n.key
+		n.stMu.Unlock()
+		authKeys := []string{selfKey}
 		if isSwarm {
 			n.swarmMu.Lock()
 			if len(n.swarmKeys) > 0 {
