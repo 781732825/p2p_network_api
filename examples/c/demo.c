@@ -97,6 +97,23 @@ int main(int argc, char **argv) {
     p2p_set_upload_limit(node, 0);
     p2p_set_download_limit(node, 0);
 
+    /* ── 6.5 主动断开演示：按对端 ID 断开全部会话 / 断开全部会话 ──
+       p2p_close_peer(node, "123456")   断开与指定对端的全部会话（含被连方向），
+                                        返回关闭数，-1 失败；
+       p2p_disconnect_all(node)         断开全部会话（节点保持在线，仍可连接/被连入）。
+       对端会收到 BYE 并触发其会话关闭回调；这里演示后立刻重连回来继续后续流程。 */
+    int closed = p2p_disconnect_all(node);
+    printf("主动断开全部会话: %d 个\n", closed);
+    sess = p2p_connect(node, argv[2], argv[3]);
+    if (sess < 0) {
+        char err[8192];
+        p2p_last_error(err, sizeof(err));
+        printf("重连失败:\n%s\n", err);
+        p2p_node_stop(node);
+        return 1;
+    }
+    printf("重连成功! 会话句柄 %lld\n", (long long)sess);
+
     /* ── 7. 事件轮询主循环（消息/会话状态/文件进度/完成） ── */
     p2p_event ev;
     for (int i = 0; i < 1000; i++) {   /* 约 20 秒 */

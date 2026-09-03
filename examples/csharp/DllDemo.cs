@@ -30,6 +30,8 @@ class DllDemo
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_broadcast_message(long node, byte[] data, int len);
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern long p2p_send_file(long session, byte[] path);
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern void p2p_close_session(long session);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_close_peer(long node, string peerId);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_disconnect_all(long node);
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_poll_event(long node, ref P2PEvent ev);
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_get_stats(long node, byte[] buf, int cap);
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_diagnose(long node, byte[] buf, int cap);
@@ -129,7 +131,7 @@ class DllDemo
             p2p_node_stop(node);
             return;
         }
-        Console.WriteLine("连接成功! 命令: 直接输入发消息 / sendfile <路径> / ack <文本> / bc <文本> / quit");
+        Console.WriteLine("连接成功! 命令: 直接输入发消息 / sendfile <路径> / ack <文本> / bc <文本> / dc <对端ID> / dall / quit");
 
         // 群发演示：向本节点全部活动会话统一发送
         var bcMsg = Encoding.UTF8.GetBytes("hello to all sessions");
@@ -188,6 +190,16 @@ class DllDemo
                 {
                     var data = Encoding.UTF8.GetBytes(cmd.Substring(3).Trim());
                     Console.WriteLine("群发: " + p2p_broadcast_message(node, data, data.Length) + " 个会话收到");
+                }
+                else if (cmd.StartsWith("dc "))
+                {
+                    // 断开与指定对端的全部会话（含被连方向）；返回关闭数
+                    Console.WriteLine("已断开 " + p2p_close_peer(node, cmd.Substring(3).Trim()) + " 个会话");
+                }
+                else if (cmd == "dall")
+                {
+                    // 断开全部会话（节点保持在线，仍可连接/被连入）
+                    Console.WriteLine("已断开全部 " + p2p_disconnect_all(node) + " 个会话");
                 }
                 else if (cmd == "stats")
                 {

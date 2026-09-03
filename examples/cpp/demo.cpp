@@ -63,6 +63,12 @@ public:
     int broadcast(const std::string& data) const {
         return p2p_broadcast_message(h_, data.data(), (int)data.size());
     }
+    /* 主动断开：close_peer 按对端 ID（十进制文本）断开全部会话（含被连方向）；
+       disconnect_all 断开全部会话。节点保持在线。返回关闭数，-1 失败。 */
+    int close_peer(const std::string& peerId) const {
+        return p2p_close_peer(h_, peerId.c_str());
+    }
+    int disconnect_all() const { return p2p_disconnect_all(h_); }
     void stats_json(std::string& out) const { json([&](char* b, int c) { return p2p_get_stats(h_, b, c); }, out); }
     void diagnose_json(std::string& out) const { json([&](char* b, int c) { return p2p_diagnose(h_, b, c); }, out); }
 
@@ -132,6 +138,17 @@ int main(int argc, char** argv) {
     sess.send("hello from C++17");
     printf("确认消息: %s\n", sess.send_ack("ack-required", 5000) ? "已确认" : "超时");
     printf("群发完成: %d 个会话收到\n", node.broadcast("broadcast from C++"));
+
+    /* 主动断开演示：断开全部 → 立即重连回来继续后续流程 */
+    printf("主动断开全部会话: %d 个\n", node.disconnect_all());
+    p2p::Session sess2(node.connect(argv[2], argv[3]));
+    if (!sess2.ok()) {
+        char err[8192] = {0};
+        p2p_last_error(err, sizeof(err));
+        printf("重连失败:\n%s\n", err);
+        return 1;
+    }
+    printf("重连成功!\n");
 
     if (argc > 4) {
         int64_t fid = sess.send_file(argv[4]);

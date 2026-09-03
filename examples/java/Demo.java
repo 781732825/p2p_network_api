@@ -57,6 +57,8 @@ public class Demo {
         int p2p_broadcast_message(long node, byte[] data, int len);
         long p2p_send_file(long session, String path);
         void p2p_close_session(long session);
+        int p2p_close_peer(long node, String peerId);
+        int p2p_disconnect_all(long node);
         int p2p_poll_event(long node, P2PEvent ev);
         int p2p_get_stats(long node, byte[] buf, int cap);
         int p2p_diagnose(long node, byte[] buf, int cap);
@@ -114,7 +116,7 @@ public class Demo {
             p2p.p2p_node_stop(node);
             return;
         }
-        System.out.println("连接成功! 命令: 直接输入发消息 / sendfile <路径> / ack <文本> / bc <文本> / quit");
+        System.out.println("连接成功! 命令: 直接输入发消息 / sendfile <路径> / ack <文本> / bc <文本> / dc <对端ID> / dall / quit");
 
         // 群发演示
         byte[] bcMsg = "hello to all sessions".getBytes(StandardCharsets.UTF_8);
@@ -166,6 +168,12 @@ public class Demo {
                 } else if (line.startsWith("bc ")) {
                     byte[] data = line.substring(3).trim().getBytes(StandardCharsets.UTF_8);
                     System.out.println("群发: " + p2p.p2p_broadcast_message(node, data, data.length) + " 个会话收到");
+                } else if (line.startsWith("dc ")) {
+                    // 断开与指定对端的全部会话（含被连方向）；返回关闭数
+                    System.out.println("已断开 " + p2p.p2p_close_peer(node, line.substring(3).trim()) + " 个会话");
+                } else if (line.equals("dall")) {
+                    // 断开全部会话（节点保持在线，仍可连接/被连入）
+                    System.out.println("已断开全部 " + p2p.p2p_disconnect_all(node) + " 个会话");
                 } else if (line.equals("stats")) {
                     System.out.println(readJson(p2p, node, true));
                 } else if (line.equals("diag")) {
