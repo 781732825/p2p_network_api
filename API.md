@@ -18,7 +18,7 @@
   - [2.6 群发消息](#26-群发消息)
   - [2.7 swarm P2P 加速下载/做种](#27-swarm-p2p-加速下载做种)
 - [3. C ABI 动态库（DLL / so）](#3-c-abi-动态库dll--so)
-  - [3.1 导出函数清单（29 个）](#31-导出函数清单29-个)
+  - [3.1 导出函数清单（31 个）](#31-导出函数清单31-个)
   - [3.2 事件结构 p2p_event](#32-事件结构-p2p_event)
   - [3.3 回调模式](#33-回调模式)
   - [3.4 线程与内存约束](#34-线程与内存约束)
@@ -76,7 +76,7 @@ func main() {
 	}
 	fmt.Println("本机ID:", node.ID(), "KEY:", node.Key(), "NAT:", node.NATType())
 
-	// 被连方向：别人连入时触发
+	// 每个新会话触发（主动 Connect 与被连入都会调用）
 	node.OnSession(func(s *api.Session) {
 		s.OnMessage(func(msg []byte) {
 			s.SendMessage([]byte("echo: " + string(msg)))
@@ -152,7 +152,7 @@ type Config struct {
 | `(*Node) NATType() uint8` | NAT 类型码（见 `pkg/wire` 常量） |
 | `(*Node) Connect(peerID uint32, key string) (*session.Session, *natdisco.Report, error)` | 主动连接（验证+打洞+握手） |
 | `(*Node) ConnectSwarm(peerID uint32, groupKey string) (*session.Session, error)` | 群组内连接（群组密钥鉴权，免设备 KEY） |
-| `(*Node) OnSession(fn func(*session.Session))` | 被连入会话回调 |
+| `(*Node) OnSession(fn func(*session.Session))` | 新会话回调（主动 Connect 与被连入都会触发） |
 | `(*Node) BroadcastMessage(data []byte) (int, error)` | **群发**：向所有已建立会话发送消息，返回成功数 |
 | `(*Node) DisconnectPeer(peerID uint32) int` | **主动断开**与指定对端的全部会话（含被连方向），返回关闭数 |
 | `(*Node) DisconnectAll() int` | **主动断开**全部会话（节点继续运行），返回关闭数 |
@@ -244,7 +244,7 @@ err = node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/u
 
 ## 3. C ABI 动态库（DLL / so）
 
-### 3.1 导出函数清单（29 个）
+### 3.1 导出函数清单（31 个）
 
 稳定头文件：`cgo/p2p.h`（发布时复制为 `dist/p2p-windows-amd64.h` / `dist/p2p-windows-386.h`）。
 

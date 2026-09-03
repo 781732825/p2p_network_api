@@ -37,9 +37,9 @@ type lifetimeStats struct {
 	p2pChunks         atomic.Uint64
 	httpChunks        atomic.Uint64
 
-	connectMu sync.Mutex
-	sampleMu  sync.Mutex
-	samples   []P2PRuntimeSample
+	connectMu  sync.Mutex
+	sampleMu   sync.Mutex
+	samples    []P2PRuntimeSample
 	samplesMax int // P2P 统计样本保留上限（默认 1440，可由配置动态调整）
 
 	// 设备公告携带的是单调累计值，保留 lifetime 水位以跨内部重启去重。

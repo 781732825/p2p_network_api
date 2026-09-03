@@ -382,7 +382,8 @@ func maskKey(key string) string {
 	return key[:2] + strings.Repeat("*", 6)
 }
 
-func (s *Server) apiDevices(w http.ResponseWriter, r *http.Request) {	s.mu.Lock()
+func (s *Server) apiDevices(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
 	out := make([]deviceView, 0, len(s.devices))
 	// uploadedTotal 可能触发周期清零重活（rollUploadCycle），不得在 s.mu 内逐设备
 	// 调用——那会阻塞全部 UDP 信令。先收集 ID，解锁后再补 Uploaded。

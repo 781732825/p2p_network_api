@@ -91,19 +91,19 @@ func errText() string {
 }
 
 type cgoNode struct {
-	h        int64
-	node     *api.Node
-	evCh     chan *evData
-	lastEv   *evData // poll 指针有效性保证
-	lastText *C.char // poll 事件 text 的 null 结尾副本（Go string 不以 0 结尾，需复制）
-	mu       sync.Mutex
-	cbMsg    C.p2p_cb_message
-	cbState  C.p2p_cb_state
-	cbProg   C.p2p_cb_progress
-	cbDone   C.p2p_cb_done
-	stopped    bool        // node_stop 已发起：emit 停止入队/回调（防宿主侧 use-after-free）
-	stoppedMu  sync.Mutex
-	sessions map[int64]*cgoSession
+	h         int64
+	node      *api.Node
+	evCh      chan *evData
+	lastEv    *evData // poll 指针有效性保证
+	lastText  *C.char // poll 事件 text 的 null 结尾副本（Go string 不以 0 结尾，需复制）
+	mu        sync.Mutex
+	cbMsg     C.p2p_cb_message
+	cbState   C.p2p_cb_state
+	cbProg    C.p2p_cb_progress
+	cbDone    C.p2p_cb_done
+	stopped   bool // node_stop 已发起：emit 停止入队/回调（防宿主侧 use-after-free）
+	stoppedMu sync.Mutex
+	sessions  map[int64]*cgoSession
 }
 
 type cgoSession struct {
@@ -349,6 +349,11 @@ func p2p_connect_impl(nodeH C.longlong, peerID *C.char, key *C.char) C.longlong 
 		}
 		return C.longlong(setErr(fmt.Errorf("%s", msg)))
 	}
+	// OnSession（registerCgoNode 注册）对主动 Connect 的会话同样触发并已建立
+	// 会话句柄 + wireSession；此处再注册会双重句柄/双份事件。
+	if cs := n.lookupSessionBySess(sess); cs != nil {
+		return C.longlong(cs.h)
+	}
 	regMu.Lock()
 	nextH++
 	sh := nextH
@@ -359,6 +364,19 @@ func p2p_connect_impl(nodeH C.longlong, peerID *C.char, key *C.char) C.longlong 
 	// 关键：主动会话同样要接线事件（否则消息/进度事件永远进不了轮询队列）
 	n.wireSession(sess, sh)
 	return C.longlong(sh)
+}
+
+// lookupSessionBySess 按底层会话查找已注册的会话句柄（OnSession 已接线时复用，
+// 防止主动 Connect 路径双重注册同一会话）。
+func (n *cgoNode) lookupSessionBySess(sess *session.Session) *cgoSession {
+	regMu.Lock()
+	defer regMu.Unlock()
+	for _, cs := range n.sessions {
+		if cs.sess == sess {
+			return cs
+		}
+	}
+	return nil
 }
 
 // p2p_send 发送消息（传输级可靠）。

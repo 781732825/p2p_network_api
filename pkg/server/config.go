@@ -13,29 +13,29 @@ import (
 // FileConfig config.json 对应的服务器配置文件。
 // 首次运行自动创建默认配置；Web 管理台可修改并在重启后生效。
 type FileConfig struct {
-	Port            int      `json:"port"`              // 主 UDP 端口（副端口 = port+1 用于 NAT 检测）
-	TCPObserve      bool     `json:"tcp_observe"`       // TCP 观测端口（与主端口同号，供 TCP 回退候选）
-	IP2             string   `json:"ip2"`               // 可选第二 IP（全锥/受限锥细分）
-	WebEnabled      bool     `json:"web_enabled"`       // Web 管理台开关
-	WebPort         int      `json:"web_port"`          // Web 管理台 HTTP 端口
-	AdminPassword   string   `json:"admin_password"`    // 管理台密码的 SHA-256 hex（旧版明文加载时自动迁移）
-	EventMax        int      `json:"event_max"`         // 事件历史保留条数
-	MaxDevices      int      `json:"max_devices"`       // 注册设备数上限（0 = 不限）
-	MetricsEnabled  bool     `json:"metrics_enabled"`    // 指标时序采样开关（关闭后 P2P 统计页不再新增样本）
-	MetricsInterval int      `json:"metrics_interval_min"` // 采样间隔（分钟，1~1440，默认 1）
-	MetricsMax      int      `json:"metrics_max"`        // 指标采样保留条数（默认 1440）
-	SwarmGroupKeys  []string `json:"swarm_group_keys"`  // swarm 群组密钥白名单（留空 = 开放模式，鉴权由客户端完成）
-	MinAPIVer       uint32   `json:"min_api_version"`   // 客户端最低 API 协议版本（低于则拒绝注册）
-	MinVerMsg       string   `json:"min_ver_msg"`       // 低版本拒绝时返回的错误信息
-	UploadReset     string   `json:"upload_reset"`      // 旧版累计上传重置周期：none/daily/weekly/monthly（由 upload_reset_days 取代，保存时自动同步）
-	UploadResetDays int      `json:"upload_reset_days"` // 累计上传清零周期（天）：0 = 不清零，N = 每 N 天的 0 点清零（不足一天按次日 0 点）
-	CreditSameIP    bool     `json:"credit_same_ip"`    // 同 IP 互传是否计入累计上传（默认排除）
-	SigSecure       bool     `json:"sig_secure"`        // 信令防篡改（HMAC 信封）
-	SigReplay       bool     `json:"sig_replay"`        // 信令防重放（时间窗+nonce；需信封，开启任一开关客户端即自动携带）
-	SigReplayMin    int      `json:"sig_replay_min"`    // 防重放时间窗（分钟）
-	APISecret       string   `json:"api_secret"`        // 信令 HMAC 密钥（留空时开启安全开关自动生成；客户端自动获取，无需手工配置）
-	MemoryCleanupEnabled bool `json:"memory_cleanup_enabled"` // 定时清理内存开关
-	MemoryCleanupHours int   `json:"memory_cleanup_hours"`   // 自动清理间隔（小时，1~720，默认 24）
+	Port                 int      `json:"port"`                   // 主 UDP 端口（副端口 = port+1 用于 NAT 检测）
+	TCPObserve           bool     `json:"tcp_observe"`            // TCP 观测端口（与主端口同号，供 TCP 回退候选）
+	IP2                  string   `json:"ip2"`                    // 可选第二 IP（全锥/受限锥细分）
+	WebEnabled           bool     `json:"web_enabled"`            // Web 管理台开关
+	WebPort              int      `json:"web_port"`               // Web 管理台 HTTP 端口
+	AdminPassword        string   `json:"admin_password"`         // 管理台密码的 SHA-256 hex（旧版明文加载时自动迁移）
+	EventMax             int      `json:"event_max"`              // 事件历史保留条数
+	MaxDevices           int      `json:"max_devices"`            // 注册设备数上限（0 = 不限）
+	MetricsEnabled       bool     `json:"metrics_enabled"`        // 指标时序采样开关（关闭后 P2P 统计页不再新增样本）
+	MetricsInterval      int      `json:"metrics_interval_min"`   // 采样间隔（分钟，1~1440，默认 1）
+	MetricsMax           int      `json:"metrics_max"`            // 指标采样保留条数（默认 1440）
+	SwarmGroupKeys       []string `json:"swarm_group_keys"`       // swarm 群组密钥白名单（留空 = 开放模式，鉴权由客户端完成）
+	MinAPIVer            uint32   `json:"min_api_version"`        // 客户端最低 API 协议版本（低于则拒绝注册）
+	MinVerMsg            string   `json:"min_ver_msg"`            // 低版本拒绝时返回的错误信息
+	UploadReset          string   `json:"upload_reset"`           // 旧版累计上传重置周期：none/daily/weekly/monthly（由 upload_reset_days 取代，保存时自动同步）
+	UploadResetDays      int      `json:"upload_reset_days"`      // 累计上传清零周期（天）：0 = 不清零，N = 每 N 天的 0 点清零（不足一天按次日 0 点）
+	CreditSameIP         bool     `json:"credit_same_ip"`         // 同 IP 互传是否计入累计上传（默认排除）
+	SigSecure            bool     `json:"sig_secure"`             // 信令防篡改（HMAC 信封）
+	SigReplay            bool     `json:"sig_replay"`             // 信令防重放（时间窗+nonce；需信封，开启任一开关客户端即自动携带）
+	SigReplayMin         int      `json:"sig_replay_min"`         // 防重放时间窗（分钟）
+	APISecret            string   `json:"api_secret"`             // 信令 HMAC 密钥（留空时开启安全开关自动生成；客户端自动获取，无需手工配置）
+	MemoryCleanupEnabled bool     `json:"memory_cleanup_enabled"` // 定时清理内存开关
+	MemoryCleanupHours   int      `json:"memory_cleanup_hours"`   // 自动清理间隔（小时，1~720，默认 24）
 
 	// uploadResetDaysExplicit 配置文件中显式写了 upload_reset_days（临时加载标记，
 	// 不序列化）：显式设置 0=不清零时，旧字段 upload_reset 不再参与换算覆盖。
@@ -45,23 +45,23 @@ type FileConfig struct {
 // defaultConfig 默认配置。
 func defaultConfig() *FileConfig {
 	return &FileConfig{
-		Port:                9000,
-		TCPObserve:          true,
-		IP2:                 "",
-		WebEnabled:          true,
-		WebPort:             9100,
-		AdminPassword:       "admin123",
-		EventMax:            1000,
-		MaxDevices:          0,
-		MetricsEnabled:      true,
-		MetricsInterval:     1,
-		MetricsMax:          1440,
-		SwarmGroupKeys:      nil,
-		MinAPIVer:           1,
-		MinVerMsg:           "版本号过低，请升级版本。升级地址：http://www.baidu.com",
-		UploadReset:         "daily",
-		UploadResetDays:     0, // 由 upload_reset 迁移：daily → 1
-		SigReplayMin:        1440,
+		Port:                 9000,
+		TCPObserve:           true,
+		IP2:                  "",
+		WebEnabled:           true,
+		WebPort:              9100,
+		AdminPassword:        "admin123",
+		EventMax:             1000,
+		MaxDevices:           0,
+		MetricsEnabled:       true,
+		MetricsInterval:      1,
+		MetricsMax:           1440,
+		SwarmGroupKeys:       nil,
+		MinAPIVer:            1,
+		MinVerMsg:            "版本号过低，请升级版本。升级地址：http://www.baidu.com",
+		UploadReset:          "daily",
+		UploadResetDays:      0, // 由 upload_reset 迁移：daily → 1
+		SigReplayMin:         1440,
 		MemoryCleanupEnabled: false,
 		MemoryCleanupHours:   24,
 	}

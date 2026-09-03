@@ -376,7 +376,9 @@ func (n *Node) Key() string { return n.key }
 // NATType 返回检测到的 NAT 类型（wire.NATxxx）。
 func (n *Node) NATType() uint8 { return n.natType }
 
-// OnSession 注册连入会话回调。
+// OnSession 注册新会话回调：主动 Connect（含 TCP 回退）与被连入、自动重连
+// 产生的新会话都会触发一次。回调在会话握手完成后、返回给调用方前同步执行，
+// 应保持轻量（耗时操作自行开协程）。
 func (n *Node) OnSession(fn func(*session.Session)) { n.onSession = fn }
 
 // BroadcastMessage 向当前所有已建立会话的连接群发消息（传输级可靠）。

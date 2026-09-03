@@ -111,7 +111,7 @@ if err != nil {
 defer node.Close()
 fmt.Println(node.ID(), node.Key(), node.NATType())
 
-node.OnSession(func(s *session.Session) {   // 被连方向
+node.OnSession(func(s *session.Session) {   // 每个新会话触发（主动 Connect 与被连入都会调用）
     s.OnMessage(func(msg []byte) { s.SendMessage([]byte("echo: " + string(msg))) })
 })
 

@@ -204,7 +204,7 @@ node, err := p2p.StartNode(&p2p.Config{
 fmt.Println("本机ID:", node.ID(), "KEY:", node.Key())
 fmt.Println("本机NAT:", node.NATType()) // 全锥形/地址受限锥形/端口受限锥形/对称NAT...
 
-// 被连方向：别人输入本机 ID+KEY 连入（KEY 验证通过自动接受）
+// 每个新会话触发（主动 Connect 与被连入都会调用）；KEY 验证通过自动接受
 node.OnSession(func(s *p2p.Session) {
     s.OnMessage(func(msg []byte) {
         s.SendMessage([]byte("echo: " + string(msg)))
