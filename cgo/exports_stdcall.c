@@ -99,6 +99,10 @@ P2PEX int p2p_close_peer(long long h, char *peerID) {
 
 P2PEX int p2p_disconnect_all(long long h) { return p2p_disconnect_all_impl(h); }
 
+P2PEX int p2p_rotate_key(long long h, char *buf, int cap0) {
+	return p2p_rotate_key_impl(h, buf, cap0);
+}
+
 P2PEX int p2p_poll_event(long long h, p2p_event *ev) {
 	return p2p_poll_event_impl(h, ev);
 }

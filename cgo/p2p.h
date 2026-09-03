@@ -104,6 +104,7 @@ void P2P_CALL p2p_set_download_workers(int workers);
 void P2P_CALL p2p_close_session(int64_t session);
 int P2P_CALL p2p_close_peer(int64_t node, const char *peerId); /* 断开与对端全部会话；返回关闭数 -1=失败 */
 int P2P_CALL p2p_disconnect_all(int64_t node);                 /* 断开全部会话（节点继续运行）；返回关闭数 */
+int P2P_CALL p2p_rotate_key(int64_t node, char *buf, int cap); /* 在线换 KEY（ID 不变）；写新 KEY 返回长度，不足返回负需求值 */
 
 /* 事件 */
 int P2P_CALL p2p_poll_event(int64_t node, p2p_event *ev);          /* 1=取到 0=无 */

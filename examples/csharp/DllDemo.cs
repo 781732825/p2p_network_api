@@ -15,7 +15,7 @@ class DllDemo
 {
     const string DllName = "p2p.dll";
 
-    // ----- p2p.dll C ABI 常用子集（完整 31 个导出见 cgo/p2p.h） -----
+    // ----- p2p.dll C ABI 常用子集（完整 32 个导出见 cgo/p2p.h） -----
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_version();
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern IntPtr p2p_version_string();
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern long p2p_node_start(byte[] server, byte[] downloadDir, byte[] name);

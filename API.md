@@ -18,7 +18,7 @@
   - [2.6 群发消息](#26-群发消息)
   - [2.7 swarm P2P 加速下载/做种](#27-swarm-p2p-加速下载做种)
 - [3. C ABI 动态库（DLL / so）](#3-c-abi-动态库dll--so)
-  - [3.1 导出函数清单（31 个）](#31-导出函数清单31-个)
+  - [3.1 导出函数清单（32 个）](#31-导出函数清单32-个)
   - [3.2 事件结构 p2p_event](#32-事件结构-p2p_event)
   - [3.3 回调模式](#33-回调模式)
   - [3.4 线程与内存约束](#34-线程与内存约束)
@@ -222,7 +222,16 @@ for _, ps := range node.Sessions() {
 ```
 
 与 `node.Close()` 的区别：Close 停止整个节点（信令心跳、NAT 映射、下载任务全部终止）；
-Disconnect 系列只关数据会话，节点保持在线。
+Disconnect 系列只关数据会话，节点保持在线。主动断开后自动重连不会对该对端再次发起。
+
+### 2.6.2 在线更换 KEY（RotateKey）
+
+```go
+newKey, err := node.RotateKey() // ID 不变、服务器连接不断、已建立会话不受影响
+fmt.Println("新 KEY:", newKey)   // 旧 KEY 立即失效，之后连接用新 KEY
+```
+
+对应 DLL 导出：`p2p_rotate_key(node, buf, cap)`（新 KEY 写入 buf，返回长度，缓冲不足返回负需求值）。
 
 ### 2.7 swarm P2P 加速下载/做种
 
@@ -244,7 +253,7 @@ err = node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/u
 
 ## 3. C ABI 动态库（DLL / so）
 
-### 3.1 导出函数清单（31 个）
+### 3.1 导出函数清单（32 个）
 
 稳定头文件：`cgo/p2p.h`（发布时复制为 `dist/p2p-windows-amd64.h` / `dist/p2p-windows-386.h`）。
 
@@ -276,6 +285,7 @@ err = node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/u
 | `p2p_close_session` | `void p2p_close_session(int64_t session)` | 关闭会话 |
 | `p2p_close_peer` | `int p2p_close_peer(int64_t node, const char* peerId)` | 断开与对端全部会话（含被连方向）；返回关闭数 |
 | `p2p_disconnect_all` | `int p2p_disconnect_all(int64_t node)` | 断开全部会话（节点继续运行）；返回关闭数 |
+| `p2p_rotate_key` | `int p2p_rotate_key(int64_t node, char* buf, int cap)` | **在线换 KEY**：ID 不变、服务器连接不断；新 KEY 写入 buf 返回长度，缓冲不足返回负需求值 |
 | `p2p_poll_event` | `int p2p_poll_event(int64_t node, p2p_event* ev)` | 轮询事件；1=取到 0=无 |
 | `p2p_set_callbacks` | `int p2p_set_callbacks(node, msgCB, stateCB, progCB, doneCB)` | 回调模式（传 0 禁用对应回调） |
 | `p2p_get_stats` | `int p2p_get_stats(int64_t node, char* buf, int cap)` | 会话统计（JSON） |
@@ -444,7 +454,10 @@ UDP 打洞失败会自动尝试 TCP 直连回退；若 TCP 也被过滤则返回
 默认不落盘，进程退出即失效。需要固定身份时用 `DeviceKey` 确定性派生。
 
 **Q：如何主动断开某个会话？**
-`DisconnectPeer(peerID)` 关闭与该对端的全部会话（对端会收到 BYE 并触发其会话关闭回调）；`DisconnectAll()` 清空全部会话。两者只影响数据会话，节点保持在线。
+`DisconnectPeer(peerID)` 关闭与该对端的全部会话（对端会收到 BYE 并触发其会话关闭回调）；`DisconnectAll()` 清空全部会话。两者只影响数据会话，节点保持在线。**主动断开后框架不会对该对端发起自动重连**——重连协程在退避等待与每轮重试前都核对断开代数，检测到主动断开立即终止。
+
+**Q：如何在不重连服务器的情况下更换 KEY？**
+`RotateKey()`（DLL：`p2p_rotate_key`）在线轮换本机 KEY：ID 与设备密钥对不变、服务器连接不断、已建立的会话不受影响。原理是服务器按公钥幂等注册——同公钥重新注册即更新 KEY 记录。旧 KEY 立即失效（打洞验证按服务器最新记录比对），新 KEY 用于之后的连接。
 
 **Q：群发消息会阻塞吗？**
 `BroadcastMessage` 对每个活动会话调用 `SendMessage`（传输级可靠），无应用级等待；返回实际送达数。

@@ -340,14 +340,18 @@ func (n *Node) reconnectLoop() {
 func (n *Node) relogin() bool {
 	ts := uint64(n.sigc.NowUnix())
 	cands := localCands(n.localPort)
+	n.stMu.Lock()
+	curKey := n.st.Key
+	curSalt := n.st.Salt
+	n.stMu.Unlock()
 	// 先探活登录：服务器记得我们 → 静默成功，不刷任何事件
 	if _, _, err := n.sigc.Login(n.id.Load(), ts, secure.LoginSig(n.priv, n.id.Load(), ts), n.natType, cands); err == nil {
 		return false
 	}
 	// 登录失败：服务器可能重启过（设备表清空）→ 重新注册（同公钥幂等，deriveID 恢复原 ID）
-	salt, _ := hex.DecodeString(n.st.Salt)
-	proofHash := secure.KeyProofHash(n.st.Key, salt)
-	newID, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, n.st.Name, n.key, runtime.GOOS, runtime.GOARCH, "1")
+	salt, _ := hex.DecodeString(curSalt)
+	proofHash := secure.KeyProofHash(curKey, salt)
+	newID, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, n.st.Name, curKey, runtime.GOOS, runtime.GOARCH, "1")
 	if err != nil {
 		return false
 	}
@@ -372,6 +376,41 @@ func (n *Node) ID() uint32 { return n.id.Load() }
 
 // Key 返回本机 KEY（展示给可信用户）。
 func (n *Node) Key() string { return n.key }
+
+// RotateKey 在线更换本机 KEY（不断开服务器连接、ID 与密钥对不变）。
+// 原理：服务器按公钥幂等注册——同公钥重新注册会更新记录中的 KEY 哈希与 KEY，
+// ID 保持不变。换 KEY 后：新 KEY 立即用于新连接验证；已建立的会话不受影响
+// （会话加密与会话 ID 无关，不需要重建）；旧 KEY 立即失效（打洞验证按服务器
+// 最新记录比对）。钥匙轮换不影响心跳签名（那是 ed25519 设备私钥，与 KEY 无关）。
+// 返回新 KEY。
+func (n *Node) RotateKey() (string, error) {
+	n.stMu.Lock()
+	st := n.st
+	n.stMu.Unlock()
+	salt, err := hex.DecodeString(st.Salt)
+	if err != nil {
+		return "", fmt.Errorf("p2p: rotate key: bad salt: %w", err)
+	}
+	newKey := secure.GenerateKey(len(st.Key))
+	if len(newKey) == 0 {
+		return "", errors.New("p2p: rotate key: generate failed")
+	}
+	proofHash := secure.KeyProofHash(newKey, salt)
+	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, newKey, runtime.GOOS, runtime.GOARCH, "1")
+	if err != nil {
+		return "", fmt.Errorf("p2p: rotate key: re-register: %w", err)
+	}
+	if id != n.id.Load() {
+		return "", fmt.Errorf("p2p: rotate key: server returned unexpected id %d (want %d)", id, n.id.Load())
+	}
+	// 落定新 KEY：n.key 与 st.Key 同步更新（relogin/ExportIdentity 走 stMu 快照）
+	n.key = newKey
+	n.stMu.Lock()
+	n.st.Key = newKey
+	n.stMu.Unlock()
+	n.logf("KEY 已轮换（ID 不变），新 KEY: %s", newKey)
+	return newKey, nil
+}
 
 // NATType 返回检测到的 NAT 类型（wire.NATxxx）。
 func (n *Node) NATType() uint8 { return n.natType }
@@ -863,6 +902,12 @@ func (n *Node) watchLink(sess *session.Session, peerID uint32, key string) {
 		backoff = 2 * time.Second
 	}
 	for i := 1; i <= max; i++ {
+		// 退避等待与每轮重试前都核对代数：主动断开（DisconnectPeer/DisconnectAll）
+		// 后绝不能再发起重连——不只是"重连成功后关掉"，而是根本不发起。
+		if n.watchCancelled(gen, globalGen, peerID) {
+			n.logf("检测到主动断开，终止自动重连 -> 设备 %d", peerID)
+			return
+		}
 		select {
 		case <-time.After(backoff):
 		case <-n.closed:

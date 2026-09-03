@@ -457,6 +457,29 @@ func p2p_disconnect_all_impl(h C.longlong) C.int {
 	return C.int(n.node.DisconnectAll())
 }
 
+// p2p_rotate_key 在线更换本机 KEY（ID 不变、服务器连接不断）。新 KEY 写入 buf
+// （UTF-8），返回长度；缓冲不足返回负的需求值；失败返回 -1（错误见 p2p_last_error）。
+//
+//export p2p_rotate_key_impl
+func p2p_rotate_key_impl(h C.longlong, buf *C.char, cap0 C.int) C.int {
+	regMu.Lock()
+	n := nodes[int64(h)]
+	regMu.Unlock()
+	if n == nil {
+		return -1
+	}
+	newKey, err := n.node.RotateKey()
+	if err != nil {
+		return C.int(setErr(err))
+	}
+	if len(newKey)+1 > int(cap0) {
+		return -C.int(len(newKey) + 1)
+	}
+	C.memcpy(unsafe.Pointer(buf), unsafe.Pointer(unsafe.StringData(newKey)), C.size_t(len(newKey)))
+	*(*byte)(unsafe.Add(unsafe.Pointer(buf), len(newKey))) = 0
+	return C.int(len(newKey))
+}
+
 // p2p_node_stop 停止节点。返回前先清空回调注册并同步等待在途回调排空：
 // Close 之后 session.shutdown 的 go cb(err) 仍会异步触发——若宿主在
 // p2p_node_stop 返回后立即释放宿主侧对象，迟到的回调就是 use-after-free。

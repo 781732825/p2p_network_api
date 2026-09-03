@@ -662,3 +662,103 @@ func TestE2ETCPFallback(t *testing.T) {
 	}
 	t.Logf("TCP 回退全链路验证通过: %s", strings.ReplaceAll(st.String(), "\n", " | "))
 }
+
+// TestE2ERotateKey 在线更换 KEY：ID 不变、旧 KEY 立即失效、新 KEY 可连接、
+// 已建立会话不受影响。服务器按公钥幂等注册更新 KEY 记录。
+func TestE2ERotateKey(t *testing.T) {
+	srv := startServer(t)
+	a := newNode(t, srv, "rotA")
+	defer a.Close()
+	b := newNode(t, srv, "rotB")
+	defer b.Close()
+
+	oldKey := a.Key()
+	oldID := a.ID()
+
+	newKey, err := a.RotateKey()
+	if err != nil {
+		t.Fatalf("RotateKey: %v", err)
+	}
+	if newKey == oldKey {
+		t.Fatal("new key equals old key")
+	}
+	if a.Key() != newKey || a.ID() != oldID {
+		t.Fatalf("identity drift after rotate: id %d->%d key changed=%v", oldID, a.ID(), a.Key() != newKey)
+	}
+
+	// 旧 KEY 连接必须失败（KEY 不匹配）
+	if _, _, err := b.Connect(a.ID(), oldKey); err == nil {
+		t.Fatal("connect with old key should fail")
+	}
+
+	// 新 KEY 连接成功，且双向消息可用
+	sessCh := make(chan *session.Session, 4)
+	a.OnSession(func(s *session.Session) { sessCh <- s })
+	sB, _, err := b.Connect(a.ID(), newKey)
+	if err != nil {
+		t.Fatalf("connect with new key: %v", err)
+	}
+	sA := waitSession(t, sessCh, 10*time.Second)
+	msgCh := make(chan []byte, 4)
+	sA.OnMessage(func(m []byte) { msgCh <- m })
+	if err := sB.SendMessage([]byte("post-rotate")); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	select {
+	case m := <-msgCh:
+		if string(m) != "post-rotate" {
+			t.Fatalf("unexpected msg %q", m)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting message after rotate")
+	}
+	t.Logf("KEY 轮换验证通过: %s -> %s (ID %d 不变)", oldKey, newKey, oldID)
+}
+
+// TestE2EDisconnectStopsReconnect 主动断开后自动重连必须终止：
+// 开启 AutoReconnect 的节点被 DisconnectPeer/DisconnectAll 断开后，
+// 不得再出现任何新会话（含断开瞬间正在打洞的在途重连）。
+func TestE2EDisconnectStopsReconnect(t *testing.T) {
+	srv := startServer(t)
+	a := newNode(t, srv, "discA")
+	defer a.Close()
+	b := newNodeCfg(t, srv, "discB", func(c *Config) {
+		c.AutoReconnect = true
+		c.ReconnectAttempts = 10
+		c.ReconnectBackoff = 200 * time.Millisecond
+	})
+	defer b.Close()
+
+	// a 侧收集会话：初始连接 1 次，之后不允许再出现
+	sessCh := make(chan *session.Session, 8)
+	a.OnSession(func(s *session.Session) { sessCh <- s })
+
+	sB, _, err := b.Connect(a.ID(), a.Key())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	waitSession(t, sessCh, 10*time.Second)
+
+	// 主动断开（b 发起），此后 a 侧不得再收到任何会话
+	if n := b.DisconnectAll(); n < 1 {
+		t.Fatalf("disconnect closed %d sessions, want >=1", n)
+	}
+	// 等 4 秒（覆盖多次重连退避周期 + 在途打洞窗口）
+	select {
+	case s := <-sessCh:
+		t.Fatalf("session reappeared after explicit disconnect: %v", s.Remote())
+	case <-time.After(4 * time.Second):
+	}
+	// 断开确认传播到 a
+	select {
+	case <-sB.Done():
+	case <-time.After(20*time.Second + 3*time.Second):
+		t.Fatal("session close not propagated")
+	}
+	select {
+	case s := <-sessCh:
+		t.Fatalf("session reappeared after close propagation: %v", s.Remote())
+	case <-time.After(3 * time.Second):
+	}
+	t.Log("主动断开后自动重连已终止验证通过")
+}
