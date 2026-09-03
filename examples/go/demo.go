@@ -58,7 +58,7 @@ func main() {
 		node.Close()
 		return
 	}
-	fmt.Println("连接成功! 命令: sendfile <路径> / ack <文本> / broadcast / sessions / disconnect <ID> / disconnect-all / quit")
+	fmt.Println("连接成功! 命令: sendfile <路径> / ack <文本> / broadcast / sessions / disconnect <ID> / disconnect-all / rotatekey / quit")
 
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
@@ -91,11 +91,19 @@ func main() {
 				fmt.Printf("群发完成: %d 个会话\n", sent)
 			}
 		} else if strings.HasPrefix(line, "disconnect ") {
-			// 断开与指定对端的全部会话（含被连方向）
+			// 断开与指定对端的全部会话（含被连方向）；此后不会对该对端自动重连
 			fmt.Printf("已断开 %d 个会话\n", node.DisconnectPeer(parseID(strings.TrimSpace(line[11:]))))
 		} else if line == "disconnect-all" {
-			// 断开全部会话（节点继续运行，之后仍可被连入）
+			// 断开全部会话（节点继续运行，之后仍可被连入）；自动重连一并终止
 			fmt.Printf("已断开全部 %d 个会话\n", node.DisconnectAll())
+		} else if line == "rotatekey" {
+			// 在线更换本机 KEY：ID 不变、服务器连接不断、旧 KEY 立即失效
+			nk, err := node.RotateKey()
+			if err != nil {
+				fmt.Println("换 KEY 失败:", err)
+			} else {
+				fmt.Println("新 KEY:", nk, "（ID 不变，旧 KEY 已失效）")
+			}
 		} else if line == "sessions" {
 			for _, ps := range node.Sessions() {
 				fmt.Printf("  对端 %d（本端发起=%v）\n", ps.PeerID, ps.Initiate)

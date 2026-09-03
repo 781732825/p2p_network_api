@@ -32,6 +32,7 @@ class DllDemo
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern void p2p_close_session(long session);
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_close_peer(long node, string peerId);
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_disconnect_all(long node);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_rotate_key(long node, byte[] buf, int cap);
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_poll_event(long node, ref P2PEvent ev);
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_get_stats(long node, byte[] buf, int cap);
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_diagnose(long node, byte[] buf, int cap);
@@ -131,7 +132,7 @@ class DllDemo
             p2p_node_stop(node);
             return;
         }
-        Console.WriteLine("连接成功! 命令: 直接输入发消息 / sendfile <路径> / ack <文本> / bc <文本> / dc <对端ID> / dall / quit");
+        Console.WriteLine("连接成功! 命令: 直接输入发消息 / sendfile <路径> / ack <文本> / bc <文本> / dc <对端ID> / dall / rotatekey / quit");
 
         // 群发演示：向本节点全部活动会话统一发送
         var bcMsg = Encoding.UTF8.GetBytes("hello to all sessions");
@@ -200,6 +201,16 @@ class DllDemo
                 {
                     // 断开全部会话（节点保持在线，仍可连接/被连入）
                     Console.WriteLine("已断开全部 " + p2p_disconnect_all(node) + " 个会话");
+                }
+                else if (cmd == "rotatekey")
+                {
+                    // 在线更换本机 KEY：ID 不变、服务器连接不断、旧 KEY 立即失效
+                    var kb = new byte[64];
+                    int kn = p2p_rotate_key(node, kb, kb.Length);
+                    if (kn < 0) { kb = new byte[-kn]; kn = p2p_rotate_key(node, kb, kb.Length); }
+                    Console.WriteLine(kn > 0
+                        ? "新 KEY: " + Encoding.UTF8.GetString(kb, 0, kn) + "（ID 不变，旧 KEY 已失效）"
+                        : "换 KEY 失败");
                 }
                 else if (cmd == "stats")
                 {

@@ -125,6 +125,13 @@ defer sess.Close()
 sess.SendMessage([]byte("hello"))
 sess.SendMessageWithAck([]byte("cmd"), 3*time.Second)
 fid, err := sess.SendFile("D:\\video\\big.iso")  // 返回 (通道号, error)
+
+// 群发 / 主动断开 / 在线换 KEY
+sent, _ := node.BroadcastMessage([]byte("通告"))        // 群发给全部会话
+n := node.DisconnectPeer(841247632)                     // 断开指定对端全部会话（不再自动重连）
+n = node.DisconnectAll()                                // 断开全部会话（节点保持在线）
+for _, ps := range node.Sessions() { _ = ps }           // 枚举活动会话
+newKey, err := node.RotateKey()                         // 在线换 KEY：ID 不变、旧 KEY 立即失效
 ```
 
 ### 传输与字节序契约

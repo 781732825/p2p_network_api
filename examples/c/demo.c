@@ -114,6 +114,16 @@ int main(int argc, char **argv) {
     }
     printf("重连成功! 会话句柄 %lld\n", (long long)sess);
 
+    /* ── 6.6 在线换 KEY（ID 不变、服务器连接不断、旧 KEY 立即失效） ── */
+    char newkey[64] = {0};
+    int kn = p2p_rotate_key(node, newkey, sizeof(newkey));
+    if (kn > 0)
+        printf("KEY 已轮换: 新 KEY=%s（ID 不变）\n", newkey);
+    else if (kn < 0 && -kn <= (int)sizeof(newkey))
+        printf("KEY 缓冲不足，需要 %d 字节\n", -kn);
+    else
+        printf("换 KEY 失败\n");
+
     /* ── 7. 事件轮询主循环（消息/会话状态/文件进度/完成） ── */
     p2p_event ev;
     for (int i = 0; i < 1000; i++) {   /* 约 20 秒 */

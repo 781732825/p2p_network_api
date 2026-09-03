@@ -69,6 +69,16 @@ public:
         return p2p_close_peer(h_, peerId.c_str());
     }
     int disconnect_all() const { return p2p_disconnect_all(h_); }
+    /* 在线换 KEY：ID 不变、服务器连接不断、旧 KEY 立即失效。返回新 KEY，失败返回空。 */
+    std::string rotate_key() const {
+        std::vector<char> buf(64);
+        int n = p2p_rotate_key(h_, buf.data(), (int)buf.size());
+        if (n < 0) { /* 负值 = 所需大小，扩容重取一次 */
+            buf.resize(-n);
+            n = p2p_rotate_key(h_, buf.data(), (int)buf.size());
+        }
+        return n > 0 ? std::string(buf.data(), n) : std::string();
+    }
     void stats_json(std::string& out) const { json([&](char* b, int c) { return p2p_get_stats(h_, b, c); }, out); }
     void diagnose_json(std::string& out) const { json([&](char* b, int c) { return p2p_diagnose(h_, b, c); }, out); }
 
@@ -149,6 +159,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     printf("重连成功!\n");
+
+    /* 在线换 KEY 演示：ID 不变、服务器连接不断 */
+    std::string nk = node.rotate_key();
+    if (!nk.empty()) printf("KEY 已轮换: 新 KEY=%s（ID 不变）\n", nk.c_str());
+    else printf("换 KEY 失败\n");
 
     if (argc > 4) {
         int64_t fid = sess.send_file(argv[4]);

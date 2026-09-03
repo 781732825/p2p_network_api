@@ -96,6 +96,12 @@ func main() {
 	sess.SendMessageWithAck([]byte("cmd"), 3*time.Second)   // 应用级确认
 	sess.SendFile(`D:\video\big.iso`)                       // 大文件（异步）
 
+	// 群发 / 主动断开 / 在线换 KEY
+	sent, _ := node.BroadcastMessage([]byte("通告"))         // 群发给全部会话
+	node.DisconnectPeer(492817363)                          // 断开指定对端全部会话（不再自动重连）
+	node.DisconnectAll()                                    // 断开全部会话（节点保持在线）
+	newKey, err := node.RotateKey()                         // 在线换 KEY：ID 不变、旧 KEY 立即失效
+
 	time.Sleep(5 * time.Second)
 	sess.Close()
 	node.Close()
@@ -154,8 +160,9 @@ type Config struct {
 | `(*Node) ConnectSwarm(peerID uint32, groupKey string) (*session.Session, error)` | 群组内连接（群组密钥鉴权，免设备 KEY） |
 | `(*Node) OnSession(fn func(*session.Session))` | 新会话回调（主动 Connect 与被连入都会触发） |
 | `(*Node) BroadcastMessage(data []byte) (int, error)` | **群发**：向所有已建立会话发送消息，返回成功数 |
-| `(*Node) DisconnectPeer(peerID uint32) int` | **主动断开**与指定对端的全部会话（含被连方向），返回关闭数 |
-| `(*Node) DisconnectAll() int` | **主动断开**全部会话（节点继续运行），返回关闭数 |
+| `(*Node) DisconnectPeer(peerID uint32) int` | **主动断开**与指定对端的全部会话（含被连方向），返回关闭数；此后不对该对端自动重连 |
+| `(*Node) DisconnectAll() int` | **主动断开**全部会话（节点继续运行），返回关闭数；在途自动重连一并终止 |
+| `(*Node) RotateKey() (string, error)` | **在线换 KEY**：ID 不变、服务器连接不断、旧 KEY 立即失效，返回新 KEY |
 | `(*Node) Sessions() []PeerSession` | 枚举活动会话（对端 ID + 是否本端发起） |
 | `(*Node) SetSwarmGroupKeys(keys []string)` / `AppendSwarmGroupKey(key string)` | 设置/追加 swarm 群组密钥 |
 | `(*Node) SetUploadLimit(bps int64)` / `SetDownloadLimit(bps int64)` | 传输限速 |
@@ -435,6 +442,10 @@ GET /api/security  →  {"enabled":bool,"secure":bool,"replay":bool,"window_min"
 | `cancel <任务号>` | 取消下载 |
 | `sessions` / `use <序号>` | 会话列表 / 切换当前会话 |
 | `close` | 关闭当前会话 |
+| `disconnect <对端ID>` | **主动断开**与该对端的全部会话（不再自动重连） |
+| `disconnect-all` | **主动断开**全部会话（节点保持在线） |
+| `rotatekey` | **在线换 KEY**：ID 不变、旧 KEY 立即失效 |
+| `stats` / `diag` | 会话统计 / 网络诊断 |
 | `quit` | 退出 |
 
 启动参数：`-server host:port`、`-name`、`-keylen 4~8`、`-latency`、`-auto-reconnect`、

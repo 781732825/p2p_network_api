@@ -107,6 +107,7 @@ def load(dll_path=None):
     bind("p2p_close_session", [c.c_longlong], None)
     bind("p2p_close_peer", [c.c_longlong, c.c_char_p], c.c_int)
     bind("p2p_disconnect_all", [c.c_longlong], c.c_int)
+    bind("p2p_rotate_key", [c.c_longlong, c.c_char_p, c.c_int], c.c_int)
     bind("p2p_poll_event", [c.c_longlong, c.POINTER(P2PEvent)], c.c_int)
     bind("p2p_get_stats", [c.c_longlong, c.c_char_p, c.c_int], c.c_int)
     bind("p2p_diagnose", [c.c_longlong, c.c_char_p, c.c_int], c.c_int)
@@ -164,7 +165,7 @@ def main():
         print("连接失败:\n", last_error(dll))
         dll.p2p_node_stop(node)
         return
-    print("连接成功! 命令: sendfile <路径> / ack <文本> / bc <文本> / share <路径> / dc <对端ID> / dall")
+    print("连接成功! 命令: sendfile <路径> / ack <文本> / bc <文本> / share <路径> / dc <对端ID> / dall / rotatekey")
     print("             download <URL> <保存路径> / limit <B/s> / members / stats / diag / quit")
     print("(注: 主动连接的会话同样触发 SESSION_STATE 事件——事件轮询是唯一接线方式)")
 
@@ -242,11 +243,19 @@ def main():
                 print(buf.value.decode("utf-8", "replace") if n >= 0
                       else "查询失败: " + last_error(dll))
             elif line.startswith("dc "):
-                # 断开与指定对端的全部会话（含被连方向）
+                # 断开与指定对端的全部会话（含被连方向）；此后不会对该对端自动重连
                 print("已断开 %d 个会话" % dll.p2p_close_peer(node, line[3:].strip().encode()))
             elif line == "dall":
-                # 断开全部会话（节点继续运行）
+                # 断开全部会话（节点继续运行）；自动重连一并终止
                 print("已断开全部 %d 个会话" % dll.p2p_disconnect_all(node))
+            elif line == "rotatekey":
+                # 在线更换本机 KEY：ID 不变、服务器连接不断、旧 KEY 立即失效
+                buf = ctypes.create_string_buffer(64)
+                n = dll.p2p_rotate_key(node, buf, len(buf))
+                if n < 0:
+                    print("换 KEY 失败: " + last_error(dll))
+                else:
+                    print("新 KEY: %s（ID 不变，旧 KEY 已失效）" % buf.value.decode())
             elif line:
                 data = line.encode("utf-8")
                 dll.p2p_send(sess, data, len(data))

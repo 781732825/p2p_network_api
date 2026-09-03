@@ -59,6 +59,7 @@ public class Demo {
         void p2p_close_session(long session);
         int p2p_close_peer(long node, String peerId);
         int p2p_disconnect_all(long node);
+        int p2p_rotate_key(long node, byte[] buf, int cap);
         int p2p_poll_event(long node, P2PEvent ev);
         int p2p_get_stats(long node, byte[] buf, int cap);
         int p2p_diagnose(long node, byte[] buf, int cap);
@@ -116,7 +117,7 @@ public class Demo {
             p2p.p2p_node_stop(node);
             return;
         }
-        System.out.println("连接成功! 命令: 直接输入发消息 / sendfile <路径> / ack <文本> / bc <文本> / dc <对端ID> / dall / quit");
+        System.out.println("连接成功! 命令: 直接输入发消息 / sendfile <路径> / ack <文本> / bc <文本> / dc <对端ID> / dall / rotatekey / quit");
 
         // 群发演示
         byte[] bcMsg = "hello to all sessions".getBytes(StandardCharsets.UTF_8);
@@ -174,6 +175,17 @@ public class Demo {
                 } else if (line.equals("dall")) {
                     // 断开全部会话（节点保持在线，仍可连接/被连入）
                     System.out.println("已断开全部 " + p2p.p2p_disconnect_all(node) + " 个会话");
+                } else if (line.equals("rotatekey")) {
+                    // 在线更换本机 KEY：ID 不变、服务器连接不断、旧 KEY 立即失效
+                    byte[] kb = new byte[64];
+                    int kn = p2p.p2p_rotate_key(node, kb, kb.length);
+                    if (kn < 0) {
+                        kb = new byte[-kn];
+                        kn = p2p.p2p_rotate_key(node, kb, kb.length);
+                    }
+                    System.out.println(kn > 0
+                        ? "新 KEY: " + new String(kb, 0, kn, StandardCharsets.UTF_8) + "（ID 不变，旧 KEY 已失效）"
+                        : "换 KEY 失败");
                 } else if (line.equals("stats")) {
                     System.out.println(readJson(p2p, node, true));
                 } else if (line.equals("diag")) {
