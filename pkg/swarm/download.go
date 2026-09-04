@@ -238,6 +238,10 @@ func (s *peerScheduler) snapshot() []*peerHandle {
 	return append([]*peerHandle(nil), s.peers...)
 }
 
+// refreshPeers 向 tracker 查询最新提供者列表：新增 peer 拨号接入、已知 peer
+// 刷新位图；服务器已剔除的 peer（30 分钟无公告被清扫，典型为已离线节点）
+// 主动移出调度器并关闭会话，把"连不上→冷却→重试"的无效窗口缩短到一次
+// 刷新周期。查询失败时不做剔除（瞬时网络错误不得清空候选）。
 func (d *SwarmDownloader) refreshPeers(ctx context.Context, scheduler *peerScheduler, existing map[uint32]bool) {
 	if d.cfg.Tracker == nil || d.cfg.Dialer == nil {
 		return
@@ -253,10 +257,14 @@ func (d *SwarmDownloader) refreshPeers(ctx context.Context, scheduler *peerSched
 	if err != nil || state == nil {
 		return
 	}
+	seen := make(map[uint32]bool, len(state.Peers))
 	for _, info := range state.Peers {
+		seen[info.NodeID] = true
 		if info.NodeID == d.cfg.NodeID {
 			continue
 		}
+		// existing 同时是并发拨号的单飞标记：先标记后拨号，失败回退标记，
+		// 下次刷新（≥5s 后）可重试——瞬时打洞失败不应把 peer 永久排除出本任务
 		d.peerIDsMu.Lock()
 		known := existing[info.NodeID]
 		if !known {
@@ -269,7 +277,20 @@ func (d *SwarmDownloader) refreshPeers(ctx context.Context, scheduler *peerSched
 		}
 		if f, err := d.cfg.Dialer(info.NodeID, d.cfg.GroupKey); err == nil {
 			scheduler.add(&peerHandle{id: info.NodeID, info: info, fetcher: &lockedFetcher{f: f}})
+		} else {
+			d.peerIDsMu.Lock()
+			delete(existing, info.NodeID)
+			d.peerIDsMu.Unlock()
 		}
+	}
+	for _, h := range scheduler.snapshot() {
+		if seen[h.id] {
+			continue
+		}
+		scheduler.removeAndClose(h)
+		d.peerIDsMu.Lock()
+		delete(existing, h.id)
+		d.peerIDsMu.Unlock()
 	}
 }
 
@@ -282,6 +303,14 @@ func (s *peerScheduler) remove(p *peerHandle) {
 			return
 		}
 	}
+}
+
+// removeAndClose 移出调度器并关闭底层 fetcher（会话）：
+// 服务器已剔除的 peer 与坏块 peer 不再参与调度，会话随即释放，
+// 不能等任务收尾的 closeAll（可能数分钟后才发生）。
+func (s *peerScheduler) removeAndClose(p *peerHandle) {
+	s.remove(p)
+	p.fetcher.Close()
 }
 
 func (s *peerScheduler) closeAll() {
@@ -314,6 +343,12 @@ func (s *peerScheduler) waiting() bool {
 	return false
 }
 
+func (s *peerScheduler) empty() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.peers) == 0
+}
+
 func (s *peerScheduler) success(p *peerHandle) {
 	p.mu.Lock()
 	p.inflight = false
@@ -325,7 +360,17 @@ func (s *peerScheduler) success(p *peerHandle) {
 	p.mu.Unlock()
 }
 
-func (s *peerScheduler) failure(p *peerHandle, bad bool) {
+// evictAfterFailures 连续净失败剔除阈值（成功一次抵消一次失败）。
+// 每次块请求超时上限 15s：净失败达 3 意味着该 peer 已连续 ~45s 供不出
+// 一块（256KB/15s ≈ 17KB/s），对本任务不可用。被剔除的 peer 保留在
+// existing 集合中：本任务内 refreshPeers 不会再重拨（跨任务不受影响，
+// 慢速是暂时状态，不应永久污染后续任务）。
+const evictAfterFailures = 3
+
+// failure 记录一次失败并让 peer 进入短退避（瞬时网络失败不拉黑）。
+// 非 bad 失败的净失败达 evictAfterFailures 时剔除该 peer（移出调度器并
+// 关闭会话），返回是否发生了剔除；bad（坏块）路径由调用方显式移除。
+func (s *peerScheduler) failure(p *peerHandle, bad bool) (evicted bool) {
 	p.mu.Lock()
 	p.inflight = false
 	if bad {
@@ -337,11 +382,13 @@ func (s *peerScheduler) failure(p *peerHandle, bad bool) {
 	if bad {
 		d = 2 * time.Second
 	}
-	if p.failures > 4 {
-		d = 5 * time.Second
-	}
 	p.cooldown = time.Now().Add(d)
+	evicted = !bad && p.failures >= evictAfterFailures
 	p.mu.Unlock()
+	if evicted {
+		s.removeAndClose(p)
+	}
+	return evicted
 }
 
 // SwarmDownloader 多源下载编排器。
@@ -544,7 +591,7 @@ func (d *SwarmDownloader) Run() error {
 									data = nil
 									h.fetcher.ReportBad()
 									scheduler.failure(h, true)
-									scheduler.remove(h)
+									scheduler.removeAndClose(h)
 									continue
 								}
 							}
@@ -559,17 +606,25 @@ func (d *SwarmDownloader) Run() error {
 							lastPeerErr = fmt.Errorf("peer returned %d bytes, want %d", len(data), chunkSz)
 						}
 						data = nil
-						scheduler.failure(h, false)
-					}
-					if data == nil && scheduler.waiting() {
-						select {
-						case <-ctx.Done():
-							fail(ctx.Err())
-							return
-						case <-time.After(25 * time.Millisecond):
+						if scheduler.failure(h, false) {
+							// 剔除原因并入最终错误：全源失败时用户看到的是
+							// "节点已剔除"而非孤立的最后一次超时
+							lastPeerErr = fmt.Errorf("对端 %d 连续 %d 次失败，已剔除（最近错误: %v）",
+								h.id, evictAfterFailures, lastPeerErr)
 						}
 					}
 					if data == nil {
+						// 调度器已空（如慢速节点被剔除后）但 tracker 还能补充新源时，
+						// 等待下一轮刷新接入而不是立即判死；无 tracker 时不等待，
+						// 让 HTTP 兜底尽快接管。
+						if scheduler.waiting() || (d.cfg.Tracker != nil && d.cfg.Dialer != nil && scheduler.empty()) {
+							select {
+							case <-ctx.Done():
+								fail(ctx.Err())
+								return
+							case <-time.After(25 * time.Millisecond):
+							}
+						}
 						d.refreshPeers(ctx, scheduler, peerIDs)
 					}
 				}

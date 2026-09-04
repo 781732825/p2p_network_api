@@ -51,12 +51,14 @@ SHA256 可选——提供则内容锚定并整包校验，留空跟随服务器�
 
 ### 服务器 config.json 与 Web 管理台
 
-服务器首次运行自动在当前目录生成 `config.json`（默认内容节选，完整字段含 metrics_*、sig_*、memory_cleanup_* 等，见 `pkg/server/config.go`），修改后可在管理台"应用配置并重启"：
+服务器首次运行自动在当前目录生成 `config.json`（完整字段示例见根目录 [config.example.json](config.example.json)，或 `pkg/server/config.go`），修改后可在管理台"应用配置并重启"：
 
 ```json
 { "port": 9000, "tcp_observe": true, "ip2": "", "web_enabled": true,
-  "web_port": 9100, "admin_password": "admin123", "event_max": 1000 }
+  "web_port": 9100, "admin_password": "CHANGE_ME", "event_max": 1000 }
 ```
+
+> `admin_password` 支持明文（首次加载自动迁移为 SHA-256 哈希）；示例中的 `CHANGE_ME` 请替换为自己的密码。config.json 含密码哈希，已加入 .gitignore，不入库。
 
 浏览器打开 `http://服务器IP:9100`（Vue3 + Bootstrap 内嵌于二进制，离线可用）：设备列表（在线状态/NAT/地址）、
 历史事件（注册/上线/连接/管理操作）、swarm 文件共享与流量详情、配置编辑、设备下线/解封/删除、一键重启。
@@ -201,14 +203,14 @@ save := node.ExportIdentity()   // 当前身份 blob（含 ID/KEY/密钥对）�
 
 - **ID**：4~8 位纯数字。设备少时 4 位（如 `9243`）；4 位段占用达 80% 自动升 5 位，依次到 8 位，全程无需人工干预。
 - **KEY**：4~8 位字母数字（去除易混淆字符），新注册时长度由 `Config.KeyLength` 决定（库默认 8；CLI `-keylen` 默认 6）。
-- KEY 重置：重新注册即得新身份；服务器端同公钥重复注册沿用原 ID。
+- KEY 重置：重新注册即得新身份；服务器端同公钥重复注册沿用原 ID（协议 v2 起须携带 Ed25519 注册签名证明私钥持有权，框架自动完成）。
 
 ## 安全设计
 
 - KEY 只以 Argon2id 哈希形式存于服务器，连接验证为挑战-应答（服务器全程不见 KEY 明文）。
 - 打洞探测包用 KEY 派生密钥认证，伪造探测无效。
 - 会话数据 X25519 + AES-256-GCM 逐包加密认证，计数器防重放。
-- 心跳/登录均带 Ed25519 签名，防在线位置伪造。
+- 心跳/登录均带 Ed25519 签名，防在线位置伪造；注册载荷带 Ed25519 签名（协议 v2），同公钥重注册须证明私钥持有权，防冒用公钥覆盖 KEY 哈希（授权 DoS）。
 - 身份与状态全内存，无磁盘残留面；服务器仅 config.json（0600）。
 - 服务器对注册/登录/验证/挑战等信令按来源 IP 限流。
 
@@ -220,4 +222,4 @@ save := node.ExportIdentity()   // 当前身份 blob（含 ID/KEY/密钥对）�
 - **信令安全（可选，两个开关独立）**：config.json 的 `sig_secure`（防篡改：信令 HMAC 信封）与 `sig_replay`（防重放：时间窗 + nonce 去重，窗口 `sig_replay_min` 分钟）可单独开启或全部关闭。密钥全自动协商：开启任一开关自动生成 `api_secret`（管理台可查看/轮换），客户端启动时从 /api/security 自动获取密钥与服务器时间，密钥不符/包不合法/时间戳过期时由错误应答（`SEC:密钥|窗口|服务器时间`）自动下发并重试，本机时钟偏差也自动校正——对用户与开发者无感，无需调用任何设密钥接口（防篡改强度限于防盲改，防重放完全有效）。
 - **设备累计上传**：下载方向做种方上报贡献；同 IP 互传默认排除（`credit_same_ip: true` 可改为计入）；定期清零以天为单位可配置（`upload_reset_days`，0=不清零，N=每 N 天的 0 点清零），管理台设备页与游客群组页显示下次清零时间；旧字段 `upload_reset`（none/daily/weekly/monthly）加载时自动换算。便于按贡献发放奖励。
 - **客户端版本门槛**：`min_api_version`（低于则拒绝注册）+ `min_ver_msg`（拒绝时下发给最终用户的提示文本），管理台可配置。
-- Web 管理台静态资源（Vue/Bootstrap）已内嵌二进制，离线可用；管理密码明文存于 config.json（0600 权限），请及时修改。
+- Web 管理台静态资源（Vue/Bootstrap）已内嵌二进制，离线可用；管理密码以 SHA-256 哈希存于 config.json（0600 权限），请及时修改。

@@ -625,6 +625,11 @@ func (s *Server) apiGroup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"qz required"}`, 400)
 		return
 	}
+	// 群组名是有界短文本：限制长度与字符集，超长值直接拒绝而非参与全表扫描
+	if len(g) > 128 {
+		http.Error(w, `{"error":"qz too long"}`, 400)
+		return
+	}
 	page, size := atoiDefault(r.URL.Query().Get("page"), 1), atoiDefault(r.URL.Query().Get("size"), 100)
 	if page < 1 {
 		page = 1
@@ -782,7 +787,6 @@ func nextResetText(days int) string {
 	return ""
 }
 
-// apiSwarmDelete 删除一个 swarm 登记
 // apiSwarmDelete 删除一个 swarm 登记（管理操作：清理垃圾/被污染清单）。
 func (s *Server) apiSwarmDelete(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -792,7 +796,10 @@ func (s *Server) apiSwarmDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"bad request"}`, 400)
 		return
 	}
-	s.swarmRegistry.remove(req.FileKey)
+	if !s.swarmRegistry.remove(req.FileKey) {
+		http.Error(w, `{"error":"not found"}`, 404)
+		return
+	}
 	s.addEvent(Event{
 		Kind: "manage", Text: fmt.Sprintf("删除 swarm 登记 %s", req.FileKey[:min(16, len(req.FileKey))]),
 		Status: "completed", Result: "swarm_deleted", Group: "",

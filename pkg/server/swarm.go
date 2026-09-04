@@ -231,10 +231,15 @@ func (r *swarmRegistry) getPeers(fileKey string) (swarmFile, bool) {
 }
 
 // remove 删除一个 swarm 登记（管理操作：清理垃圾/被污染清单）。
-func (r *swarmRegistry) remove(fileKey string) {
+// 返回是否确有删除：不存在的 key 不产生"已删除"事件。
+func (r *swarmRegistry) remove(fileKey string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if _, ok := r.files[fileKey]; !ok {
+		return false
+	}
 	delete(r.files, fileKey)
+	return true
 }
 
 // clear 清空全部 swarm 登记。

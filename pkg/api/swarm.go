@@ -285,6 +285,12 @@ func (n *Node) reannounceAll() {
 	keys := append([]string(nil), n.swarmKeys...)
 	n.swarmMu.Unlock()
 	for _, sh := range shares {
+		// Close 后停止申报：tracker HTTP 请求有时限但无需在节点已停止后继续发出
+		select {
+		case <-n.closed:
+			return
+		default:
+		}
 		n.registerShare(sh.Manifest, sh.Path, sh.Group)
 	}
 	// 群组归属重新申报（presence 随服务器重启清零）

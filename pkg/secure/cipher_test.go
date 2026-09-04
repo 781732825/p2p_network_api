@@ -60,3 +60,33 @@ func TestCipherReplayWindow(t *testing.T) {
 		t.Fatal("水位跳跃后窗口内重放应被拒绝")
 	}
 }
+
+// TestRegisterSig 注册载荷签名：合法签名通过；任一安全字段被篡改
+// （keyHash/name/keyPlain）后签名失配——覆盖授权 DoS 的攻击面。
+func TestRegisterSig(t *testing.T) {
+	pub, priv := GenerateSigningKeypair()
+	salt := RandomBytes(16)
+	keyHash := KeyProofHash("key-one", salt)
+
+	sig := RegisterSig(priv, pub, salt, keyHash, "dev", "")
+	if !VerifyRegisterSig(pub, salt, keyHash, "dev", "", sig) {
+		t.Fatal("valid signature should verify")
+	}
+
+	// 篡改 keyHash（冒用公钥换 KEY）
+	if VerifyRegisterSig(pub, salt, KeyProofHash("attacker", salt), "dev", "", sig) {
+		t.Fatal("tampered keyHash must fail")
+	}
+	// 篡改 keyPlain / name
+	if VerifyRegisterSig(pub, salt, keyHash, "dev", "attacker-key", sig) {
+		t.Fatal("tampered keyPlain must fail")
+	}
+	if VerifyRegisterSig(pub, salt, keyHash, "renamed", "", sig) {
+		t.Fatal("tampered name must fail")
+	}
+	// 其他公钥验签
+	otherPub, _ := GenerateSigningKeypair()
+	if VerifyRegisterSig(otherPub, salt, keyHash, "dev", "", sig) {
+		t.Fatal("signature must not verify under a different pub")
+	}
+}

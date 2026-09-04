@@ -261,6 +261,11 @@ func (s *Session) readFile(ch uint16) {
 	rf := &fileRecv{id: ch}
 	conn := s.lookupConn(ch)
 	if conn == nil {
+		// 与 ensureFileReader 的 readers[ch]=true 配对：通道已消失时
+		// 不清理会让 busy 标记残留，后续该通道的读协程永远不会再启动
+		s.fmu.Lock()
+		delete(s.readers, ch)
+		s.fmu.Unlock()
 		return
 	}
 	fail := func(msg string) {

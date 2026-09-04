@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -30,9 +32,10 @@ func TestSwarmP2PDownload(t *testing.T) {
 	sumHex := hex.EncodeToString(sum[:])
 
 	// HTTP 源：默认不可达（断言纯 P2P），按需启用
-	httpDown := true
+	var httpDown atomic.Bool
+	httpDown.Store(true)
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if httpDown {
+		if httpDown.Load() {
 			w.WriteHeader(404)
 			return
 		}
@@ -80,17 +83,24 @@ func TestSwarmP2PDownload(t *testing.T) {
 	// ── 用例 1：提供 SHA256 → P2P 加速（HTTP 源不可达，全部块必须来自 P2P）
 	out1 := filepath.Join(dir, "out1.bin")
 	task := &DownloadTask{URL: srcURL, GroupKey: "grp1", SHA256: aKey, OutputPath: out1}
+	// 进度回调由多个下载 worker 并发触发：读取需持锁（race 安全）
+	var progMu sync.Mutex
 	var lastProg DownloadProgress
 	task.OnProgress = func(p DownloadProgress) {
+		progMu.Lock()
 		lastProg = p
+		progMu.Unlock()
 		t.Logf("进度: %d/%d 块 P2P=%d HTTP=%d", p.ChunkDone, p.ChunkTotal, p.P2PChunks, p.HTTPChunks)
 	}
 	if err := b.DownloadFile(task); err != nil {
 		t.Fatalf("P2P 下载: %v", err)
 	}
-	t.Logf("最终: P2P=%d HTTP=%d", lastProg.P2PChunks, lastProg.HTTPChunks)
-	if lastProg.P2PChunks == 0 || lastProg.HTTPChunks != 0 {
-		t.Fatalf("应全 P2P: P2P=%d HTTP=%d", lastProg.P2PChunks, lastProg.HTTPChunks)
+	progMu.Lock()
+	gotP2P, gotHTTP := lastProg.P2PChunks, lastProg.HTTPChunks
+	progMu.Unlock()
+	t.Logf("最终: P2P=%d HTTP=%d", gotP2P, gotHTTP)
+	if gotP2P == 0 || gotHTTP != 0 {
+		t.Fatalf("应全 P2P: P2P=%d HTTP=%d", gotP2P, gotHTTP)
 	}
 	mustContent(t, out1, data)
 	// 分块哈希对照（诊断）
@@ -110,7 +120,7 @@ func TestSwarmP2PDownload(t *testing.T) {
 		t.Fatal("下载后未自动做种")
 	}
 	// ── 用例 2：不提供 SHA256 → 纯 HTTP 下载，完成后自动登记
-	httpDown = false
+	httpDown.Store(false)
 	out2 := filepath.Join(dir, "out2.bin")
 	task2 := &DownloadTask{URL: srcURL, GroupKey: "grp1", OutputPath: out2}
 	if err := b.DownloadFile(task2); err != nil {

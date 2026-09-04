@@ -13,6 +13,15 @@ p2pnode.exe
 dist/
 bin/
 
+# Runtime config (contains password hash; copy from config.example.json)
+config.json
+
+# Local test data / scratch
+dlA/
+dlB/
+files/
+tmptest/
+
 # Build artifacts
 *.tmp
 *.tmp-*.exe

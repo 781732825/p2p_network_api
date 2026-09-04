@@ -203,6 +203,7 @@ type Config struct {
 	ConfigPath  string         // config.json 路径
 	WebDisabled bool           // 测试用：禁用 Web 管理台
 	Ready       func(port int) // 就绪回调（报告实际主端口）
+	Instance    func(*Server)  // 实例回调（每次创建/重启后报告实例引用，可用于优雅停止）
 	Logf        func(string, ...any)
 }
 
@@ -257,6 +258,9 @@ func Run(cfg Config) error {
 			lifetime: lifetime,
 		}
 		s.fcPtr.Store(fc)
+		if cfg.Instance != nil {
+			cfg.Instance(s)
+		}
 		if created {
 			s.addEvent(Event{
 				Kind: "system", Text: "首次运行，已创建默认配置",
@@ -657,7 +661,7 @@ func idDigits(id uint32) int {
 func checkAPIVersionVer(ver, minVer uint32, msg string) string {
 	if ver < minVer {
 		if msg == "" {
-			msg = "版本号过低，请升级版本。升级地址：http://www.baidu.com"
+			msg = "版本号过低，请升级到最新版本。"
 		}
 		return msg
 	}
@@ -783,6 +787,10 @@ func (s *Server) handle(b []byte, addr *net.UDPAddr, from *net.UDPConn) {
 		key := string(nonce)
 		s.connectAuthMu.Lock()
 		auth := s.connectAuth[key]
+		// 过期授权不再接受确认（与 ConnectReport 路径的 expire 检查一致）
+		if auth != nil && time.Now().After(auth.expire) {
+			auth = nil
+		}
 		s.connectAuthMu.Unlock()
 		if auth == nil || auth.targetAddr == "" || addr.String() != auth.targetAddr {
 			return
@@ -867,12 +875,21 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 		arch = r.Str()
 		version = r.Str()
 	}
-	if r.Err() != nil || len(pub) != 32 || len(salt) != 16 || len(keyHash) != 32 {
+	// 尾部可选 Ed25519 签名（API v2）：存在即校验，同公钥重注册强制要求
+	regSig := []byte(nil)
+	if r.Err() == nil && r.Remaining() > 0 {
+		regSig = r.Raw(64)
+	}
+	if r.Err() != nil || r.Remaining() != 0 || len(pub) != 32 || len(salt) != 16 || len(keyHash) != 32 {
 		s.respond(from, sf, wire.SigRegisterRsp, errPayload("bad register payload"), addr)
 		return
 	}
 	if errMsg := checkAPIVersionVer(apiVer, s.conf().MinAPIVer, s.conf().MinVerMsg); errMsg != "" {
 		s.respond(from, sf, wire.SigRegisterRsp, errPayload(errMsg), addr)
+		return
+	}
+	if len(regSig) > 0 && !secure.VerifyRegisterSig(pub, salt, keyHash, name, keyPlain, regSig) {
+		s.respond(from, sf, wire.SigRegisterRsp, errPayload("bad register signature"), addr)
 		return
 	}
 	s.mu.Lock()
@@ -895,6 +912,15 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 	// 同公钥重复注册：复用原 ID
 	var id uint32
 	if existing != nil {
+		// 重注册必须证明私钥持有权：注册包被捕获后冒用公钥即可覆盖
+		// KeyHash（长期阻断该设备的 KEY 连接验证）。旧客户端无签名——
+		// 明确拒绝并提示升级；在线维持不受影响（登录/心跳走签名验证）。
+		if len(regSig) != 64 {
+			s.mu.Unlock()
+			s.logf("重注册缺少签名: ID=%d 来自 %s", existing.rec.ID, addr)
+			s.respond(from, sf, wire.SigRegisterRsp, errPayload("re-register requires valid signature (upgrade client)"), addr)
+			return
+		}
 		// 幂等重注册（同公钥）：只刷新记录，不发“注册”事件——
 		// 客户端每 60s 探活重注册，逐次发事件会刷屏
 		id = existing.rec.ID

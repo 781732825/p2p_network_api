@@ -113,13 +113,12 @@ func (n *Node) ConnectSwarm(peerID uint32, groupKey string) (*session.Session, e
 	return sess, nil
 }
 
-// swarmPeerManager 管理 swarm 连接与坏 peer 拉黑。
+// swarmPeerManager 管理 swarm 连接；坏 peer 拉黑状态在 Node 上跨任务共享。
 type swarmPeerManager struct {
 	mu        sync.Mutex
 	node      *Node
 	groupKey  string
 	sessions  map[uint32]*session.Session // nodeID → session
-	blacklist map[uint32]int              // nodeID → 坏块次数
 	dialLocks map[uint32]*sync.Mutex      // per-peer 拨号互斥（并发 EnsureSession 单飞）
 
 	tracker           *swarm.TrackerClient // 非空时向 tracker 公告本端服务上传量
@@ -132,7 +131,16 @@ type swarmPeerManager struct {
 	creditOutstanding map[string]creditBatch
 }
 
-const maxBlacklistFails = 3
+// swarmBadEntry 一个 peer 的坏块记录（Node 级，跨下载任务共享）。
+type swarmBadEntry struct {
+	fails   int       // 累计坏块次数（成功供块即清零）
+	lastBad time.Time // 最近一次坏块时间（TTL 解禁的基准）
+}
+
+const (
+	maxBlacklistFails = 3                // 坏块满 3 次即拒绝再连
+	swarmBlacklistTTL = 10 * time.Minute // 无新坏块 10 分钟自动解禁（对端可能已修复/重启）
+)
 
 type creditBatch struct {
 	seederID  uint32
@@ -145,7 +153,6 @@ func newSwarmPeerManager(n *Node, groupKey string) *swarmPeerManager {
 		node:              n,
 		groupKey:          groupKey,
 		sessions:          make(map[uint32]*session.Session),
-		blacklist:         make(map[uint32]int),
 		dialLocks:         make(map[uint32]*sync.Mutex),
 		creditPending:     make(map[uint32]uint64),
 		creditPrefix:      fmt.Sprintf("%d-%d", n.id.Load(), time.Now().UnixNano()),
@@ -163,25 +170,20 @@ func (m *swarmPeerManager) peerDialLock(nodeID uint32) *sync.Mutex {
 	return m.dialLocks[nodeID]
 }
 
-// IsBlacklisted 检查 peer 是否被拉黑。
+// IsBlacklisted 检查 peer 是否被拉黑（Node 级共享：上一个任务拉黑的坏 peer
+// 在本任务中同样被拒绝，直至 TTL 过期或其成功供块）。
 func (m *swarmPeerManager) IsBlacklisted(nodeID uint32) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.blacklist[nodeID] >= maxBlacklistFails
+	return m.node.swarmPeerBlacklisted(nodeID)
 }
 
-// Blacklist 拉黑 peer（仅供坏块回调使用：哈希不符=对端确实提供了坏数据）。
+// Blacklist 记录一次坏块（仅供坏块回调使用：哈希不符=对端确实提供了坏数据）。
 func (m *swarmPeerManager) Blacklist(nodeID uint32) {
-	m.mu.Lock()
-	m.blacklist[nodeID]++
-	m.mu.Unlock()
+	m.node.swarmReportBadPeer(nodeID)
 }
 
 // MarkGood 成功供块后重置坏块计数（瞬时错误不累积，弱网/暂时离线不误杀）。
 func (m *swarmPeerManager) MarkGood(nodeID uint32) {
-	m.mu.Lock()
-	delete(m.blacklist, nodeID)
-	m.mu.Unlock()
+	m.node.swarmReportGoodPeer(nodeID)
 }
 
 // EnsureSession 确保与指定 peer 的 swarm 会话已建立（并发调用单飞）。
@@ -314,4 +316,32 @@ func (n *Node) SetSwarmGroupKeys(keys []string) {
 	for _, k := range keys {
 		n.announcePresence(k)
 	}
+}
+
+// swarmReportBadPeer 记录一个节点的坏块事件（哈希校验不符）。
+// 状态挂在 Node 上跨下载任务共享：恶意/损坏的做种方在后续任务中继续被回避，
+// 直至 10 分钟无新坏块自动解禁（对端可能已重启或修复）。
+func (n *Node) swarmReportBadPeer(id uint32) {
+	n.swarmBadMu.Lock()
+	e := n.swarmBad[id]
+	e.fails++
+	e.lastBad = time.Now()
+	n.swarmBad[id] = e
+	n.swarmBadMu.Unlock()
+}
+
+// swarmPeerBlacklisted 检查节点是否处于拉黑状态（满 maxBlacklistFails 次
+// 且未过期）。
+func (n *Node) swarmPeerBlacklisted(id uint32) bool {
+	n.swarmBadMu.Lock()
+	defer n.swarmBadMu.Unlock()
+	e, ok := n.swarmBad[id]
+	return ok && e.fails >= maxBlacklistFails && time.Since(e.lastBad) < swarmBlacklistTTL
+}
+
+// swarmReportGoodPeer 成功供块后清除该节点的坏块记录。
+func (n *Node) swarmReportGoodPeer(id uint32) {
+	n.swarmBadMu.Lock()
+	delete(n.swarmBad, id)
+	n.swarmBadMu.Unlock()
 }

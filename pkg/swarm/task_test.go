@@ -3,6 +3,7 @@ package swarm
 import (
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -21,19 +22,23 @@ func TestDownloadTaskLifecycle(t *testing.T) {
 		t.Fatal("state not set")
 	}
 	// running 非终态：不得触发 OnComplete（曾因误触发产生虚假"完成"）
-	fired := 0
-	tk.OnComplete = func(error) { fired++ }
+	// 回调在独立 goroutine 触发：计数用原子变量，等待用轮询而非裸 sleep（race 安全）
+	var fired atomic.Int32
+	tk.OnComplete = func(error) { fired.Add(1) }
 	tk.setState("running", nil)
-	if fired != 0 {
+	if fired.Load() != 0 {
 		t.Fatal("OnComplete fired on non-terminal state")
 	}
 	tk.setState("error", errCancelled)
-	time.Sleep(50 * time.Millisecond) // OnComplete 为异步触发
-	if fired != 1 || tk.Err() != errCancelled {
+	deadline := time.Now().Add(2 * time.Second)
+	for fired.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if fired.Load() != 1 || tk.Err() != errCancelled {
 		t.Fatal("terminal OnComplete not fired")
 	}
 	tk.Cancel() // 已结束，不应重复触发
-	if fired != 1 {
+	if fired.Load() != 1 {
 		t.Fatal("OnComplete fired twice")
 	}
 }

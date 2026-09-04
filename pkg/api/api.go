@@ -108,6 +108,10 @@ type Node struct {
 	swarmKeys  []string
 	swarmMu    sync.Mutex
 	swarmFiles map[string]*swarmShare
+	// swarm 坏 peer 拉黑（跨下载任务共享）：哈希不符 = 对端确实提供了坏数据，
+	// 与单个任务的瞬时网络失败不同，应在本节点后续任务中继续回避
+	swarmBadMu sync.Mutex
+	swarmBad   map[uint32]swarmBadEntry // nodeID → 坏块记录
 	sessCount  atomic.Int32
 	limits     *swarm.Limits // 节点级限速：同进程多 Node 互不影响
 	limitsMu   sync.Mutex
@@ -159,7 +163,7 @@ func StartNode(cfg Config) (*Node, error) {
 	if cfg.MTU <= 0 {
 		cfg.MTU = 1200
 	}
-	n := &Node{cfg: cfg, hub: session.NewHSHub(), punchers: make(map[*natdisco.Puncher]bool), punchReqs: make(map[string]struct{}), tcpStops: make(map[chan struct{}]*sync.Once), sessSet: make(map[*session.Session]struct{}), swarmFiles: make(map[string]*swarmShare), dlTasks: make(map[*swarm.DownloadTask]struct{}), closed: make(chan struct{}), logf: cfg.Logf}
+	n := &Node{cfg: cfg, hub: session.NewHSHub(), punchers: make(map[*natdisco.Puncher]bool), punchReqs: make(map[string]struct{}), tcpStops: make(map[chan struct{}]*sync.Once), sessSet: make(map[*session.Session]struct{}), swarmFiles: make(map[string]*swarmShare), swarmBad: make(map[uint32]swarmBadEntry), dlTasks: make(map[*swarm.DownloadTask]struct{}), closed: make(chan struct{}), logf: cfg.Logf}
 	n.watchPeerGen = make(map[uint32]uint64)
 
 	serverAddr, err := net.ResolveUDPAddr("udp", cfg.Server)
@@ -239,7 +243,8 @@ func StartNode(cfg Config) (*Node, error) {
 	n.refreshSecurity()
 
 	// 注册（同公钥重复注册幂等沿用原 ID；服务器重启后重新注册即恢复身份）
-	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, st.Key, runtime.GOOS, runtime.GOARCH, "1")
+	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, st.Key, runtime.GOOS, runtime.GOARCH, "1",
+		secure.RegisterSig(n.priv, n.pub, salt, proofHash, st.Name, st.Key))
 	if err != nil {
 		n.ep.Close()
 		return nil, fmt.Errorf("p2p: register: %w", err)
@@ -321,15 +326,20 @@ func (n *Node) refreshSecurity() {
 
 // reconnectLoop 周期性向服务器重新注册/登录（同公钥重复注册幂等沿用原 ID；
 // 服务器重启过则获得新 ID），并在身份恢复后重新申报共享文件。
+// 另每 10 分钟无条件重申报一次：tracker 对 30 分钟无公告的 swarm peer 清除出
+// 提供者列表，而做种方仅在实际供块时才触发公告——无人下载的闲置做种方若不
+// 主动续期，30 分钟后将从新下载方的候选列表中消失。
 func (n *Node) reconnectLoop() {
 	t := time.NewTicker(60 * time.Second)
 	defer t.Stop()
+	tick := 0
 	for {
 		select {
 		case <-n.closed:
 			return
 		case <-t.C:
-			if n.relogin() {
+			tick++
+			if n.relogin() || tick%10 == 0 {
 				n.reannounceAll()
 			}
 		}
@@ -351,7 +361,8 @@ func (n *Node) relogin() bool {
 	// 登录失败：服务器可能重启过（设备表清空）→ 重新注册（同公钥幂等，deriveID 恢复原 ID）
 	salt, _ := hex.DecodeString(curSalt)
 	proofHash := secure.KeyProofHash(curKey, salt)
-	newID, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, n.st.Name, curKey, runtime.GOOS, runtime.GOARCH, "1")
+	newID, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, n.st.Name, curKey, runtime.GOOS, runtime.GOARCH, "1",
+		secure.RegisterSig(n.priv, n.pub, salt, proofHash, n.st.Name, curKey))
 	if err != nil {
 		return false
 	}
@@ -401,7 +412,8 @@ func (n *Node) RotateKey() (string, error) {
 		return "", errors.New("p2p: rotate key: generate failed")
 	}
 	proofHash := secure.KeyProofHash(newKey, salt)
-	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, newKey, runtime.GOOS, runtime.GOARCH, "1")
+	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, newKey, runtime.GOOS, runtime.GOARCH, "1",
+		secure.RegisterSig(n.priv, n.pub, salt, proofHash, st.Name, newKey))
 	if err != nil {
 		return "", fmt.Errorf("p2p: rotate key: re-register: %w", err)
 	}

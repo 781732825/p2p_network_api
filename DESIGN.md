@@ -196,8 +196,10 @@ L4  应用 API  ：SendMessage / SendFile / 事件回调
 ### 5.1 Go 原生 API（高层门面，单一 Node 模型）
 
 ```go
+import "p2p/pkg/api"
+
 // 启动节点：自动注册/登录服务器，拿到一次性 ID/KEY（全内存，不落盘），完成 NAT 检测
-node, err := p2p.StartNode(&p2p.Config{
+node, err := api.StartNode(api.Config{
     Server:      "signal.example.com:9000", // 自部署的信令服务器
     DownloadDir: "downloads",
 })
@@ -205,14 +207,14 @@ fmt.Println("本机ID:", node.ID(), "KEY:", node.Key())
 fmt.Println("本机NAT:", node.NATType()) // 全锥形/地址受限锥形/端口受限锥形/对称NAT...
 
 // 每个新会话触发（主动 Connect 与被连入都会调用）；KEY 验证通过自动接受
-node.OnSession(func(s *p2p.Session) {
+node.OnSession(func(s *session.Session) {
     s.OnMessage(func(msg []byte) {
         s.SendMessage([]byte("echo: " + string(msg)))
     })
 })
 
 // 发起方向：输入对方 ID+KEY，自动验证+打洞+握手
-sess, report, err := node.Connect("492817363", "8f2k1m9x")
+sess, report, err := node.Connect(492817363, "8f2k1m9x")
 if err != nil && report != nil {
     fmt.Println(report.String()) // 详细打洞失败经过与原因
 }
@@ -220,7 +222,7 @@ if err != nil && report != nil {
 sess.SendMessage([]byte("hello"))                      // 传输级可靠
 sess.SendMessageWithAck([]byte("cmd"), 3*time.Second)  // 应用级确认
 sess.SendFile("D:\\video\\big.iso")                    // 大文件，异步
-sess.OnFileProgress(func(p p2p.FileProgress) { ... })
+sess.OnFileProgress(func(p session.FileProgress) { ... })
 sess.Close()
 ```
 
@@ -266,21 +268,28 @@ p2p/
 ├── DESIGN.md               本文档
 ├── cmd/
 │   ├── p2pserver/          信令服务器（可自部署，含 TCP 观测端口；不做中继）
-│   └── p2pnode/            测试 CLI：-mode device|controller，
-│                           支持 -loss 5% -delay 50ms 弱网注入
+│   └── p2pnode/            测试 CLI：交互式会话/文件/下载命令，
+│                           支持 -loss-in/-loss-out/-delay 弱网注入
 ├── pkg/
-│   ├── signaling/          信令协议(自定义紧凑二进制)、服务器逻辑
+│   ├── api/                高层门面 API（§5.1）：Node/Connect/文件/swarm 编排
+│   ├── signaling/          信令协议(自定义紧凑二进制)、客户端信令
+│   ├── server/             信令服务器实现 + Web 管理台 + swarm tracker
 │   ├── natdisco/           STUN精简实现、NAT探测、候选收集、打洞状态机
+│   ├── tcpunch/            TCP 直连回退打洞（Listen/Dial 候选尝试）
 │   ├── rudp/               可靠传输层：seq/ack/重传/窗口/拥塞（重点单测）
 │   ├── secure/             X25519、AES-GCM、KEY派生、HMAC握手
-│   ├── session/            会话、握手、心跳、多通道复用
-│   ├── msg/                消息分帧/分片重组
-│   ├── filex/              文件传输、断点续传、哈希校验、进度
-│   └── api/                高层门面 API（§5.1）
+│   ├── session/            会话、握手、心跳、多通道复用、文件传输
+│   ├── swarm/              P2P 群组下载：清单、分块调度、HTTP 兜底
+│   ├── endpoint/           统一端点抽象：UDP/TCP 流式传输适配
+│   ├── wire/               二进制读写原语（Buf/Rd、字段编解码）
+│   └── lossy/              弱网模拟（丢包/延迟注入，测试用）
 ├── cgo/                    Windows/Linux 动态库导出层 (build tag: cgo)
-├── mobile/                 gomobile 绑定 (android)
-└── examples/               C/C++、C#(P/Invoke)、Python(ctypes) 调 DLL 示例
+├── scripts/                构建/冒烟测试/ABI 检查脚本
+├── 易语言示例/              易语言调用示例源码
+└── examples/               C/C++、C#(P/Invoke)、Java(JNA)、Python(ctypes)、Go 调用示例
 ```
+
+（Android/gomobile 绑定为后续规划方向，尚未落地。）
 
 依赖策略：**核心零第三方依赖**（STUN/加密/序列化全部用标准库 + x/crypto 自实现精简版），gomobile 除外。理由：DLL/移动端体积与审计可控，协议自研本就要完全掌控字节格式。
 
@@ -290,13 +299,13 @@ p2p/
 
 承载：全部 v1 信令消息使用 UDP（注册、登录、心跳、NAT 检测、连接协调）；P2P 会话优先使用 UDP 打洞，失败后按候选地址尝试 TCP 直连回退。TCP 回退不是中继。TCP 流端点在每个会话包体前使用 2 字节大端长度前缀，包体内部仍遵循本协议的字段字节序。
 
-- **注册/上线/连接协调**：全部使用 UDP 信令；注册载荷包含公钥、salt、KEY 哈希、设备名、API 版本及可选运行环境元数据。
+- **注册/上线/连接协调**：全部使用 UDP 信令；注册载荷包含公钥、salt、KEY 哈希、设备名、API 版本、可选运行环境元数据及尾部注册签名（Ed25519，API v2 起同公钥重注册强制校验——防冒用公钥覆盖 KEY 哈希导致授权 DoS）。
 - **连接数据承载**：P2P 会话先尝试 UDP 打洞，失败后尝试 TCP 直连。TCP 不是服务器中继；服务器只提供 TCP 观测端口以帮助生成 TCP 候选地址。
 - **字节序**：信令、UDP 会话体、RUDP/控制帧和地址字段的多字节整数使用 LE；TCP 流的 2 字节包体长度前缀使用 BE；HS3/HS4 加密确认明文内的历史兼容 `sessID` 使用 BE。
 
 | 消息 | 方向 | 内容 |
 |---|---|---|
-| REGISTER | D→S (UDP) | 客户端公钥、KEY 哈希、设备名和 API 版本 → 返回 ID |
+| REGISTER | D→S (UDP) | 客户端公钥、KEY 哈希、设备名、API 版本和注册签名（重注册时证明私钥持有权） → 返回 ID |
 | LOGIN | D→S (UDP) | ID、签名（证明持有私钥）→ 标记在线，返回观测到的公网映射 |
 | PING/ONLINE | D→S (UDP) | 心跳 |
 | CONNECT | C→S (UDP) | ID + KEY 证明 → 校验 |

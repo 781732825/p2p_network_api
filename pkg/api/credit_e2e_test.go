@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,9 +47,9 @@ func TestSwarmCreditUpdatesDeviceUpload(t *testing.T) {
 	}
 	sum := sha256.Sum256(data)
 	sumHex := hex.EncodeToString(sum[:])
-	httpDown := false
+	var httpDown atomic.Bool
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if httpDown {
+		if httpDown.Load() {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -82,16 +83,25 @@ func TestSwarmCreditUpdatesDeviceUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer leech.Close()
-	httpDown = true
+	httpDown.Store(true)
 	out := filepath.Join(t.TempDir(), "out.bin")
 	task := &DownloadTask{URL: source.URL + "/credit.bin", GroupKey: "credit-group", SHA256: sumHex, OutputPath: out}
+	// 进度回调由多个下载 worker 并发触发：读取需持锁（race 安全）
+	var progMu sync.Mutex
 	var progress DownloadProgress
-	task.OnProgress = func(p DownloadProgress) { progress = p }
+	task.OnProgress = func(p DownloadProgress) {
+		progMu.Lock()
+		progress = p
+		progMu.Unlock()
+	}
 	if err := leech.DownloadFile(task); err != nil {
 		t.Fatalf("P2P download: %v", err)
 	}
-	if progress.P2PChunks == 0 || progress.HTTPChunks != 0 {
-		t.Fatalf("expected all P2P chunks, got p2p=%d http=%d", progress.P2PChunks, progress.HTTPChunks)
+	progMu.Lock()
+	gotP2P, gotHTTP := progress.P2PChunks, progress.HTTPChunks
+	progMu.Unlock()
+	if gotP2P == 0 || gotHTTP != 0 {
+		t.Fatalf("expected all P2P chunks, got p2p=%d http=%d", gotP2P, gotHTTP)
 	}
 
 	var group struct {

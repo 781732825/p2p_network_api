@@ -22,6 +22,16 @@ PASS=0; FAIL=0
 ok()  { echo "  ✓ $1"; PASS=$((PASS+1)); }
 bad() { echo "  ✗ $1"; FAIL=$((FAIL+1)); }
 
+# wait_log <file> <pattern> [tries] [interval_s]：轮询等待日志出现关键字（默认 30×0.5s）
+wait_log() {
+    local file=$1 pat=$2 tries=${3:-30} ivl=${4:-0.5} i
+    for i in $(seq 1 "$tries"); do
+        grep -q "$pat" "$file" 2>/dev/null && return 0
+        sleep "$ivl"
+    done
+    grep -q "$pat" "$file" 2>/dev/null
+}
+
 SRV_PID=""; HTTP_PID=""; A_PID=""; B_PID=""
 cleanup() {
     for p in "$B_PID" "$A_PID" "$HTTP_PID" "$SRV_PID"; do
@@ -74,7 +84,10 @@ if ! command -v "$PYTHON" >/dev/null 2>&1; then
     exit 1
 fi
 (cd "$WORK" && "$PYTHON" -m http.server "$HTTP_PORT" --bind 127.0.0.1) > "$WORK/http.log" 2>&1 & HTTP_PID=$!
-sleep 1
+for i in $(seq 1 20); do
+    curl -s -o /dev/null "http://127.0.0.1:$HTTP_PORT/src.bin" && break
+    sleep 0.25
+done
 curl -s -o /dev/null "http://127.0.0.1:$HTTP_PORT/src.bin" && ok "HTTP 源就绪" || { bad "HTTP 源未就绪"; exit 1; }
 
 echo "── 2. 启动信令服务器（UDP :$UDP_PORT，tracker :$WEB_PORT）"
@@ -94,12 +107,11 @@ echo "── 3. 节点 A 上线并共享文件（群组 grp1）"
 DATA_GO=$(cygpath -m "$DATA" 2>/dev/null || printf '%s' "$DATA")
 {
     printf 'share %s http://127.0.0.1:%s/src.bin grp1\n' "$DATA_GO" "$HTTP_PORT"
-	    sleep 55
-	    echo "quit"
+    sleep 55
+    echo "quit"
 } | "$NODE_BIN" -server "127.0.0.1:$UDP_PORT" -tracker "http://127.0.0.1:$WEB_PORT" -name smokeA -dl "$DL_DIR_A" > "$A_LOG" 2>&1 &
 A_PID=$!
-sleep 3
-grep -q "已共享" "$A_LOG" && ok "A 共享成功" || bad "A 共享失败（见 $A_LOG）"
+wait_log "$A_LOG" "已共享" 30 && ok "A 共享成功" || bad "A 共享失败（见 $A_LOG）"
 
 # 取 A 的身份（消息测试需要）
 A_ID=""; A_KEY=""
@@ -112,24 +124,31 @@ done
 [ -n "$A_ID" ] && [ -n "$A_KEY" ] && ok "A 身份取得（ID=$A_ID KEY=$A_KEY）" || bad "A 身份未取得"
 
 echo "── 4. 节点 B 上线：消息互发 + P2P 下载（SHA256 内容锚定）"
-B_IN="$WORK/b.in"
 {
     echo "connect $A_ID $A_KEY"
-    # connect 需要等待异步打洞/握手完成；立即 send 会被 CLI 拒绝为“无当前会话”
-    sleep 18
+    # 自适应等待会话建立（上限 25s）：立即 send 会被 CLI 拒绝为"无当前会话"
+    for i in $(seq 1 50); do
+        grep -q "建立成功" "$B_LOG" 2>/dev/null && break
+        sleep 0.5
+    done
     echo "send hello-smoke-message"
     printf 'download http://127.0.0.1:%s/src.bin grp1 %s\n' "$HTTP_PORT" "$EXPECT_SHA"
-    sleep 40
+    # 下载为异步任务，保持进程存活的上限；实际由外层轮询检测完成/失败后提前结束
+    sleep 150
     echo "quit"
 } | "$NODE_BIN" -server "127.0.0.1:$UDP_PORT" -tracker "http://127.0.0.1:$WEB_PORT" -name smokeB -dl "$DL_DIR_B" > "$B_LOG" 2>&1 &
 B_PID=$!
 
 echo "── 5. 等待下载完成并校验内容"
 DONE=0
-for i in $(seq 1 60); do
+# 上限 120s（慢网络容忍）；失败日志（下载失败/启动失败）即刻退出，不再空等
+for i in $(seq 1 240); do
     if grep -q "完成（已自动做种" "$B_LOG" 2>/dev/null; then DONE=1; break; fi
+    if grep -qE "下载失败|启动失败|失败: " "$B_LOG" 2>/dev/null; then break; fi
+    if ! kill -0 "$B_PID" 2>/dev/null; then break; fi
     sleep 0.5
 done
+kill "$B_PID" 2>/dev/null   # 下载已定局，提前结束 B，无需等 stdin 上限
 wait "$B_PID" 2>/dev/null
 sleep 1
 

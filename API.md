@@ -240,6 +240,11 @@ fmt.Println("新 KEY:", newKey)   // 旧 KEY 立即失效，之后连接用新 K
 
 对应 DLL 导出：`p2p_rotate_key(node, buf, cap)`（新 KEY 写入 buf，返回长度，缓冲不足返回负需求值）。
 
+> **注册签名（协议 v2，自动携带，无需调用方介入）**：注册载荷尾部附带 Ed25519 签名
+> （`secure.RegisterSig`，覆盖 pub/salt/keyHash/name/keyPlain）。**同公钥重注册时服务器强制校验签名**，
+> 防止注册包被捕获后冒用公钥覆盖 KeyHash 长期阻断该设备的 KEY 连接验证（授权 DoS）。
+> 旧客户端（协议 v1）重注册会被拒绝并提示升级；首次注册不受影响。
+
 ### 2.7 swarm P2P 加速下载/做种
 
 ```go
@@ -253,8 +258,14 @@ err := node.DownloadFile(task)
 
 // 下载完成的文件自动成为做种源；第二个节点下载同一 URL 时自动 P2P 拉块。
 // 手动做种：
-err = node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/ubuntu.iso")
+err := node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/ubuntu.iso")
 ```
+
+对端管理（下载任务自动完成，无需调用方介入）：
+
+- **慢速节点剔除**：某 peer 净失败（成功一次抵消一次失败）连续达 3 次仍供不出一块时，将其移出本任务调度并关闭会话；仅影响当前任务，不污染后续任务。
+- **离线节点**：服务器 30 分钟无公告即清扫；客户端刷新（5s 节流）时同步剔除已清扫节点。全部源被剔除后，有 tracker 时任务等待新源接入（而非立即失败），无源且无 HTTP 兜底时报错退出。
+- **坏块拉黑**：返回哈希不符数据的 peer 进入节点级黑名单（跨任务共享，10 分钟 TTL 自动解禁）。
 
 ---
 
@@ -278,7 +289,7 @@ err = node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/u
 | `p2p_connect` | `int64_t p2p_connect(int64_t node, const char* peerId, const char* key)` | 连接（同步阻塞 ≤15s+10s：UDP 打洞 + TCP 回退）；`<0` 失败 |
 | `p2p_send` | `int p2p_send(int64_t session, const char* data, int len)` | 传输级可靠消息 |
 | `p2p_send_with_ack` | `int p2p_send_with_ack(int64_t session, const char* data, int len, int timeout_ms)` | 应用级确认 |
-| `p2p_broadcast_message` | `int p2p_broadcast_message(int64_t node, const char* data, int len)` | **群发**给全部会话；返回成功数（任一会话失败返回 -1；Go 层 (sent, err) 可区分部分成功） |
+| `p2p_broadcast_message` | `int p2p_broadcast_message(int64_t node, const char* data, int len)` | **群发**给全部会话；返回成功数，任一会话失败或句柄无效返回 -1（部分成功数不透出；Go 层 `(sent, err)` 可区分） |
 | `p2p_send_file` | `int64_t p2p_send_file(int64_t session, const char* path)` | 大文件（异步）；返回文件 ID |
 | `p2p_download_file` | `int64_t p2p_download_file(node, url, groupKey, outputPath)` | P2P 加速下载（异步）；返回任务句柄 |
 | `p2p_download_file_sha` | `int64_t p2p_download_file_sha(node, url, groupKey, outputPath, sha256Hex)` | 同上 + SHA256 锚定 |
@@ -290,7 +301,7 @@ err = node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/u
 | `p2p_group_members` | `int p2p_group_members(node, group, page, size, buf, cap)` | 群组成员（JSON） |
 | `p2p_set_download_workers` | `void p2p_set_download_workers(int workers)` | 下载并发块数 |
 | `p2p_close_session` | `void p2p_close_session(int64_t session)` | 关闭会话 |
-| `p2p_close_peer` | `int p2p_close_peer(int64_t node, const char* peerId)` | 断开与对端全部会话（含被连方向）；返回关闭数 |
+| `p2p_close_peer` | `int p2p_close_peer(int64_t node, const char* peerId)` | 断开与对端全部会话（含被连方向）；返回关闭数，句柄无效或对端 ID 非法返回 -1 |
 | `p2p_disconnect_all` | `int p2p_disconnect_all(int64_t node)` | 断开全部会话（节点继续运行）；返回关闭数 |
 | `p2p_rotate_key` | `int p2p_rotate_key(int64_t node, char* buf, int cap)` | **在线换 KEY**：ID 不变、服务器连接不断；新 KEY 写入 buf 返回长度，缓冲不足返回负需求值 |
 | `p2p_poll_event` | `int p2p_poll_event(int64_t node, p2p_event* ev)` | 轮询事件；1=取到 0=无 |
@@ -338,7 +349,7 @@ p2p_set_callbacks(node, msgCB, stateCB, progCB, doneCB); // 传 0 表示不启�
 - 字符串统一 **UTF-8**。
 - 事件 `text` / `data` 指针仅在**下一次同节点 `p2p_poll_event` 前有效**。
 - 回调在 SDK 内部协程触发，**禁止在回调中长时间阻塞**（耗时操作请另开线程/线程池）。
-- DLL 内部维护 `int64 句柄 → Go 对象` 映射，C 侧永远只持句柄，杜绝悬垂指针。
+- DLL 内部维护 `int64_t 句柄 → Go 对象` 映射，C 侧永远只持句柄，杜绝悬垂指针。
 
 ### 3.5 ABI 校验
 
@@ -468,7 +479,7 @@ UDP 打洞失败会自动尝试 TCP 直连回退；若 TCP 也被过滤则返回
 `DisconnectPeer(peerID)` 关闭与该对端的全部会话（对端会收到 BYE 并触发其会话关闭回调）；`DisconnectAll()` 清空全部会话。两者只影响数据会话，节点保持在线。**主动断开后框架不会对该对端发起自动重连**——重连协程在退避等待与每轮重试前都核对断开代数，检测到主动断开立即终止。
 
 **Q：如何在不重连服务器的情况下更换 KEY？**
-`RotateKey()`（DLL：`p2p_rotate_key`）在线轮换本机 KEY：ID 与设备密钥对不变、服务器连接不断、已建立的会话不受影响。原理是服务器按公钥幂等注册——同公钥重新注册即更新 KEY 记录。旧 KEY 立即失效（打洞验证按服务器最新记录比对），新 KEY 用于之后的连接。
+`RotateKey()`（DLL：`p2p_rotate_key`）在线轮换本机 KEY：ID 与设备密钥对不变、服务器连接不断、已建立的会话不受影响。原理是服务器按公钥幂等注册——同公钥重新注册即更新 KEY 记录（协议 v2 起重注册必须携带 Ed25519 注册签名证明私钥持有权，防冒用公钥覆盖 KeyHash）。旧 KEY 立即失效（打洞验证按服务器最新记录比对），新 KEY 用于之后的连接。
 
 **Q：群发消息会阻塞吗？**
 `BroadcastMessage` 对每个活动会话调用 `SendMessage`（传输级可靠），无应用级等待；返回实际送达数。

@@ -58,7 +58,7 @@ func defaultConfig() *FileConfig {
 		MetricsMax:           1440,
 		SwarmGroupKeys:       nil,
 		MinAPIVer:            1,
-		MinVerMsg:            "版本号过低，请升级版本。升级地址：http://www.baidu.com",
+		MinVerMsg:            "版本号过低，请升级到最新版本。",
 		UploadReset:          "daily",
 		UploadResetDays:      0, // 由 upload_reset 迁移：daily → 1
 		SigReplayMin:         1440,
