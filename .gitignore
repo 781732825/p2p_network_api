@@ -57,3 +57,6 @@ hostB.c
 易语言示例/*.txt
 __pycache__/
 *.pyc
+
+# 易语言 IDE 备份文件
+*.bak
