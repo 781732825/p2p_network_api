@@ -42,15 +42,22 @@ jobs:
           go test -race -count=1 ./pkg/... 2>&1 | tee ci-test.log
           exit ${PIPESTATUS[0]}
 
-      - name: 失败日志回传（诊断用，自动提交到 ci-debug 分支）
+      - name: 构建（服务端/节点，多平台抽查）
+        id: buildchk
+        run: |
+          GOOS=linux GOARCH=amd64 go build ./cmd/p2pserver ./cmd/p2pnode
+          GOOS=windows GOARCH=amd64 go build ./cmd/p2pserver ./cmd/p2pnode
+
+      - name: 失败日志回传（诊断用，job 末尾覆盖全部步骤，提交到 ci-debug 分支）
         if: failure()
         env:
           OUT_GOFMT: ${{ steps.gofmt.outcome }}
           OUT_VET: ${{ steps.vet.outcome }}
           OUT_TEST: ${{ steps.unittest.outcome }}
+          OUT_BUILD: ${{ steps.buildchk.outcome }}
         run: |
           {
-            echo "步骤结果: gofmt=$OUT_GOFMT vet=$OUT_VET unittest=$OUT_TEST"
+            echo "步骤结果: gofmt=$OUT_GOFMT vet=$OUT_VET unittest=$OUT_TEST build=$OUT_BUILD"
             go version
             git log --oneline -3
             ss -tan 2>/dev/null | head -40
@@ -61,11 +68,6 @@ jobs:
           git add -f ci-test.log 2>/dev/null || true
           git commit -m "ci: 自动回传失败诊断日志 [skip ci]"
           git push --force origin "HEAD:refs/heads/ci-debug" && echo "回传成功" || echo "PUSH-FAILED（见上方 git 输出）"
-
-      - name: 构建（服务端/节点，多平台抽查）
-        run: |
-          GOOS=linux GOARCH=amd64 go build ./cmd/p2pserver ./cmd/p2pnode
-          GOOS=windows GOARCH=amd64 go build ./cmd/p2pserver ./cmd/p2pnode
 
   # 全平台全架构二进制矩阵（p2pserver / p2pnode，CGO=0 无需 C 工具链）
   build:
