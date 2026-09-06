@@ -23,6 +23,7 @@ jobs:
           go-version: '1.23'
 
       - name: 代码格式检查（gofmt）
+        id: gofmt
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
@@ -32,21 +33,34 @@ jobs:
           fi
 
       - name: 静态检查（go vet）
+        id: vet
         run: go vet ./...
 
       - name: 单元测试（-race）
+        id: unittest
         run: |
           go test -race -count=1 ./pkg/... 2>&1 | tee ci-test.log
           exit ${PIPESTATUS[0]}
 
-      - name: 失败日志回传（诊断用，自动提交）
+      - name: 失败日志回传（诊断用，自动提交到 ci-debug 分支）
         if: failure()
+        env:
+          OUT_GOFMT: ${{ steps.gofmt.outcome }}
+          OUT_VET: ${{ steps.vet.outcome }}
+          OUT_TEST: ${{ steps.unittest.outcome }}
         run: |
+          {
+            echo "步骤结果: gofmt=$OUT_GOFMT vet=$OUT_VET unittest=$OUT_TEST"
+            go version
+            git log --oneline -3
+            ss -tan 2>/dev/null | head -40
+          } > ci-context.txt 2>&1
           git config user.name "ci-debug-bot"
           git config user.email "ci-debug-bot@users.noreply.github.com"
-          git add ci-test.log
+          git add -f ci-context.txt
+          git add -f ci-test.log 2>/dev/null || true
           git commit -m "ci: 自动回传失败诊断日志 [skip ci]"
-          git push
+          git push --force origin "HEAD:refs/heads/ci-debug" && echo "回传成功" || echo "PUSH-FAILED（见上方 git 输出）"
 
       - name: 构建（服务端/节点，多平台抽查）
         run: |
