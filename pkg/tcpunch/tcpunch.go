@@ -8,6 +8,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -58,6 +61,64 @@ func reuseAddr(network, address string, c syscall.RawConn) error {
 }
 
 // Listen 应答方：在本地打洞端口监听，接受发起方的第一条拨入连接。
+// tcpStateNames 内核 socket 状态 hex → 可读名（诊断快照用）。
+var tcpStateNames = map[string]string{
+	"01": "ESTAB", "02": "SYN_SENT", "03": "SYN_RECV", "04": "FIN_WAIT1",
+	"05": "FIN_WAIT2", "06": "TIME_WAIT", "07": "CLOSE", "08": "CLOSE_WAIT",
+	"09": "LAST_ACK", "0A": "LISTEN", "0B": "CLOSING",
+}
+
+// dumpPortHolders 诊断用：从 /proc/net/tcp{,6} 抓取本地端口占用者快照
+// （state/对端/inode），用于定位 listen EADDRINUSE 的真正占用 socket。
+// 仅 Linux 有数据源，其他平台返回空串。
+func dumpPortHolders(port int) string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	var b strings.Builder
+	for _, f := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		for i, ln := range strings.Split(string(data), "\n") {
+			if i == 0 {
+				continue // 表头
+			}
+			fields := strings.Fields(ln)
+			if len(fields) < 10 {
+				continue
+			}
+			lp, ok := parseHexPort(fields[1])
+			if !ok || lp != port {
+				continue
+			}
+			st := fields[3]
+			name := tcpStateNames[st]
+			if name == "" {
+				name = "0x" + st
+			}
+			fmt.Fprintf(&b, " [%s local=%s remote=%s %s inode=%s]", f[strings.LastIndex(f, "/")+1:], fields[1], fields[2], name, fields[9])
+		}
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return " 端口占用快照:{" + b.String() + "}"
+}
+
+func parseHexPort(field string) (int, bool) {
+	i := strings.IndexByte(field, ':')
+	if i < 0 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(field[i+1:], 16, 32)
+	if err != nil {
+		return 0, false
+	}
+	return int(v), true
+}
+
 func Listen(localPort int, timeout time.Duration, stop <-chan struct{}, logf func(string, ...any)) (net.Conn, *Report) {
 	rep := &Report{Start: time.Now()}
 	defer func() { rep.End = time.Now() }()
@@ -74,13 +135,13 @@ func Listen(localPort int, timeout time.Duration, stop <-chan struct{}, logf fun
 		}
 		select {
 		case <-stopChan(stop):
-			rep.Outcome = fmt.Sprintf("本地 TCP 监听失败: %v", err)
+			rep.Outcome = fmt.Sprintf("本地 TCP 监听失败: %v%s", err, dumpPortHolders(localPort))
 			return nil, rep
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
 	if err != nil {
-		rep.Outcome = fmt.Sprintf("本地 TCP 监听失败: %v", err)
+		rep.Outcome = fmt.Sprintf("本地 TCP 监听失败: %v%s", err, dumpPortHolders(localPort))
 		return nil, rep
 	}
 	defer ln.Close()

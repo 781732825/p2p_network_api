@@ -13,6 +13,8 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # 失败时回传诊断日志到仓库
     steps:
       - uses: actions/checkout@v4
 
@@ -33,7 +35,18 @@ jobs:
         run: go vet ./...
 
       - name: 单元测试（-race）
-        run: go test -race -count=1 ./pkg/...
+        run: |
+          go test -race -count=1 ./pkg/... 2>&1 | tee ci-test.log
+          exit ${PIPESTATUS[0]}
+
+      - name: 失败日志回传（诊断用，自动提交）
+        if: failure()
+        run: |
+          git config user.name "ci-debug-bot"
+          git config user.email "ci-debug-bot@users.noreply.github.com"
+          git add ci-test.log
+          git commit -m "ci: 自动回传失败诊断日志 [skip ci]"
+          git push
 
       - name: 构建（服务端/节点，多平台抽查）
         run: |
