@@ -63,7 +63,22 @@ func Listen(localPort int, timeout time.Duration, stop <-chan struct{}, logf fun
 	defer func() { rep.End = time.Now() }()
 
 	lc := net.ListenConfig{Control: reuseAddr}
-	ln, err := lc.Listen(nil, "tcp", fmt.Sprintf(":%d", localPort))
+	// EADDRINUSE 短暂重试（共 ~2s）：同号端口的 TIME_WAIT/残留 socket 通常
+	// 数秒内释放；正常情况下 tcpObserve 已保证本端口无 TIME_WAIT，此处兜底。
+	var ln net.Listener
+	var err error
+	for i := 0; i < 10; i++ {
+		ln, err = lc.Listen(nil, "tcp", fmt.Sprintf(":%d", localPort))
+		if err == nil {
+			break
+		}
+		select {
+		case <-stopChan(stop):
+			rep.Outcome = fmt.Sprintf("本地 TCP 监听失败: %v", err)
+			return nil, rep
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 	if err != nil {
 		rep.Outcome = fmt.Sprintf("本地 TCP 监听失败: %v", err)
 		return nil, rep

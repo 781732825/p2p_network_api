@@ -794,10 +794,20 @@ func (n *Node) tcpObserve(serverAddr *net.UDPAddr) {
 	if err != nil {
 		return
 	}
-	defer conn.Close()
 	var buf [4]byte
 	binary.LittleEndian.PutUint32(buf[:], n.id.Load())
-	conn.Write(buf[:])
+	if _, err := conn.Write(buf[:]); err != nil {
+		conn.Close()
+		return
+	}
+	// 等服务器（读后即关）先发 FIN，本端被动关闭——本机不留 TIME_WAIT。
+	// 否则本端主动 Close 会让本地端口（= UDP 端口）进入长达 60s 的
+	// TIME_WAIT，期间 TCP 回退监听同号端口必然 EADDRINUSE（Linux 下
+	// SO_REUSEADDR 越不过对端无 REUSEADDR 的 TIME_WAIT socket；Windows
+	// 的 SO_REUSEADDR 语义宽松，因此该问题只在 Linux/CI 上暴露）。
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	conn.Read(make([]byte, 16)) // 读到 EOF 即服务器已关闭；超时也直接走 Close
+	conn.Close()
 }
 
 func (n *Node) addPuncher(p *natdisco.Puncher) bool {
