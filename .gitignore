@@ -3,8 +3,8 @@
 *.dll
 *.so
 *.dylib
-p2pserver
-p2pnode
+/p2pserver
+/p2pnode
 p2pserver.exe
 p2pnode.exe
 *.test
