@@ -13,7 +13,6 @@
   "swarm_group_keys": null,
   "min_api_version": 1,
   "min_ver_msg": "",
-  "upload_reset": "daily",
   "upload_reset_days": 1,
   "credit_same_ip": false,
   "sig_secure": false,

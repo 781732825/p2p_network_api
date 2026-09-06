@@ -11,8 +11,7 @@ import (
 )
 
 // APIVersion 客户端 API 协议版本号：注册时上报，服务器校验 >=MinAPIVer。
-// v2：注册载荷尾部新增可选 Ed25519 签名（同公钥重注册强制携带）。
-const APIVersion uint32 = 2
+const APIVersion uint32 = 1
 
 // ErrAuth 安全信封校验失败。
 var ErrAuth = errors.New("p2p wire: security envelope mismatch")

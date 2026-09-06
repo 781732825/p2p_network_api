@@ -27,7 +27,6 @@ type FileConfig struct {
 	SwarmGroupKeys       []string `json:"swarm_group_keys"`       // swarm 群组密钥白名单（留空 = 开放模式，鉴权由客户端完成）
 	MinAPIVer            uint32   `json:"min_api_version"`        // 客户端最低 API 协议版本（低于则拒绝注册）
 	MinVerMsg            string   `json:"min_ver_msg"`            // 低版本拒绝时返回的错误信息
-	UploadReset          string   `json:"upload_reset"`           // 旧版累计上传重置周期：none/daily/weekly/monthly（由 upload_reset_days 取代，保存时自动同步）
 	UploadResetDays      int      `json:"upload_reset_days"`      // 累计上传清零周期（天）：0 = 不清零，N = 每 N 天的 0 点清零（不足一天按次日 0 点）
 	CreditSameIP         bool     `json:"credit_same_ip"`         // 同 IP 互传是否计入累计上传（默认排除）
 	SigSecure            bool     `json:"sig_secure"`             // 信令防篡改（HMAC 信封）
@@ -36,10 +35,6 @@ type FileConfig struct {
 	APISecret            string   `json:"api_secret"`             // 信令 HMAC 密钥（留空时开启安全开关自动生成；客户端自动获取，无需手工配置）
 	MemoryCleanupEnabled bool     `json:"memory_cleanup_enabled"` // 定时清理内存开关
 	MemoryCleanupHours   int      `json:"memory_cleanup_hours"`   // 自动清理间隔（小时，1~720，默认 24）
-
-	// uploadResetDaysExplicit 配置文件中显式写了 upload_reset_days（临时加载标记，
-	// 不序列化）：显式设置 0=不清零时，旧字段 upload_reset 不再参与换算覆盖。
-	uploadResetDaysExplicit bool
 }
 
 // defaultConfig 默认配置。
@@ -59,8 +54,7 @@ func defaultConfig() *FileConfig {
 		SwarmGroupKeys:       nil,
 		MinAPIVer:            1,
 		MinVerMsg:            "版本号过低，请升级到最新版本。",
-		UploadReset:          "daily",
-		UploadResetDays:      0, // 由 upload_reset 迁移：daily → 1
+		UploadResetDays:      1,
 		SigReplayMin:         1440,
 		MemoryCleanupEnabled: false,
 		MemoryCleanupHours:   24,
@@ -71,23 +65,11 @@ func defaultConfig() *FileConfig {
 func (fc *FileConfig) SecurityOn() bool { return fc.SigSecure || fc.SigReplay }
 
 // EffectiveResetDays 生效的累计上传清零天数（0 = 不清零）。
-// 兼容旧版 upload_reset 字段：新字段缺省时按旧值换算。
 func (fc *FileConfig) EffectiveResetDays() int {
-	if fc.UploadResetDays > 0 {
-		if fc.UploadResetDays > 3650 {
-			return 3650
-		}
-		return fc.UploadResetDays
+	if fc.UploadResetDays > 3650 {
+		return 3650
 	}
-	switch fc.UploadReset {
-	case "daily":
-		return 1
-	case "weekly":
-		return 7
-	case "monthly":
-		return 30
-	}
-	return 0
+	return fc.UploadResetDays
 }
 
 // genAPISecret 生成随机信令密钥（32 位 hex）。
@@ -141,37 +123,11 @@ func LoadConfigFile(path string) (*FileConfig, bool, error) {
 		if err := json.Unmarshal(data, fc); err != nil {
 			return nil, false, fmt.Errorf("parse %s: %w", path, err)
 		}
-		// 兼容迁移：旧版 sig_secure 同时代表防篡改+防重放。配置里未显式写 sig_replay
-		// 时继承 sig_secure，避免升级后防重放被静默关闭。
-		var raw map[string]json.RawMessage
-		if json.Unmarshal(data, &raw) == nil {
-			if _, ok := raw["sig_replay"]; !ok && fc.SigSecure {
-				fc.SigReplay = true
-			}
-			// 同理：显式写了 upload_reset_days 的新配置不受旧字段 upload_reset 换算影响
-			//（否则手工设置 0=不清零会被残留的 "daily" 每次启动改回 1 天）
-			fc.uploadResetDaysExplicit = false
-			if _, ok := raw["upload_reset_days"]; ok {
-				fc.uploadResetDaysExplicit = true
-			}
-		}
 	}
 	migrated := false
 	if fc.AdminPassword != "" && !isPasswordHash(fc.AdminPassword) {
 		fc.AdminPassword = HashPassword(fc.AdminPassword)
 		migrated = true
-	}
-	if fc.UploadResetDays == 0 && !fc.uploadResetDaysExplicit {
-		// 新配置（默认 upload_reset=daily → 1 天）与旧配置文件均按 upload_reset 换算；
-		// 管理台保存时写入 upload_reset=days/none，带 upload_reset_days 的配置不会走到这里
-		switch fc.UploadReset {
-		case "daily":
-			fc.UploadResetDays = 1
-		case "weekly":
-			fc.UploadResetDays = 7
-		case "monthly":
-			fc.UploadResetDays = 30
-		}
 	}
 	if !created && fc.ensureAPISecret() {
 		migrated = true // 手工编辑 config.json 开启安全但未填密钥：自动补生成

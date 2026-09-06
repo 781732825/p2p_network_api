@@ -34,7 +34,6 @@ type DeviceRecord struct {
 	KeyHash string    `json:"keyhash"` // base64（argon2id，用于验证）
 	Pub     string    `json:"pub"`     // base64 ed25519 公钥
 	Name    string    `json:"name"`
-	Key     string    `json:"key,omitempty"` // 兼容旧记录；新客户端不再上送明文 KEY
 	OS      string    `json:"os,omitempty"`
 	Arch    string    `json:"arch,omitempty"`
 	Version string    `json:"version,omitempty"`
@@ -860,11 +859,7 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 	salt := r.Raw(16)
 	keyHash := r.Raw(32)
 	name := r.Str()
-	keyPlain := ""
-	if r.Err() == nil && r.Remaining() > 0 {
-		keyPlain = r.Str() // 旧客户端兼容；新客户端发送空值
-	}
-	// API 版本校验：客户端注册时上报协议版本，低于 1 拒绝并提示升级
+	// API 版本：客户端注册时上报协议版本，低于 MinAPIVer 拒绝
 	apiVer := uint32(0)
 	if r.Err() == nil && r.Remaining() >= 4 {
 		apiVer = r.U32()
@@ -875,7 +870,7 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 		arch = r.Str()
 		version = r.Str()
 	}
-	// 尾部可选 Ed25519 签名（API v2）：存在即校验，同公钥重注册强制要求
+	// 尾部 Ed25519 注册签名（secure.RegisterSig）：强制校验，防冒用公钥覆盖 KeyHash
 	regSig := []byte(nil)
 	if r.Err() == nil && r.Remaining() > 0 {
 		regSig = r.Raw(64)
@@ -888,7 +883,7 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 		s.respond(from, sf, wire.SigRegisterRsp, errPayload(errMsg), addr)
 		return
 	}
-	if len(regSig) > 0 && !secure.VerifyRegisterSig(pub, salt, keyHash, name, keyPlain, regSig) {
+	if len(regSig) != 64 || !secure.VerifyRegisterSig(pub, salt, keyHash, name, regSig) {
 		s.respond(from, sf, wire.SigRegisterRsp, errPayload("bad register signature"), addr)
 		return
 	}
@@ -909,18 +904,9 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 		s.respond(from, sf, wire.SigRegisterRsp, errPayload("server full"), addr)
 		return
 	}
-	// 同公钥重复注册：复用原 ID
+	// 同公钥重复注册：复用原 ID（签名已强制校验，私钥持有权已证明）
 	var id uint32
 	if existing != nil {
-		// 重注册必须证明私钥持有权：注册包被捕获后冒用公钥即可覆盖
-		// KeyHash（长期阻断该设备的 KEY 连接验证）。旧客户端无签名——
-		// 明确拒绝并提示升级；在线维持不受影响（登录/心跳走签名验证）。
-		if len(regSig) != 64 {
-			s.mu.Unlock()
-			s.logf("重注册缺少签名: ID=%d 来自 %s", existing.rec.ID, addr)
-			s.respond(from, sf, wire.SigRegisterRsp, errPayload("re-register requires valid signature (upgrade client)"), addr)
-			return
-		}
 		// 幂等重注册（同公钥）：只刷新记录，不发“注册”事件——
 		// 客户端每 60s 探活重注册，逐次发事件会刷屏
 		id = existing.rec.ID
@@ -930,16 +916,13 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 		existing.rec.OS = osName
 		existing.rec.Arch = arch
 		existing.rec.Version = version
-		if keyPlain != "" {
-			existing.rec.Key = keyPlain
-		}
 	} else {
 		// 新公钥：ID 从公钥哈希确定性派生（而非随机）——服务器重启内存清空后，
 		// 同一设备（同公钥）重新注册仍能取回同一 ID，身份跨重启稳定
 		id = s.deriveID(pub)
 		s.devices[id] = &device{rec: DeviceRecord{
 			ID: id, Salt: b64e(salt), KeyHash: b64e(keyHash), Pub: b64e(pub),
-			Name: name, Key: keyPlain, OS: osName, Arch: arch, Version: version, Created: time.Now(),
+			Name: name, OS: osName, Arch: arch, Version: version, Created: time.Now(),
 		}}
 		s.pubIdx[pubKey] = id
 	}

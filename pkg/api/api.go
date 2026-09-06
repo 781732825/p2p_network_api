@@ -243,8 +243,8 @@ func StartNode(cfg Config) (*Node, error) {
 	n.refreshSecurity()
 
 	// 注册（同公钥重复注册幂等沿用原 ID；服务器重启后重新注册即恢复身份）
-	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, st.Key, runtime.GOOS, runtime.GOARCH, "1",
-		secure.RegisterSig(n.priv, n.pub, salt, proofHash, st.Name, st.Key))
+	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, runtime.GOOS, runtime.GOARCH, "1",
+		secure.RegisterSig(n.priv, n.pub, salt, proofHash, st.Name))
 	if err != nil {
 		n.ep.Close()
 		return nil, fmt.Errorf("p2p: register: %w", err)
@@ -361,8 +361,8 @@ func (n *Node) relogin() bool {
 	// 登录失败：服务器可能重启过（设备表清空）→ 重新注册（同公钥幂等，deriveID 恢复原 ID）
 	salt, _ := hex.DecodeString(curSalt)
 	proofHash := secure.KeyProofHash(curKey, salt)
-	newID, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, n.st.Name, curKey, runtime.GOOS, runtime.GOARCH, "1",
-		secure.RegisterSig(n.priv, n.pub, salt, proofHash, n.st.Name, curKey))
+	newID, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, n.st.Name, runtime.GOOS, runtime.GOARCH, "1",
+		secure.RegisterSig(n.priv, n.pub, salt, proofHash, n.st.Name))
 	if err != nil {
 		return false
 	}
@@ -412,8 +412,8 @@ func (n *Node) RotateKey() (string, error) {
 		return "", errors.New("p2p: rotate key: generate failed")
 	}
 	proofHash := secure.KeyProofHash(newKey, salt)
-	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, newKey, runtime.GOOS, runtime.GOARCH, "1",
-		secure.RegisterSig(n.priv, n.pub, salt, proofHash, st.Name, newKey))
+	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, runtime.GOOS, runtime.GOARCH, "1",
+		secure.RegisterSig(n.priv, n.pub, salt, proofHash, st.Name))
 	if err != nil {
 		return "", fmt.Errorf("p2p: rotate key: re-register: %w", err)
 	}

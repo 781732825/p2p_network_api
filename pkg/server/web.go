@@ -380,22 +380,10 @@ type deviceView struct {
 	OS       string   `json:"os,omitempty"`
 	Arch     string   `json:"arch,omitempty"`
 	Version  string   `json:"version,omitempty"`
-	Key      string   `json:"key"`
 	Groups   []string `json:"groups"`
 	Uploaded uint64   `json:"uploaded"`
 	LastSeen string   `json:"last_seen"`
 	Created  string   `json:"created"`
-}
-
-// maskKey 设备 KEY 脱敏：保留前 2 位 + 掩码（空值原样返回）。
-func maskKey(key string) string {
-	if key == "" {
-		return ""
-	}
-	if len(key) <= 2 {
-		return "**"
-	}
-	return key[:2] + strings.Repeat("*", 6)
 }
 
 func (s *Server) apiDevices(w http.ResponseWriter, r *http.Request) {
@@ -417,10 +405,6 @@ func (s *Server) apiDevices(w http.ResponseWriter, r *http.Request) {
 			ID: d.rec.ID, Name: d.rec.Name, NAT: wire.NATName(d.nat),
 			Online: online, Banned: d.banned, Addr: addr, TCPPub: tcpPub,
 			OS: d.rec.OS, Arch: d.rec.Arch, Version: d.rec.Version,
-			// KEY 脱敏：只保留前 2 位（KEY 是打洞/握手认证的唯一秘密，任何持
-			// token 的登录者都能看到全量 KEY 意味着可批量拖走全部旧设备凭据）。
-			// 新客户端已不上送 KEY，存量记录同样不回显。
-			Key:      maskKey(d.rec.Key),
 			LastSeen: d.lastSeen.Format("2006-01-02 15:04:05"),
 			Created:  d.rec.Created.Format("2006-01-02 15:04"),
 		})
@@ -832,17 +816,12 @@ func (s *Server) apiConfigSave(w http.ResponseWriter, r *http.Request) {
 	} else {
 		fc.AdminPassword = HashPassword(fc.AdminPassword) // 新明文 → 哈希
 	}
-	// 上传清零周期归一：days>0 = 周期清零，否则关闭（旧字段同步，供旧配置迁移）
+	// 上传清零周期归一：days>0 = 周期清零，否则关闭
 	if fc.UploadResetDays < 0 {
 		fc.UploadResetDays = 0
 	}
 	if fc.UploadResetDays > 3650 {
 		fc.UploadResetDays = 3650
-	}
-	if fc.UploadResetDays > 0 {
-		fc.UploadReset = "days"
-	} else {
-		fc.UploadReset = "none"
 	}
 	// 防重放时间窗保护：未提供或非法时保留现值（全新配置用默认 1440 分钟）
 	if fc.SigReplayMin <= 0 {

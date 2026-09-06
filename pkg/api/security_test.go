@@ -29,7 +29,7 @@ func startSecureServer(t *testing.T, secret string) (udp, web string) {
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	b, _ := json.Marshal(map[string]any{
 		"port": udpPort, "web_port": webPort, "web_enabled": true,
-		"sig_secure": true, "sig_replay_min": 1440, "api_secret": secret,
+		"sig_secure": true, "sig_replay": true, "sig_replay_min": 1440, "api_secret": secret,
 	})
 	if err := os.WriteFile(cfgPath, b, 0o644); err != nil {
 		t.Fatal(err)
@@ -106,7 +106,9 @@ func TestStaleTimestampGetsSECReply(t *testing.T) {
 	defer conn.Close()
 
 	old := time.Now().Add(-48 * time.Hour).Unix()
-	sealed := wire.SealSign(wire.NewBuf(8).U32(999).Bytes(), secret, old, secure.RandomBytes(16))
+	// LOGIN_REQ 完整格式：id + ts + sig(64) + nat + 候选列表（候选 0 个 = u8 计数 0）
+	login := wire.NewBuf(80).U32(999).U64(uint64(old)).Raw(secure.RandomBytes(64)).U8(0).Bytes()
+	sealed := wire.SealSign(login, secret, old, secure.RandomBytes(16))
 	frame := wire.SignFrame{ReqID: 777, Type: wire.SigLoginReq, Payload: sealed}
 	pkt := make([]byte, 0, wire.HeaderSz+wire.SignFrameHdr+len(sealed))
 	pkt = pkt[:wire.HeaderSz]

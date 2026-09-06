@@ -199,32 +199,30 @@ func LoginSig(priv []byte, id uint32, ts uint64) []byte {
 }
 
 // RegisterMessage 返回注册载荷的规范化签名消息。
-// 覆盖全部安全相关字段：pub/salt/keyHash/name/keyPlain——
-// keyHash 是 KEY 连接验证的材料，name/keyPlain 影响展示与做种寻址。
-func RegisterMessage(pub, salt, keyHash []byte, name, keyPlain string) []byte {
-	out := make([]byte, 0, 32+len(pub)+len(salt)+len(keyHash)+len(name)+len(keyPlain))
+// 覆盖全部注册字段：pub/salt/keyHash/name——keyHash 是 KEY 连接验证
+// 的材料，name 影响展示与做种寻址。
+func RegisterMessage(pub, salt, keyHash []byte, name string) []byte {
+	out := make([]byte, 0, 32+len(pub)+len(salt)+len(keyHash)+len(name))
 	out = append(out, []byte("p2p-register-v1\x00")...)
 	out = append(out, pub...)
 	out = append(out, salt...)
 	out = append(out, keyHash...)
 	out = binary.LittleEndian.AppendUint16(out, uint16(len(name)))
 	out = append(out, name...)
-	out = binary.LittleEndian.AppendUint16(out, uint16(len(keyPlain)))
-	out = append(out, keyPlain...)
 	return out
 }
 
 // RegisterSig 为注册载荷生成 Ed25519 签名。
-// 同公钥重注册（换 KEY/服务器恢复身份）凭它证明私钥持有权——注册包若被
-// 捕获重放或篡改，攻击者冒用公钥即可覆盖 KeyHash，长期阻断该设备的
-// KEY 连接验证（授权 DoS）。
-func RegisterSig(priv, pub, salt, keyHash []byte, name, keyPlain string) []byte {
-	return ed25519.Sign(ed25519.PrivateKey(priv), RegisterMessage(pub, salt, keyHash, name, keyPlain))
+// 注册（含同公钥重注册）凭它证明私钥持有权——注册包若被捕获重放或
+// 篡改，攻击者冒用公钥即可覆盖 KeyHash，长期阻断该设备的 KEY 连接
+// 验证（授权 DoS）。
+func RegisterSig(priv, pub, salt, keyHash []byte, name string) []byte {
+	return ed25519.Sign(ed25519.PrivateKey(priv), RegisterMessage(pub, salt, keyHash, name))
 }
 
 // VerifyRegisterSig 校验注册载荷签名。
-func VerifyRegisterSig(pub, salt, keyHash []byte, name, keyPlain string, sig []byte) bool {
-	return ed25519.Verify(ed25519.PublicKey(pub), RegisterMessage(pub, salt, keyHash, name, keyPlain), sig)
+func VerifyRegisterSig(pub, salt, keyHash []byte, name string, sig []byte) bool {
+	return ed25519.Verify(ed25519.PublicKey(pub), RegisterMessage(pub, salt, keyHash, name), sig)
 }
 
 // BeatSig 心跳签名（地址变化也可信地迁移在线位置）。

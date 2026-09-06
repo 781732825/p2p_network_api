@@ -23,7 +23,6 @@ func resetCreditGlobals() {
 func newCreditTestServer(sameIP bool, id uint32, pub ed25519.PublicKey) *Server {
 	fc := defaultConfig()
 	fc.CreditSameIP = sameIP
-	fc.UploadReset = "none"
 	fc.UploadResetDays = 0
 	s := &Server{
 		devices:       map[uint32]*device{},
@@ -56,7 +55,6 @@ func creditRequest(t *testing.T, s *Server, priv ed25519.PrivateKey, downloader,
 
 func TestCreditEndpointMounted(t *testing.T) {
 	fc := defaultConfig()
-	fc.UploadReset = "none"
 	s := &Server{swarmRegistry: newSwarmRegistry(), closed: make(chan struct{})}
 	s.fcPtr.Store(fc)
 	mux := http.NewServeMux()
