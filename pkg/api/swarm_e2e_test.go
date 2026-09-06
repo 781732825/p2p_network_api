@@ -218,7 +218,7 @@ func TestDeviceIdentityStable(t *testing.T) {
 	srv := startServer(t)
 
 	cfg := func() Config {
-		return Config{Server: srv, DeviceKey: "MAC=AA-BB-CC-DD-EE-FF|SN=XYZ789", Logf: func(string, ...any) {}}
+		return Config{Server: srv, DeviceKey: "MAC=AA-BB-CC-DD-EE-FF|SN=XYZ789", LocalPort: nextNodePort(), Logf: func(string, ...any) {}}
 	}
 
 	n1, err := StartNode(cfg())
@@ -253,7 +253,7 @@ func TestDeviceIdentityStable(t *testing.T) {
 	// 模拟服务器重启：直接清空服务器内存设备表后重新注册，ID 应恢复
 	// （通过重新启动同一 srv 实例不可行，改为：起第二个全新 server 验证同文本同 ID 的确定性派生）
 	srv2 := startServer(t)
-	n4, err := StartNode(Config{Server: srv2, DeviceKey: cfg().DeviceKey, Logf: func(string, ...any) {}})
+	n4, err := StartNode(Config{Server: srv2, DeviceKey: cfg().DeviceKey, LocalPort: nextNodePort(), Logf: func(string, ...any) {}})
 	if err != nil {
 		t.Fatal(err)
 	}

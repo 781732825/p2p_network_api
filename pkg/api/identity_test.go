@@ -44,7 +44,7 @@ func TestIdentityNoFile(t *testing.T) {
 	os.Chdir(dir)
 	defer os.Chdir(cwd)
 
-	n, err := StartNode(Config{Server: startServer(t), Logf: func(string, ...any) {}})
+	n, err := StartNode(Config{Server: startServer(t), LocalPort: nextNodePort(), Logf: func(string, ...any) {}})
 	if err != nil {
 		t.Fatal(err)
 	}

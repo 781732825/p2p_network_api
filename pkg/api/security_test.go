@@ -58,6 +58,7 @@ func TestAutoSecurityFromHTTP(t *testing.T) {
 	n, err := StartNode(Config{
 		Server: srv, TrackerURL: web, Name: "auto-http",
 		DownloadDir: t.TempDir(),
+		LocalPort:   nextNodePort(),
 		Logf:        func(string, ...any) {},
 	})
 	if err != nil {
@@ -79,6 +80,7 @@ func TestAutoSecurityFromSECError(t *testing.T) {
 		TrackerURL:  "http://127.0.0.1:1",
 		Name:        "auto-sec",
 		DownloadDir: t.TempDir(),
+		LocalPort:   nextNodePort(),
 		Logf:        func(string, ...any) {},
 	})
 	if err != nil {

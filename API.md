@@ -140,6 +140,7 @@ type Config struct {
 	DisableUDPPunch bool // true=跳过 UDP 打洞直接 TCP
 
 	TrackerURL string // swarm tracker HTTP 地址（默认 host:9100）
+	LocalPort  int    // 本地 UDP 端口（0=随机默认）；TCP 回退监听同号，固定端口部署/测试时指定可避免与同机 TCP 服务撞号
 	AutoReconnect bool // 断线自动重连（仅 Connect 发起的会话）
 	ReconnectAttempts int
 	ReconnectBackoff  time.Duration

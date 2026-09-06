@@ -48,6 +48,7 @@ func TestGroupPresenceImmediate(t *testing.T) {
 		TrackerURL:  fmt.Sprintf("http://127.0.0.1:%d", webPort),
 		Name:        "presence-node",
 		DownloadDir: t.TempDir(),
+		LocalPort:   nextNodePort(),
 		Logf:        func(string, ...any) {},
 	})
 	if err != nil {
@@ -149,6 +150,7 @@ func TestGroupMembersAPI(t *testing.T) {
 		TrackerURL:  fmt.Sprintf("http://127.0.0.1:%d", webPort),
 		Name:        "gm-node",
 		DownloadDir: t.TempDir(),
+		LocalPort:   nextNodePort(),
 		Logf:        func(string, ...any) {},
 	})
 	if err != nil {
@@ -223,6 +225,7 @@ func TestGroupPresenceOpenMode(t *testing.T) {
 		TrackerURL:  fmt.Sprintf("http://127.0.0.1:%d", webPort),
 		Name:        "open-node",
 		DownloadDir: t.TempDir(),
+		LocalPort:   nextNodePort(),
 		Logf:        func(string, ...any) {},
 	})
 	if err != nil {

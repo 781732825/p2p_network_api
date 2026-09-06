@@ -23,6 +23,14 @@ import (
 var testPortCounter int32
 var testTrackerURLs sync.Map // server UDP address -> unique tracker URL
 
+// nextNodePort 为测试节点分配确定性本地 UDP 端口（30000+seq*2，低于 Linux
+// 临时端口范围 32768-60999）。CI 上 go test 并行跑多个包进程，节点若用系统
+// 随机临时端口，其 TCP 回退监听（与 UDP 同号的打洞约定）会与其他包测试的
+// 随机端口撞号 → EADDRINUSE（TestE2ETCPFallback 曾因此在 CI 失败）。
+func nextNodePort() int {
+	return int(30000 + atomic.AddInt32(&testPortCounter, 1)*2)
+}
+
 // startServer 启动唯一端口的信令服务器，返回 "127.0.0.1:port"。
 func startServer(t *testing.T) string {
 	t.Helper()
@@ -63,6 +71,7 @@ func newNode(t *testing.T, srv, name string) *Node {
 		Server:      srv,
 		Name:        name,
 		DownloadDir: filepath.Join(dir, "dl"),
+		LocalPort:   nextNodePort(),
 		Logf:        logf,
 	}
 	if tracker, ok := testTrackerURLs.Load(srv); ok {

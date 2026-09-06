@@ -61,6 +61,7 @@ func TestSwarmCreditUpdatesDeviceUpload(t *testing.T) {
 		Server:     fmt.Sprintf("127.0.0.1:%d", udpPort),
 		TrackerURL: fmt.Sprintf("http://127.0.0.1:%d", webPort),
 		Name:       "credit-seed", DownloadDir: t.TempDir(), Logf: func(string, ...any) {},
+		LocalPort: nextNodePort(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -78,6 +79,7 @@ func TestSwarmCreditUpdatesDeviceUpload(t *testing.T) {
 		Server:     fmt.Sprintf("127.0.0.1:%d", udpPort),
 		TrackerURL: fmt.Sprintf("http://127.0.0.1:%d", webPort),
 		Name:       "credit-leech", DownloadDir: t.TempDir(), Logf: func(string, ...any) {},
+		LocalPort: nextNodePort(),
 	})
 	if err != nil {
 		t.Fatal(err)

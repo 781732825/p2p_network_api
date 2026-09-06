@@ -67,6 +67,12 @@ type Config struct {
 	// swarm tracker HTTP 地址（默认从 Server 地址推导 host + :9100）
 	TrackerURL string
 
+	// 本地 UDP 端口（0 = 系统随机分配，默认）。
+	// TCP 回退监听与本端口同号（打洞候选约定），受控环境（测试/固定端口部署）
+	// 建议显式指定低位固定端口，避免随机临时端口（32768-60999）与同机其他
+	// 进程的 TCP 监听撞号导致 TCP 回退 EADDRINUSE。
+	LocalPort int
+
 	// 断线自动重连（仅对 Connect 发起的会话生效）
 	AutoReconnect     bool
 	ReconnectAttempts int           // 默认 3
@@ -171,7 +177,7 @@ func StartNode(cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("p2p: bad server addr: %w", err)
 	}
 	// 双栈监听（IPv6 + IPv4 映射同端口）；本机无 IPv6 栈时回退 udp4
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{})
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: cfg.LocalPort})
 	if err != nil {
 		conn, err = net.ListenUDP("udp4", &net.UDPAddr{})
 		if err != nil {
