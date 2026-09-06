@@ -1,4 +1,8 @@
-# 持续集成：Linux 上跑全量测试（含 -race；Windows 本机无法运行 TSan）。
+# 持续集成：
+#   test —— Linux 上全量测试（含 -race；Windows 本机无法运行 TSan）
+#   build —— 全平台全架构二进制矩阵（Windows/Linux/macOS × amd64/386/arm64/armv7），CGO=0 纯 Go 交叉编译
+#   dll   —— 库产物：Windows DLL（amd64/386/arm64，MinGW-w64 交叉）+ Linux so（amd64/386/arm64/armv7，GNU 交叉）
+#             macOS dylib（本机 clang，amd64/arm64 通用二进制）
 # 触发：push / pull request。
 name: test
 
@@ -36,8 +40,30 @@ jobs:
           GOOS=linux GOARCH=amd64 go build ./cmd/p2pserver ./cmd/p2pnode
           GOOS=windows GOARCH=amd64 go build ./cmd/p2pserver ./cmd/p2pnode
 
-  dll:
+  # 全平台全架构二进制矩阵（p2pserver / p2pnode，CGO=0 无需 C 工具链）
+  build:
     runs-on: ubuntu-latest
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Windows
+          - { goos: windows, goarch: amd64, ext: .exe }
+          - { goos: windows, goarch: "386",  ext: .exe }
+          - { goos: windows, goarch: arm64, ext: .exe }
+          # Linux
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: "386" }
+          - { goos: linux, goarch: arm,  goarm: "7" }
+          - { goos: linux, goarch: arm64 }
+          # macOS
+          - { goos: darwin,  goarch: amd64 }
+          - { goos: darwin,  goarch: arm64 }
+          # BSD（Go 官方支持，二进制直接可用）
+          - { goos: freebsd, goarch: amd64 }
+          - { goos: openbsd, goarch: amd64 }
+          - { goos: netbsd,  goarch: amd64 }
     steps:
       - uses: actions/checkout@v4
 
@@ -45,20 +71,113 @@ jobs:
         with:
           go-version: '1.23'
 
-      - name: 安装 MinGW-w64 交叉编译器
-        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
-
-      - name: 构建 Windows DLL（amd64 / 386 stdcall）
+      - name: 编译（p2pserver / p2pnode）
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          CGO_ENABLED: "0"
         run: |
-          PATH="/usr/bin:$PATH" CC=x86_64-w64-mingw32-gcc CGO_ENABLED=1 \
-            go build -buildmode=c-shared -o p2p-windows-amd64.dll ./cgo
-          PATH="/usr/bin:$PATH" CC=i686-w64-mingw32-gcc GOARCH=386 CGO_ENABLED=1 \
-            go build -ldflags '-extldflags "-Wl,--kill-at"' \
-            -buildmode=c-shared -o p2p-windows-386.dll ./cgo
+          label="${GOOS}-${GOARCH}"
+          go build -trimpath -ldflags "-s -w" -o "dist/p2pserver-$label${{ matrix.ext }}" ./cmd/p2pserver
+          go build -trimpath -ldflags "-s -w" -o "dist/p2pnode-$label${{ matrix.ext }}" ./cmd/p2pnode
 
       - uses: actions/upload-artifact@v4
         with:
-          name: p2p-dll
-          path: |
-            p2p-windows-amd64.dll
-            p2p-windows-386.dll
+          name: bin-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/
+          if-no-files-found: error
+
+  # Windows DLL（MinGW-w64 交叉编译）
+  # 注：Ubuntu 官方源无 windows-arm64 的 MinGW 交叉器（gcc-mingw-w64-x86-64-arm64
+  # 不存在），arm64 DLL 无法在 Linux CI 交叉构建；Windows ARM64 宿主极少且可
+  # 运行 amd64 DLL（模拟），故仅提供 386/amd64 两个架构。
+  dll:
+    runs-on: ubuntu-latest
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 386：__stdcall 导出（-Wl,--kill-at 去装饰，易语言/VB/Delphi 宿主用）
+          - { goarch: "386",  cc: i686-w64-mingw32-gcc,     stdcall: true }
+          - { goarch: amd64,  cc: x86_64-w64-mingw32-gcc }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: 安装 MinGW-w64 交叉编译器（${{ matrix.cc }}）
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
+
+      - name: 构建 Windows DLL（${{ matrix.goarch }}）
+        run: |
+          PATH="/usr/bin:$PATH" CC=${{ matrix.cc }} GOOS=windows GOARCH=${{ matrix.goarch }} CGO_ENABLED=1 \
+            go build -buildmode=c-shared -o dist/p2p-windows-${{ matrix.goarch }}.dll ./cgo
+          if [ -n "${{ matrix.stdcall }}" ]; then
+            # 32 位 stdcall：--kill-at 去掉 @N 装饰，易语言按 "p2p_xxx" 名称加载
+            rm dist/p2p-windows-${{ matrix.goarch }}.dll
+            PATH="/usr/bin:$PATH" CC=${{ matrix.cc }} GOOS=windows GOARCH=${{ matrix.goarch }} CGO_ENABLED=1 \
+              go build -buildmode=c-shared -ldflags '-extldflags "-Wl,--kill-at"' \
+              -o dist/p2p-windows-${{ matrix.goarch }}.dll ./cgo
+          fi
+          # 头文件：以人工维护的 p2p.h 为准（go 生成的 *.generated.h 仅供核对）
+          mv dist/p2p-windows-${{ matrix.goarch }}.h dist/p2p-windows-${{ matrix.goarch }}.generated.h
+          cp cgo/p2p.h dist/p2p-windows-${{ matrix.goarch }}.h
+          python3 scripts/check-abi.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dll-windows-${{ matrix.goarch }}
+          path: dist/
+          if-no-files-found: error
+
+  # Linux 共享库 libp2p.so（GNU 交叉工具链）+ macOS dylib（本机 clang）
+  lib:
+    runs-on: ${{ matrix.runs_on }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux so（glibc 动态链接）
+          - { os: linux,  goarch: amd64, runs_on: ubuntu-latest,  cc: x86_64-linux-gnu-gcc,    pkg: gcc-x86-64-linux-gnu }
+          - { os: linux,  goarch: "386", runs_on: ubuntu-latest,  cc: i686-linux-gnu-gcc,      pkg: gcc-i686-linux-gnu }
+          - { os: linux,  goarch: arm,   runs_on: ubuntu-latest,  cc: arm-linux-gnueabihf-gcc, pkg: gcc-arm-linux-gnueabihf, goarm: "7" }
+          - { os: linux,  goarch: arm64, runs_on: ubuntu-latest,  cc: aarch64-linux-gnu-gcc,    pkg: gcc-aarch64-linux-gnu }
+          # macOS dylib（本机 clang 编译，无需交叉；runner 原生对应架构）
+          - { os: darwin, goarch: amd64, runs_on: macos-13 }
+          - { os: darwin, goarch: arm64, runs_on: macos-14 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: 安装 GNU 交叉编译器（${{ matrix.cc }}）
+        if: matrix.os == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.pkg }}
+
+      - name: 构建 ${{ matrix.os }}/${{ matrix.goarch }} 库
+        run: |
+          if [ "${{ matrix.os }}" = "linux" ]; then
+            PATH="/usr/bin:$PATH" CC=${{ matrix.cc }} GOOS=linux GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm }} CGO_ENABLED=1 \
+              go build -buildmode=c-shared -o dist/libp2p-linux-${{ matrix.goarch }}.so ./cgo
+            mv dist/libp2p-linux-${{ matrix.goarch }}.h dist/libp2p-linux-${{ matrix.goarch }}.generated.h
+            cp cgo/p2p.h dist/libp2p-linux-${{ matrix.goarch }}.h
+          else
+            CC=clang GOOS=darwin GOARCH=${{ matrix.goarch }} CGO_ENABLED=1 \
+              go build -buildmode=c-shared -o dist/libp2p-macos-${{ matrix.goarch }}.dylib ./cgo
+            mv dist/libp2p-macos-${{ matrix.goarch }}.h dist/libp2p-macos-${{ matrix.goarch }}.generated.h
+            cp cgo/p2p.h dist/libp2p-macos-${{ matrix.goarch }}.h
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lib-${{ matrix.os }}-${{ matrix.goarch }}
+          path: dist/
+          if-no-files-found: error
+
