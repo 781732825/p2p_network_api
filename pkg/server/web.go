@@ -380,6 +380,7 @@ type deviceView struct {
 	OS       string   `json:"os,omitempty"`
 	Arch     string   `json:"arch,omitempty"`
 	Version  string   `json:"version,omitempty"`
+	Key      string   `json:"key"`
 	Groups   []string `json:"groups"`
 	Uploaded uint64   `json:"uploaded"`
 	LastSeen string   `json:"last_seen"`
@@ -405,6 +406,8 @@ func (s *Server) apiDevices(w http.ResponseWriter, r *http.Request) {
 			ID: d.rec.ID, Name: d.rec.Name, NAT: wire.NATName(d.nat),
 			Online: online, Banned: d.banned, Addr: addr, TCPPub: tcpPub,
 			OS: d.rec.OS, Arch: d.rec.Arch, Version: d.rec.Version,
+			// KEY 全量展示：管理台需要复制 KEY 去连接其他设备（连接验证仍走 KeyHash）
+			Key:      d.rec.Key,
 			LastSeen: d.lastSeen.Format("2006-01-02 15:04:05"),
 			Created:  d.rec.Created.Format("2006-01-02 15:04"),
 		})

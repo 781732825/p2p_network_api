@@ -241,8 +241,9 @@ fmt.Println("新 KEY:", newKey)   // 旧 KEY 立即失效，之后连接用新 K
 对应 DLL 导出：`p2p_rotate_key(node, buf, cap)`（新 KEY 写入 buf，返回长度，缓冲不足返回负需求值）。
 
 > **注册签名（自动携带，无需调用方介入）**：注册载荷尾部附带 Ed25519 签名
-> （`secure.RegisterSig`，覆盖 pub/salt/keyHash/name）。**服务器强制校验签名**，
+> （`secure.RegisterSig`，覆盖 pub/salt/keyHash/name/keyPlain）。**服务器强制校验签名**，
 > 防止注册包被捕获后冒用公钥覆盖 KeyHash 长期阻断该设备的 KEY 连接验证（授权 DoS）。
+> 设备明文 KEY 随注册上送，管理台设备列表全量展示（复制即可连接该设备）。
 
 ### 2.7 swarm P2P 加速下载/做种
 

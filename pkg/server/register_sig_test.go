@@ -96,7 +96,7 @@ func TestRegisterRequiresSignature(t *testing.T) {
 	name := "sig-test-device"
 
 	build := func(kh []byte, sig []byte) []byte {
-		return wire.NewBuf(192).Raw(pub).Raw(salt).Raw(kh).Str(name).
+		return wire.NewBuf(224).Raw(pub).Raw(salt).Raw(kh).Str(name).Str("").
 			U32(wire.APIVersion).Str("linux").Str("amd64").Str("test").Raw(sig).Bytes()
 	}
 
@@ -110,14 +110,14 @@ func TestRegisterRequiresSignature(t *testing.T) {
 	}
 
 	// 2. 合法签名首次注册放行
-	sig := secure.RegisterSig(priv, pub, salt, keyHash, name)
+	sig := secure.RegisterSig(priv, pub, salt, keyHash, name, "")
 	msg, firstID := sendRegister(t, conn, dst, build(keyHash, sig))
 	if msg != "" || firstID == 0 {
 		t.Fatalf("signed register should pass: msg=%q id=%d", msg, firstID)
 	}
 
 	// 3. 合法签名重注册（keyHash 变更 = RotateKey 场景）放行，ID 不变
-	newSig := secure.RegisterSig(priv, pub, salt, otherHash, name)
+	newSig := secure.RegisterSig(priv, pub, salt, otherHash, name, "")
 	msg, id = sendRegister(t, conn, dst, build(otherHash, newSig))
 	if msg != "" {
 		t.Fatalf("signed re-register should pass: %q", msg)
@@ -134,7 +134,7 @@ func TestRegisterRequiresSignature(t *testing.T) {
 
 	// 5. 签名长度畸形：拒绝
 	pub2, _ := secure.GenerateSigningKeypair()
-	bad := wire.NewBuf(192).Raw(pub2).Raw(salt).Raw(keyHash).Str(name).
+	bad := wire.NewBuf(224).Raw(pub2).Raw(salt).Raw(keyHash).Str(name).Str("").
 		U32(wire.APIVersion).Str("linux").Str("amd64").Str("test").Raw(secure.RandomBytes(32)).Bytes()
 	if msg, _ = sendRegister(t, conn, dst, bad); msg == "" {
 		t.Fatal("malformed signature length must be rejected")

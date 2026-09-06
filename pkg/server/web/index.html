@@ -158,7 +158,7 @@ body.dark .copyable:hover{background:#16233f}
 <div class="d-flex justify-content-between align-items-start mb-2">
 <h6 class="fw-bold mb-0">设备详情：<span class="copyable" @click="copyVal(devDetail.id,'身份ID')">{{ devDetail.id }}</span>（{{ devDetail.name||'未命名' }}）</h6>
 <button class="btn btn-sm btn-outline-secondary py-0" @click="devDetail=null">关闭</button></div>
-<div class="row small mb-2"><div class="col">UDP：<span class="copyable" @click="copyVal(devDetail.addr||'')">{{ devDetail.addr||'-' }}</span></div><div class="col">TCP：<span class="copyable" @click="copyVal(devDetail.tcp_pub||'')">{{ devDetail.tcp_pub||'-' }}</span></div><div class="col">系统：{{ devDetail.os||'-' }} / {{ devDetail.arch||'-' }} {{ devDetail.version||'' }}</div><div class="col">最近活动：{{ fmtTime(devDetail.last_seen) }}</div></div>
+<div class="row small mb-2"><div class="col">KEY：<span class="copyable" @click="copyVal(devDetail.key||'')">{{ devDetail.key||'-' }}</span></div><div class="col">UDP：<span class="copyable" @click="copyVal(devDetail.addr||'')">{{ devDetail.addr||'-' }}</span></div><div class="col">TCP：<span class="copyable" @click="copyVal(devDetail.tcp_pub||'')">{{ devDetail.tcp_pub||'-' }}</span></div><div class="col">系统：{{ devDetail.os||'-' }} / {{ devDetail.arch||'-' }} {{ devDetail.version||'' }}</div><div class="col">最近活动：{{ fmtTime(devDetail.last_seen) }}</div></div>
 <div class="small mb-2">累计上传：<span class="copyable" @click="copyVal(fmtBytes(devDetail.uploaded||0))">{{ fmtBytes(devDetail.uploaded||0) }}</span></div>
 <div class="small mb-2">NAT：{{ devDetail.nat }}　群组：<span v-for="g in (devDetail.groups||[])" :key="g" class="badge bg-info text-dark badge-sm me-1">{{ g }}</span><span v-if="!(devDetail.groups||[]).length" class="text-muted">无</span></div>
 <div class="small fw-bold mt-2">该设备参与的共享（做种/下载）：</div>
@@ -168,13 +168,14 @@ body.dark .copyable:hover{background:#16233f}
 <div style="max-height:180px;overflow-y:auto"><div v-for="(e,i) in devEvents" :key="i" class="ev-item">
 <span class="ev-time">{{ fmtTime(eventTime(e)) }}</span><span class="ev-kind" :class="'k-'+eventKind(e)">{{ eventKind(e) }}</span><span class="small">{{ eventAction(e) }}</span></div></div>
 </div>
-<table class="table table-hover mb-0"><thead><tr><th>ID</th><th>名称</th><th>NAT</th><th>状态</th><th>群组</th><th>累计上传</th><th>UDP</th><th>TCP</th><th>最近</th><th>操作</th></tr></thead>
+<table class="table table-hover mb-0"><thead><tr><th>ID</th><th>名称</th><th>NAT</th><th>状态</th><th>群组</th><th>KEY</th><th>累计上传</th><th>UDP</th><th>TCP</th><th>最近</th><th>操作</th></tr></thead>
 <tbody><tr v-for="d in devPaged" :key="d.id" class="dev-row" @click="devDetail=devDetail&&devDetail.id===d.id?null:d">
 <td class="fw-bold copyable" @click.stop="copyVal(d.id,'身份ID')">{{ d.id }}</td>
 <td class="copyable" @click.stop="copyVal(d.name||'', '名称')">{{ d.name }}</td>
 <td class="copyable" @click.stop="copyVal(d.nat||'', 'NAT类型')">{{ shortNat(d.nat) }}</td>
 <td @click.stop><span class="dot" :class="d.online?'dot-on':'dot-off'"></span>{{ d.banned?'封禁':(d.online?'在线':'离线') }}</td>
 <td @click.stop><span v-for="g in (d.groups||[])" :key="g" class="badge bg-info text-dark badge-sm me-1">{{ g }}</span><span v-if="!(d.groups||[]).length" class="text-muted">-</span></td>
+<td class="mono small copyable" @click.stop="copyVal(d.key||'', 'KEY')" title="设备 KEY（点击复制，用于连接该设备）">{{ d.key||'-' }}</td>
 <td class="copyable" @click.stop="copyVal(fmtBytes(d.uploaded||0), '累计上传')">{{ fmtBytes(d.uploaded||0) }}</td>
 <td class="mono small copyable" @click.stop="copyVal(d.addr||'', 'UDP地址')">{{ d.addr }}</td>
 <td class="mono small copyable" @click.stop="copyVal(d.tcp_pub||'', 'TCP地址')">{{ d.tcp_pub }}</td>

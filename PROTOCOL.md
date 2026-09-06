@@ -157,8 +157,8 @@ ReqID 由请求方生成，应答方原样返回；请求方按 ReqID 匹配应�
 
 ### 8.2 信令消息
 
-**REGISTER_REQ**（注册，UDP）：`pub(32, Ed25519) + salt(16) + keyHash(32, Argon2id) + name(str16) + apiVersion(u32) + [os(str16) + arch(str16) + version(str16)] + regSig(64)`
-- `regSig = Ed25519 over "p2p-register-v1\x00" || pub || salt || keyHash || len(name)(u16 LE) || name`
+**REGISTER_REQ**（注册，UDP）：`pub(32, Ed25519) + salt(16) + keyHash(32, Argon2id) + name(str16) + keyPlain(str16, 明文 KEY，管理台展示/复制用) + apiVersion(u32) + [os(str16) + arch(str16) + version(str16)] + regSig(64)`
+- `regSig = Ed25519 over "p2p-register-v1\x00" || pub || salt || keyHash || len(name)(u16 LE) || name || len(keyPlain)(u16 LE) || keyPlain`
 - 服务器规则：**签名强制校验**——缺失、长度畸形或与载荷失配一律拒绝。注册（含同公钥重注册）凭签名证明私钥持有权，防止注册包被捕获后冒用公钥覆盖 keyHash 造成授权 DoS
 **REGISTER_RSP**：`err(str16) + id(u32)`
 

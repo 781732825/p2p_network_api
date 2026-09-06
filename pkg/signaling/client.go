@@ -305,14 +305,15 @@ func serverErr(rsp *wire.SignFrame) error {
 // ---------- 具体信令 ----------
 
 // Register 注册设备，返回分配的 ID。sig 为注册载荷签名（secure.RegisterSig）。
-func (c *Client) Register(pub, salt, keyHash []byte, name string, sig []byte) (uint32, error) {
-	return c.RegisterWithMeta(pub, salt, keyHash, name, "", "", "", sig)
+func (c *Client) Register(pub, salt, keyHash []byte, name, keyPlain string, sig []byte) (uint32, error) {
+	return c.RegisterWithMeta(pub, salt, keyHash, name, keyPlain, "", "", "", sig)
 }
 
 // RegisterWithMeta 注册设备并附带客户端运行环境元数据。
 // sig 为载荷尾部 Ed25519 签名（secure.RegisterSig），服务器强制校验。
-func (c *Client) RegisterWithMeta(pub, salt, keyHash []byte, name, osName, arch, version string, sig []byte) (uint32, error) {
-	payload := wire.NewBuf(192).Raw(pub).Raw(salt).Raw(keyHash).Str(name).U32(wire.APIVersion).Str(osName).Str(arch).Str(version).Raw(sig).Bytes()
+// keyPlain 为设备明文 KEY（管理台展示/复制用；服务器同样存储 keyHash 做连接验证）。
+func (c *Client) RegisterWithMeta(pub, salt, keyHash []byte, name, keyPlain, osName, arch, version string, sig []byte) (uint32, error) {
+	payload := wire.NewBuf(224).Raw(pub).Raw(salt).Raw(keyHash).Str(name).Str(keyPlain).U32(wire.APIVersion).Str(osName).Str(arch).Str(version).Raw(sig).Bytes()
 	rsp, err := c.call(wire.SigRegisterReq, payload, 3, time.Second)
 	if err != nil {
 		return 0, err

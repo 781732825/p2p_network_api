@@ -34,6 +34,7 @@ type DeviceRecord struct {
 	KeyHash string    `json:"keyhash"` // base64（argon2id，用于验证）
 	Pub     string    `json:"pub"`     // base64 ed25519 公钥
 	Name    string    `json:"name"`
+	Key     string    `json:"key,omitempty"` // 明文 KEY（管理台展示/复制用；连接验证仍走 KeyHash）
 	OS      string    `json:"os,omitempty"`
 	Arch    string    `json:"arch,omitempty"`
 	Version string    `json:"version,omitempty"`
@@ -859,6 +860,7 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 	salt := r.Raw(16)
 	keyHash := r.Raw(32)
 	name := r.Str()
+	keyPlain := r.Str() // 明文 KEY：管理台展示/复制连接用（协议字段，签名覆盖）
 	// API 版本：客户端注册时上报协议版本，低于 MinAPIVer 拒绝
 	apiVer := uint32(0)
 	if r.Err() == nil && r.Remaining() >= 4 {
@@ -883,7 +885,7 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 		s.respond(from, sf, wire.SigRegisterRsp, errPayload(errMsg), addr)
 		return
 	}
-	if len(regSig) != 64 || !secure.VerifyRegisterSig(pub, salt, keyHash, name, regSig) {
+	if len(regSig) != 64 || !secure.VerifyRegisterSig(pub, salt, keyHash, name, keyPlain, regSig) {
 		s.respond(from, sf, wire.SigRegisterRsp, errPayload("bad register signature"), addr)
 		return
 	}
@@ -916,13 +918,16 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 		existing.rec.OS = osName
 		existing.rec.Arch = arch
 		existing.rec.Version = version
+		if keyPlain != "" {
+			existing.rec.Key = keyPlain // 换 KEY（RotateKey）后同步刷新展示用明文
+		}
 	} else {
 		// 新公钥：ID 从公钥哈希确定性派生（而非随机）——服务器重启内存清空后，
 		// 同一设备（同公钥）重新注册仍能取回同一 ID，身份跨重启稳定
 		id = s.deriveID(pub)
 		s.devices[id] = &device{rec: DeviceRecord{
 			ID: id, Salt: b64e(salt), KeyHash: b64e(keyHash), Pub: b64e(pub),
-			Name: name, OS: osName, Arch: arch, Version: version, Created: time.Now(),
+			Name: name, Key: keyPlain, OS: osName, Arch: arch, Version: version, Created: time.Now(),
 		}}
 		s.pubIdx[pubKey] = id
 	}

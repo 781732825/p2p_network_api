@@ -62,28 +62,31 @@ func TestCipherReplayWindow(t *testing.T) {
 }
 
 // TestRegisterSig 注册载荷签名：合法签名通过；任一字段被篡改
-// （keyHash/name）后签名失配——覆盖授权 DoS 的攻击面。
+// （keyHash/keyPlain/name）后签名失配——覆盖授权 DoS 的攻击面。
 func TestRegisterSig(t *testing.T) {
 	pub, priv := GenerateSigningKeypair()
 	salt := RandomBytes(16)
 	keyHash := KeyProofHash("key-one", salt)
 
-	sig := RegisterSig(priv, pub, salt, keyHash, "dev")
-	if !VerifyRegisterSig(pub, salt, keyHash, "dev", sig) {
+	sig := RegisterSig(priv, pub, salt, keyHash, "dev", "key-one")
+	if !VerifyRegisterSig(pub, salt, keyHash, "dev", "key-one", sig) {
 		t.Fatal("valid signature should verify")
 	}
 
 	// 篡改 keyHash（冒用公钥换 KEY）
-	if VerifyRegisterSig(pub, salt, KeyProofHash("attacker", salt), "dev", sig) {
+	if VerifyRegisterSig(pub, salt, KeyProofHash("attacker", salt), "dev", "key-one", sig) {
 		t.Fatal("tampered keyHash must fail")
 	}
-	// 篡改 name
-	if VerifyRegisterSig(pub, salt, keyHash, "renamed", sig) {
+	// 热改 keyPlain / name
+	if VerifyRegisterSig(pub, salt, keyHash, "dev", "attacker-key", sig) {
+		t.Fatal("tampered keyPlain must fail")
+	}
+	if VerifyRegisterSig(pub, salt, keyHash, "renamed", "key-one", sig) {
 		t.Fatal("tampered name must fail")
 	}
 	// 其他公钥验签
 	otherPub, _ := GenerateSigningKeypair()
-	if VerifyRegisterSig(otherPub, salt, keyHash, "dev", sig) {
+	if VerifyRegisterSig(otherPub, salt, keyHash, "dev", "key-one", sig) {
 		t.Fatal("signature must not verify under a different pub")
 	}
 }
