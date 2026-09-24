@@ -800,3 +800,56 @@ func TestE2EKickedErrorSemantics(t *testing.T) {
 	}
 	t.Logf("被踢语义验证通过: %v", sB.Err())
 }
+
+// TestE2EBroadcastMessage 群发：无活动会话返回 (0, nil)；建立会话后
+// 每个连接各收到一份并返回成功数。
+func TestE2EBroadcastMessage(t *testing.T) {
+	srv := startServer(t)
+	a := newNode(t, srv, "bc-hub")
+	defer a.Close()
+	b := newNode(t, srv, "bc-bob")
+	defer b.Close()
+	c := newNode(t, srv, "bc-carol")
+	defer c.Close()
+
+	if sent, err := a.BroadcastMessage([]byte("no-session")); err != nil || sent != 0 {
+		t.Fatalf("无会话群发 = (%d, %v)，应为 (0, nil)", sent, err)
+	}
+
+	sessCh := make(chan *session.Session, 4)
+	a.OnSession(func(s *session.Session) { sessCh <- s })
+
+	msgB := make(chan []byte, 4)
+	sB, _, err := b.Connect(a.ID(), a.Key())
+	if err != nil {
+		t.Fatalf("b connect: %v", err)
+	}
+	sB.OnMessage(func(m []byte) { msgB <- m })
+	waitSession(t, sessCh, 10*time.Second)
+
+	msgC := make(chan []byte, 4)
+	sC, _, err := c.Connect(a.ID(), a.Key())
+	if err != nil {
+		t.Fatalf("c connect: %v", err)
+	}
+	sC.OnMessage(func(m []byte) { msgC <- m })
+	waitSession(t, sessCh, 10*time.Second)
+
+	sent, err := a.BroadcastMessage([]byte("notice-all"))
+	if err != nil {
+		t.Fatalf("BroadcastMessage: %v", err)
+	}
+	if sent != 2 {
+		t.Fatalf("群发成功数=%d，应为 2", sent)
+	}
+	for name, ch := range map[string]chan []byte{"b": msgB, "c": msgC} {
+		select {
+		case m := <-ch:
+			if string(m) != "notice-all" {
+				t.Fatalf("%s 收到 %q", name, m)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s 未收到群发消息", name)
+		}
+	}
+}
