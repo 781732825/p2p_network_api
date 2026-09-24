@@ -41,12 +41,14 @@ func (l *rateLimiter) allow(key string, limit int, window time.Duration) bool {
 }
 
 // cleanup 清理长期未用的桶。
+// 边界取 !After（含相等）：Windows 同 tick 内 time.Now() 可返回相同读数，
+// 严格 Before 会让 cleanup(0) 的"全量清空"漏掉刚创建的桶。
 func (l *rateLimiter) cleanup(olderThan time.Duration) {
 	cut := time.Now().Add(-olderThan)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for k, b := range l.entries {
-		if b.windowStart.Before(cut) {
+		if !b.windowStart.After(cut) {
 			delete(l.entries, k)
 		}
 	}
