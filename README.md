@@ -160,6 +160,10 @@ go build -buildmode=c-shared -o libp2p.so ./cgo      # Linux
 示例：[examples/c/demo.c](examples/c/demo.c)、[examples/cpp/demo.cpp](examples/cpp/demo.cpp)、[examples/csharp/DllDemo.cs](examples/csharp/DllDemo.cs)、[examples/python/dll_demo.py](examples/python/dll_demo.py)（轮询模式）、[examples/python/callbacks_demo.py](examples/python/callbacks_demo.py)（回调模式 p2p_set_callbacks）、[examples/java/Demo.java](examples/java/Demo.java)、[examples/go/demo.go](examples/go/demo.go)（Go 原生库）；Linux so 见 [examples/linux/README.md](examples/linux/README.md)。
 Linux so 构建与使用：[examples/linux/README.md](examples/linux/README.md)（含 Makefile）。
 
+## 发布（GitHub Release）
+
+推送 `v*` 标签即自动触发全平台构建并发布 GitHub Release（全部二进制 / DLL / so / dylib + `SHA256SUMS` 校验和）；带连字符的标签（如 `v0.1.0-rc1`）自动标记为 pre-release。CI 与发布矩阵见 [.github/workflows/test.yml](.github/workflows/test.yml)。
+
 ## 项目结构
 
 ```
