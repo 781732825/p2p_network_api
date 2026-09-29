@@ -160,6 +160,9 @@ func (n *cgoNode) wireSession(sess *session.Session, sh int64) {
 }
 
 func (n *cgoNode) emit(ev *evData) {
+	// 事件在任意网络/分发协程触发：Go panic 会直接中止宿主进程（易语言/
+	// Python/C# 等无法感知）。锁内无 panic 路径（C 调用前已 Unlock），就地吞掉。
+	defer func() { _ = recover() }()
 	// node_stop 已发起后停止入队/回调：迟到的 SESSION_STATE 会
 	// 触发宿主侧对象释放后的 use-after-free（closeOnce 防重复）
 	n.stoppedMu.Lock()
@@ -240,7 +243,14 @@ func (n *cgoNode) emit(ev *evData) {
 // 返回节点句柄；负数表示失败，用 p2p_last_error 取错误文本。
 //
 //export p2p_node_start_impl
-func p2p_node_start_impl(server, downloadDir, name *C.char) C.longlong {
+func p2p_node_start_impl(server, downloadDir, name *C.char) (ret C.longlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	cfg := api.Config{
 		Server:      C.GoString(server),
 		DownloadDir: C.GoString(downloadDir),
@@ -284,7 +294,14 @@ func registerCgoNode(node *api.Node) *cgoNode {
 // p2p_node_id 返回节点数字 ID。
 //
 //export p2p_node_id_impl
-func p2p_node_id_impl(h C.longlong) C.longlong {
+func p2p_node_id_impl(h C.longlong) (ret C.longlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -297,7 +314,14 @@ func p2p_node_id_impl(h C.longlong) C.longlong {
 // p2p_node_key 复制 KEY 到调用方缓冲（UTF-8），返回长度；缓冲不足返回负的需求长度。
 //
 //export p2p_node_key_impl
-func p2p_node_key_impl(h C.longlong, buf *C.char, cap0 C.int) C.int {
+func p2p_node_key_impl(h C.longlong, buf *C.char, cap0 C.int) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -316,7 +340,14 @@ func p2p_node_key_impl(h C.longlong, buf *C.char, cap0 C.int) C.int {
 // p2p_node_nat 返回 NAT 类型代码（见 wire 包常量）。
 //
 //export p2p_node_nat_impl
-func p2p_node_nat_impl(h C.longlong) C.int {
+func p2p_node_nat_impl(h C.longlong) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -330,7 +361,14 @@ func p2p_node_nat_impl(h C.longlong) C.int {
 // 成功返回会话句柄，失败返回负数（打洞失败时 p2p_last_error 含完整诊断报告）。
 //
 //export p2p_connect_impl
-func p2p_connect_impl(nodeH C.longlong, peerID *C.char, key *C.char) C.longlong {
+func p2p_connect_impl(nodeH C.longlong, peerID *C.char, key *C.char) (ret C.longlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(nodeH)]
 	regMu.Unlock()
@@ -382,7 +420,14 @@ func (n *cgoNode) lookupSessionBySess(sess *session.Session) *cgoSession {
 // p2p_send 发送消息（传输级可靠）。
 //
 //export p2p_send_impl
-func p2p_send_impl(sessH C.longlong, data *C.char, length C.int) C.int {
+func p2p_send_impl(sessH C.longlong, data *C.char, length C.int) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	cs := sessions[int64(sessH)]
 	regMu.Unlock()
@@ -399,7 +444,14 @@ func p2p_send_impl(sessH C.longlong, data *C.char, length C.int) C.int {
 // p2p_send_file 发送文件（异步）。返回文件 ID（=通道号），负数失败。
 //
 //export p2p_send_file_impl
-func p2p_send_file_impl(sessH C.longlong, path *C.char) C.longlong {
+func p2p_send_file_impl(sessH C.longlong, path *C.char) (ret C.longlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	cs := sessions[int64(sessH)]
 	regMu.Unlock()
@@ -417,6 +469,12 @@ func p2p_send_file_impl(sessH C.longlong, path *C.char) C.longlong {
 //
 //export p2p_close_session_impl
 func p2p_close_session_impl(sessH C.longlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+		}
+	}()
+
 	regMu.Lock()
 	cs := sessions[int64(sessH)]
 	regMu.Unlock()
@@ -429,7 +487,14 @@ func p2p_close_session_impl(sessH C.longlong) {
 // 返回关闭的会话数；节点句柄无效返回 -1。被动连入的会话同样会被关闭。
 //
 //export p2p_close_peer_impl
-func p2p_close_peer_impl(h C.longlong, peerID *C.char) C.int {
+func p2p_close_peer_impl(h C.longlong, peerID *C.char) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -447,7 +512,14 @@ func p2p_close_peer_impl(h C.longlong, peerID *C.char) C.int {
 // 只关会话，节点继续运行，之后仍可 p2p_connect / 被连入。
 //
 //export p2p_disconnect_all_impl
-func p2p_disconnect_all_impl(h C.longlong) C.int {
+func p2p_disconnect_all_impl(h C.longlong) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -461,7 +533,14 @@ func p2p_disconnect_all_impl(h C.longlong) C.int {
 // （UTF-8），返回长度；缓冲不足返回负的需求值；失败返回 -1（错误见 p2p_last_error）。
 //
 //export p2p_rotate_key_impl
-func p2p_rotate_key_impl(h C.longlong, buf *C.char, cap0 C.int) C.int {
+func p2p_rotate_key_impl(h C.longlong, buf *C.char, cap0 C.int) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -486,6 +565,12 @@ func p2p_rotate_key_impl(h C.longlong, buf *C.char, cap0 C.int) C.int {
 //
 //export p2p_node_stop_impl
 func p2p_node_stop_impl(h C.longlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -530,7 +615,14 @@ func p2p_node_stop_impl(h C.longlong) {
 // use-after-free）；多宿主线程请自行串行化到单一轮询线程。
 //
 //export p2p_poll_event_impl
-func p2p_poll_event_impl(h C.longlong, ev *C.p2p_event) C.int {
+func p2p_poll_event_impl(h C.longlong, ev *C.p2p_event) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -581,7 +673,14 @@ func p2p_poll_event_impl(h C.longlong, ev *C.p2p_event) C.int {
 // 回调在 SDK 内部协程触发，请勿在回调中执行长时间阻塞操作。
 //
 //export p2p_set_callbacks_impl
-func p2p_set_callbacks_impl(h C.longlong, msgCB C.p2p_cb_message, stateCB C.p2p_cb_state, progCB C.p2p_cb_progress, doneCB C.p2p_cb_done) C.int {
+func p2p_set_callbacks_impl(h C.longlong, msgCB C.p2p_cb_message, stateCB C.p2p_cb_state, progCB C.p2p_cb_progress, doneCB C.p2p_cb_done) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -600,7 +699,14 @@ func p2p_set_callbacks_impl(h C.longlong, msgCB C.p2p_cb_message, stateCB C.p2p_
 // p2p_last_error 取最近一次错误文本（UTF-8），返回长度。
 //
 //export p2p_last_error_impl
-func p2p_last_error_impl(buf *C.char, cap0 C.int) C.int {
+func p2p_last_error_impl(buf *C.char, cap0 C.int) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	msg := errText()
 	if len(msg)+1 > int(cap0) {
 		return -C.int(len(msg) + 1)
@@ -632,7 +738,14 @@ func init() {
 // 返回 0=成功，-1=超时/失败。
 //
 //export p2p_send_with_ack_impl
-func p2p_send_with_ack_impl(h C.longlong, data *C.char, length C.int, timeoutMs C.int) C.int {
+func p2p_send_with_ack_impl(h C.longlong, data *C.char, length C.int, timeoutMs C.int) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	cs := sessions[int64(h)]
 	regMu.Unlock()
@@ -650,7 +763,14 @@ func p2p_send_with_ack_impl(h C.longlong, data *C.char, length C.int, timeoutMs 
 // 返回发送成功数；无活动会话返回 0；节点句柄无效返回 -1。
 //
 //export p2p_broadcast_message_impl
-func p2p_broadcast_message_impl(nodeH C.longlong, data *C.char, length C.int) C.int {
+func p2p_broadcast_message_impl(nodeH C.longlong, data *C.char, length C.int) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(nodeH)]
 	regMu.Unlock()
@@ -753,6 +873,12 @@ func startDownload(h C.longlong, url, groupKey, outputPath, sha256Hex string) C.
 //
 //export p2p_set_api_secret_impl
 func p2p_set_api_secret_impl(key *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+		}
+	}()
+
 	api.SetDefaultAPISecret(C.GoString(key))
 }
 
@@ -761,7 +887,14 @@ func p2p_set_api_secret_impl(key *C.char) {
 // deviceKey 传空则退化为 p2p_node_start 的随机一次性身份。
 //
 //export p2p_node_start_id_impl
-func p2p_node_start_id_impl(server, downloadDir, name, deviceKey *C.char) C.longlong {
+func p2p_node_start_id_impl(server, downloadDir, name, deviceKey *C.char) (ret C.longlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	cfg := api.Config{
 		Server:      C.GoString(server),
 		DownloadDir: C.GoString(downloadDir),
@@ -781,7 +914,14 @@ func p2p_node_start_id_impl(server, downloadDir, name, deviceKey *C.char) C.long
 // 返回下载任务句柄（用于 p2p_download_cancel）；进度/结果经事件回报。
 //
 //export p2p_download_file_impl
-func p2p_download_file_impl(h C.longlong, url, groupKey, outputPath *C.char) C.longlong {
+func p2p_download_file_impl(h C.longlong, url, groupKey, outputPath *C.char) (ret C.longlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	return startDownload(h, C.GoString(url), C.GoString(groupKey), C.GoString(outputPath), "")
 }
 
@@ -789,7 +929,14 @@ func p2p_download_file_impl(h C.longlong, url, groupKey, outputPath *C.char) C.l
 // 留空则以服务器上最新的同 URL 文件为准）。返回任务句柄。
 //
 //export p2p_download_file_sha_impl
-func p2p_download_file_sha_impl(h C.longlong, url, groupKey, outputPath, sha256Hex *C.char) C.longlong {
+func p2p_download_file_sha_impl(h C.longlong, url, groupKey, outputPath, sha256Hex *C.char) (ret C.longlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	return startDownload(h, C.GoString(url), C.GoString(groupKey), C.GoString(outputPath), C.GoString(sha256Hex))
 }
 
@@ -797,6 +944,12 @@ func p2p_download_file_sha_impl(h C.longlong, url, groupKey, outputPath, sha256H
 //
 //export p2p_download_cancel_impl
 func p2p_download_cancel_impl(taskH C.longlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+		}
+	}()
+
 	regMu.Lock()
 	ct := tasks[int64(taskH)]
 	regMu.Unlock()
@@ -809,7 +962,14 @@ func p2p_download_cancel_impl(taskH C.longlong) {
 // fileKey 内容锚定（自动计算整文件 SHA-256）。
 //
 //export p2p_share_file_impl
-func p2p_share_file_impl(h C.longlong, url, groupKey, path *C.char) C.longlong {
+func p2p_share_file_impl(h C.longlong, url, groupKey, path *C.char) (ret C.longlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -827,6 +987,12 @@ func p2p_share_file_impl(h C.longlong, url, groupKey, path *C.char) C.longlong {
 //
 //export p2p_set_upload_limit_impl
 func p2p_set_upload_limit_impl(h C.longlong, bps C.longlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -839,6 +1005,12 @@ func p2p_set_upload_limit_impl(h C.longlong, bps C.longlong) {
 //
 //export p2p_set_download_limit_impl
 func p2p_set_download_limit_impl(h C.longlong, bps C.longlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -851,7 +1023,14 @@ func p2p_set_download_limit_impl(h C.longlong, bps C.longlong) {
 // 设置后立即向 tracker 申报群组归属，管理台设备表“群组”列即时可见。
 //
 //export p2p_set_swarm_keys_impl
-func p2p_set_swarm_keys_impl(h C.longlong, keysJSON *C.char) C.int {
+func p2p_set_swarm_keys_impl(h C.longlong, keysJSON *C.char) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -876,7 +1055,14 @@ func p2p_set_swarm_keys_impl(h C.longlong, keysJSON *C.char) C.int {
 // 返回长度；缓冲不足返回负的需求值；节点无效返回 -1（错误文本经 p2p_last_error）。
 //
 //export p2p_group_members_impl
-func p2p_group_members_impl(h C.longlong, group *C.char, page C.int, size C.int, buf *C.char, cap0 C.int) C.int {
+func p2p_group_members_impl(h C.longlong, group *C.char, page C.int, size C.int, buf *C.char, cap0 C.int) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -900,6 +1086,12 @@ func p2p_group_members_impl(h C.longlong, group *C.char, page C.int, size C.int,
 //
 //export p2p_set_download_workers_impl
 func p2p_set_download_workers_impl(n C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+		}
+	}()
+
 	swarm.SetDefaultDownloadWorkers(int(n))
 }
 
@@ -907,7 +1099,14 @@ func p2p_set_download_workers_impl(n C.int) {
 // 返回长度；缓冲不足返回负的需求值。
 //
 //export p2p_get_stats_impl
-func p2p_get_stats_impl(h C.longlong, buf *C.char, cap0 C.int) C.int {
+func p2p_get_stats_impl(h C.longlong, buf *C.char, cap0 C.int) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
@@ -927,7 +1126,14 @@ func p2p_get_stats_impl(h C.longlong, buf *C.char, cap0 C.int) C.int {
 // 返回长度；缓冲不足返回负的需求值。
 //
 //export p2p_diagnose_impl
-func p2p_diagnose_impl(h C.longlong, buf *C.char, cap0 C.int) C.int {
+func p2p_diagnose_impl(h C.longlong, buf *C.char, cap0 C.int) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
+		}
+	}()
+
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
