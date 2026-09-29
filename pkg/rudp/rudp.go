@@ -315,7 +315,7 @@ func (c *Conn) Write(b []byte) (int, error) {
 
 // WriteFlush 异步写入并注册"传输级送达"回调：对端确认收到（累计或 SACK）后触发，
 // 通道关闭或出错时以错误触发。契约：回调恰好触发一次——即便写入在入口即失败
-//（通道已死）也会同步以错误触发；依赖回调收尾的调用方因此不会挂死。
+// （通道已死）也会同步以错误触发；依赖回调收尾的调用方因此不会挂死。
 func (c *Conn) WriteFlush(b []byte, onFlush func(error)) int {
 	n, _ := c.write(b, onFlush)
 	return n
@@ -757,12 +757,12 @@ func (c *Conn) HandleAck(ack, sack uint32, wnd uint16, now time.Time) {
 	//（大窗口丢包期 CPU 放大 + 无谓重复重传）。缺口只可能 ≥ 当前累计 ack
 	//（小于 ack 的段已被确认释放），故 [lowUnacked, ack+32) 恰是有效全区间。
 	highest := c.highSacked
-	if highest > 0 && !c.p.StreamMode {
+	// 扫描守卫与上方累计确认释放同构：模 2^32 距离内 ack 领先才扫。
+	// 陈旧 ack（落后 lowUnacked 半圈以上）直接跳过；步进等值终止
+	// （seq != ack+33）在回绕点附近依然正确，裸比较则会漏扫。
+	if highest > 0 && !c.p.StreamMode && ack-c.lowUnacked < 1<<31 {
 		limit := ack + 33
-		if highest < limit {
-			limit = highest
-		}
-		for seq := c.lowUnacked; seq < limit; seq++ {
+		for seq := c.lowUnacked; seq != limit; seq++ {
 			seg, ok := c.unacked[seq]
 			if !ok || seg.sacked {
 				continue

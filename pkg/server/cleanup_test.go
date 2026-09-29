@@ -19,6 +19,7 @@ func newOpsTestServer(fc *FileConfig) *Server {
 		devices:       make(map[uint32]*device),
 		chalsByKey:    make(map[string]*challenge),
 		rl:            newRateLimiter(),
+		webRL:         newRateLimiter(),
 		punchAcks:     make(map[string]chan struct{}),
 		closed:        make(chan struct{}),
 		replaySeen:    make(map[string]time.Time),

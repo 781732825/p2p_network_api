@@ -1075,15 +1075,6 @@ func (n *Node) handlePunchReqWithNonce(ctrlID uint32, ctrlPublic *net.UDPAddr, c
 		if tcpTimeout <= 0 {
 			tcpTimeout = 10 * time.Second
 		}
-		var tcpEndpoints []*endpoint.StreamEndpoint
-		var keptTCP *endpoint.StreamEndpoint
-		defer func() {
-			for _, tr := range tcpEndpoints {
-				if tr != keptTCP {
-					_ = tr.Close()
-				}
-			}
-		}()
 		hsID, hsCh := n.hub.Listen()
 		defer n.hub.Unlisten(hsID)
 		reportDone := make(chan *natdisco.Report, 1)
@@ -1111,18 +1102,6 @@ func (n *Node) handlePunchReqWithNonce(ctrlID uint32, ctrlPublic *net.UDPAddr, c
 				if tr == nil {
 					tr = n.ep
 				}
-				if sep, ok := tr.(*endpoint.StreamEndpoint); ok {
-					found := false
-					for _, existing := range tcpEndpoints {
-						if existing == sep {
-							found = true
-							break
-						}
-					}
-					if !found {
-						tcpEndpoints = append(tcpEndpoints, sep)
-					}
-				}
 				var s *session.Session
 				var err error
 				for _, k := range authKeys {
@@ -1136,11 +1115,17 @@ func (n *Node) handlePunchReqWithNonce(ctrlID uint32, ctrlPublic *net.UDPAddr, c
 					}
 				}
 				if err != nil {
+					// 全部密钥均不匹配：该 HS1 不属于本节点，关闭流连接——
+					// 共享监听下它可能是别的 punch 正在握手的对端，此处不
+					// 认领也不长期持有；本端点由其归属方（或对端）收尾。
+					if sep, ok := tr.(*endpoint.StreamEndpoint); ok {
+						_ = sep.Close()
+					}
 					n.logf("握手失败（来自 %s）: %v", ev.Addr, err)
 					continue
 				}
 				if sep, ok := tr.(*endpoint.StreamEndpoint); ok {
-					keptTCP = sep
+					// 会话存活期间保持流端点，会话结束即关闭
 					go func() { <-s.Done(); _ = sep.Close() }()
 				}
 				n.trackSession(s)
@@ -1235,6 +1220,11 @@ func (n *Node) Close() {
 // ensureTCPPunchListener 返回节点级共享的 TCP 回退监听（懒创建）。
 // 返回 nil 表示本地端口绑定失败（本连接无 TCP 回退可用，不影响 UDP 打洞）。
 func (n *Node) ensureTCPPunchListener() net.Listener {
+	select {
+	case <-n.closed:
+		return nil // 节点已关闭：不得重建监听（否则 accept 协程永久泄漏）
+	default:
+	}
 	n.tcpPunchMu.Lock()
 	defer n.tcpPunchMu.Unlock()
 	if n.tcpPunchLn != nil {
@@ -1257,6 +1247,11 @@ func (n *Node) ensureTCPPunchListener() net.Listener {
 func (n *Node) tcpPunchAcceptLoop(ln net.Listener) {
 	errBackoff := 0
 	for {
+		select {
+		case <-n.closed:
+			return
+		default:
+		}
 		conn, err := ln.Accept()
 		if err != nil {
 			select {

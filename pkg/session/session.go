@@ -300,8 +300,7 @@ func (s *Session) lookupConn(ch uint16) *rudp.Conn {
 
 // releaseFileChannel 回收文件通道：关闭 rudp 连接（发送泵协程随之退出）
 // 并从会话连接表删除，通道号空间得以保住上限语义。
-// 仅发送侧调用——接收侧只 Close 不删除：迟到的重发 header 是数据帧，
-// 走 getConn 会重建连接；关闭后的 conn 留在表里可无害吸收这些帧。
+// 仅发送侧调用。
 func (s *Session) releaseFileChannel(ch uint16) {
 	s.connsMu.Lock()
 	c := s.conns[ch]
@@ -310,6 +309,20 @@ func (s *Session) releaseFileChannel(ch uint16) {
 	if c != nil {
 		_ = c.Close()
 	}
+}
+
+// releaseRecvChannel 接收侧回收：立即关闭（发送泵退出），宽限期后出表。
+// 不能立即删——迟到的重发 header 是数据帧，走 getConn 会重建连接并泄漏
+// 发送泵；宽限 30s 覆盖重发窗口，出表时校验身份防止误删重建的新连接。
+func (s *Session) releaseRecvChannel(ch uint16, c *rudp.Conn) {
+	_ = c.Close()
+	time.AfterFunc(30*time.Second, func() {
+		s.connsMu.Lock()
+		if s.conns[ch] == c {
+			delete(s.conns, ch)
+		}
+		s.connsMu.Unlock()
+	})
 }
 
 // allocChannel 分配本端拥有的文件通道号（发起方偶数、应答方奇数，避免冲突）。

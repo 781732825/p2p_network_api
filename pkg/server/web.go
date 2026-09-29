@@ -185,7 +185,7 @@ func (s *Server) publicLimit(next http.HandlerFunc) http.HandlerFunc {
 		if err != nil {
 			host = r.RemoteAddr
 		}
-		if host != "" && !s.rl.allow("http|"+host, 60, time.Minute) {
+		if host != "" && !s.webRL.allow("http|"+host, 60, time.Minute) {
 			http.Error(w, `{"error":"too many requests"}`, http.StatusTooManyRequests)
 			return
 		}

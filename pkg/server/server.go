@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -145,6 +146,7 @@ type Server struct {
 	chalsByKey map[string]*challenge
 	idCount    map[int]int // 各长度已分配 ID 数（4~8 位）
 	rl         *rateLimiter
+	webRL      *rateLimiter // Web 公开端点独立限流：与 UDP 信令分表，防单面泛洪跨面拒绝服务
 	// 打洞通知的确认等待表：键 = 挑战 nonce 的十六进制串
 	punchAcks map[string]chan struct{}
 	rng       *rand.Rand
@@ -241,6 +243,7 @@ func Run(cfg Config) error {
 			chalsByKey:  make(map[string]*challenge),
 			idCount:     make(map[int]int),
 			rl:          newRateLimiter(),
+			webRL:       newRateLimiter(),
 			punchAcks:   make(map[string]chan struct{}),
 			rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
 			closed:      make(chan struct{}),
@@ -589,6 +592,10 @@ func sameUDPAddr(a *net.UDPAddr, b string) bool {
 	host, portStr, err := net.SplitHostPort(b)
 	if err != nil {
 		return false
+	}
+	// 链路本地 IPv6 带 zone（fe80::1%eth0）：ParseIP 不接受，剥掉后比较
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
 	}
 	bip := net.ParseIP(host)
 	if bip == nil {

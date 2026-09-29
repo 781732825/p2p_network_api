@@ -296,9 +296,9 @@ func (s *Session) readFile(ch uint16) {
 		delete(s.readers, ch)
 		s.finished[ch] = true
 		s.fmu.Unlock()
-		// 接收侧终端态关闭通道连接（只关不删，见 releaseFileChannel 注释）：
+		// 接收侧终端态回收通道（宽限出表，见 releaseRecvChannel 注释）：
 		// 否则发送泵随会话存活，长会话多次失败同样累积
-		_ = conn.Close()
+		s.releaseRecvChannel(ch, conn)
 		s.logf("文件接收失败: %s", msg)
 		if cb := s.getFileDone(); cb != nil {
 			res := FileResult{FileID: ch, Name: rf.name, OK: false, Err: msg}
@@ -504,7 +504,7 @@ func (s *Session) readFile(ch uint16) {
 		res := FileResult{FileID: ch, Name: rf.name, OK: true}
 		s.dispatch(func() { cb(res) })
 	}
-	_ = conn.Close() // 接收完成：关闭通道连接（只关不删，吸收迟到重发帧）
+	s.releaseRecvChannel(ch, conn) // 接收完成：宽限出表
 }
 
 // ---------- 进度 ----------
