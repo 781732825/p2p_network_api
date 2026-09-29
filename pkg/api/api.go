@@ -448,7 +448,21 @@ func (n *Node) NATType() uint8 { return n.natType }
 // OnSession 注册新会话回调：主动 Connect（含 TCP 回退）与被连入、自动重连
 // 产生的新会话都会触发一次。回调在会话握手完成后、返回给调用方前同步执行，
 // 应保持轻量（耗时操作自行开协程）。
-func (n *Node) OnSession(fn func(*session.Session)) { n.onSession = fn }
+// OnSession 注册新会话回调（可随时调用；节点运行后注册同样安全——
+// 字段经 sessMu 保护，此前裸赋值与 punch/入站协程的读取构成数据竞争）。
+func (n *Node) OnSession(fn func(*session.Session)) {
+	n.sessMu.Lock()
+	n.onSession = fn
+	n.sessMu.Unlock()
+}
+
+// onSessionOnce 快照当前回调（未注册返回 nil）。调用方不得长期持有锁。
+func (n *Node) onSessionOnce() func(*session.Session) {
+	n.sessMu.Lock()
+	fn := n.onSession
+	n.sessMu.Unlock()
+	return fn
+}
 
 // BroadcastMessage 向当前所有已建立会话的连接群发消息（传输级可靠）。
 // 返回发送成功数；无活动会话返回 0。部分成功时返回 sent>0 且 err!=nil
@@ -709,8 +723,8 @@ func (n *Node) connect(peerID uint32, key string, autoWatch bool) (*session.Sess
 		}
 		n.trackSession(sess)
 		// 与入站/重连路径一致：主动 Connect 建立的会话同样通知应用
-		if n.onSession != nil {
-			n.onSession(sess)
+		if fn := n.onSessionOnce(); fn != nil {
+			fn(sess)
 		}
 		sessionSuccess = true
 		transport = "udp"
@@ -750,8 +764,8 @@ func (n *Node) connect(peerID uint32, key string, autoWatch bool) (*session.Sess
 	report.Outcome += "；UDP 打洞失败，已自动回退 TCP 直连"
 	n.logf("TCP 直连成功（TCP 模式会话）")
 	n.trackSession(sess)
-	if n.onSession != nil {
-		n.onSession(sess)
+	if fn := n.onSessionOnce(); fn != nil {
+		fn(sess)
 	}
 	sessionSuccess = true
 	transport = "tcp"
@@ -1001,8 +1015,8 @@ func (n *Node) watchLink(sess *session.Session, peerID uint32, key string) {
 			}
 		}
 		// trackSession 已在 connect 内完成（此前此处重复注册，OnClosed 多播下会双重清理）
-		if n.onSession != nil {
-			n.onSession(sess2)
+		if fn := n.onSessionOnce(); fn != nil {
+			fn(sess2)
 		}
 		go n.watchLink(sess2, peerID, key)
 		return
@@ -1129,8 +1143,8 @@ func (n *Node) handlePunchReqWithNonce(ctrlID uint32, ctrlPublic *net.UDPAddr, c
 					go func() { <-s.Done(); _ = sep.Close() }()
 				}
 				n.trackSession(s)
-				if n.onSession != nil {
-					n.onSession(s)
+				if fn := n.onSessionOnce(); fn != nil {
+					fn(s)
 				}
 				return
 			case <-time.After(500 * time.Millisecond):
