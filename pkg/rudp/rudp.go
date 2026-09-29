@@ -314,7 +314,8 @@ func (c *Conn) Write(b []byte) (int, error) {
 }
 
 // WriteFlush 异步写入并注册"传输级送达"回调：对端确认收到（累计或 SACK）后触发，
-// 通道关闭或出错时以错误触发。
+// 通道关闭或出错时以错误触发。契约：回调恰好触发一次——即便写入在入口即失败
+//（通道已死）也会同步以错误触发；依赖回调收尾的调用方因此不会挂死。
 func (c *Conn) WriteFlush(b []byte, onFlush func(error)) int {
 	n, _ := c.write(b, onFlush)
 	return n
@@ -329,10 +330,18 @@ func (c *Conn) write(b []byte, onFlush func(error)) (int, error) {
 	}
 	var frames []Frame
 	var flushSeq uint32
+	// writeErr 出口：回调尚未入 flushQ（注册在正常路径末尾），必须就地以
+	// 错误触发一次，保证"回调恰好一次"契约。
+	writeErr := func(n int, err error) (int, error) {
+		c.mu.Unlock()
+		if onFlush != nil {
+			onFlush(err)
+		}
+		return n, err
+	}
 	c.mu.Lock()
 	if err := c.writeBlocked(); err != nil {
-		c.mu.Unlock()
-		return 0, err
+		return writeErr(0, err)
 	}
 	total := len(b)
 	n := 0
@@ -357,14 +366,12 @@ func (c *Conn) write(b []byte, onFlush func(error)) (int, error) {
 				frames = frames[:0]
 				c.mu.Lock()
 				if err := c.writeBlocked(); err != nil {
-					c.mu.Unlock()
-					return n, err
+					return writeErr(n, err)
 				}
 			}
 			c.cond.Wait()
 			if err := c.writeBlocked(); err != nil {
-				c.mu.Unlock()
-				return n, err
+				return writeErr(n, err)
 			}
 		}
 		sz := total - n

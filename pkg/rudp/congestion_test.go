@@ -66,16 +66,25 @@ func TestCongestionLossCollapsesWindow(t *testing.T) {
 		t.Fatalf("precondition: window never grew (max=%d)", base)
 	}
 	// 注入 60% 单向丢包：RTO 超时坍缩（ssthresh=cwnd/2, cwnd 减半）。
-	// 单写超时须覆盖完整重传退避梯子（200ms 倍增至 3s × MaxRTX ≈ 27s），
-	// 否则慢而不死的合法路径会被误判卡死（CI 上 15s 曾误报）。
+	// 单写超时须覆盖完整重传退避梯子（200ms 倍增至 3s × MaxRTX ≈ 27s）；
+	// 另注意：通道被判死后 WriteFlush 在入口即返回、回调不触发，须先探测
+	// 通道死活再判定是否真卡死（CI 上曾两度误报）。
 	p.lossA = 0.6
 	payload := randBytes(1000)
-	for i := 0; i < 10; i++ {
+	alive := true
+	for i := 0; i < 10 && alive; i++ {
 		fl := make(chan struct{})
 		p.a.WriteFlush(payload, func(err error) { close(fl) })
 		select {
 		case <-fl:
 		case <-time.After(60 * time.Second):
+			if _, err := p.a.Write([]byte{0}); err != nil {
+				// 重传超限判死：坍缩必然先于判死发生（rtx≥2 即坍缩），
+				// 直接进入下方 CWND 断言
+				t.Logf("conn died under loss: %v", err)
+				alive = false
+				break
+			}
 			t.Fatal("write stuck under loss")
 		}
 	}

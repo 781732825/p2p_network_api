@@ -58,3 +58,23 @@ func TestInOrderReadQBounded(t *testing.T) {
 		t.Fatal("stalled receiver conn must be closed")
 	}
 }
+
+// 回归：WriteFlush 契约为"回调恰好触发一次"——通道判死后写入在入口即失败，
+// 此前回调不触发，依赖回调收尾的调用方（测试/上层等待循环）会挂死。
+func TestWriteFlushCallbackFiresOnDeadConn(t *testing.T) {
+	c := NewConn(1, DefaultParams(), func(Frame) {})
+	if _, err := c.Write([]byte("x")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	c.Close() // 判死
+	done := make(chan error, 1)
+	c.WriteFlush([]byte("y"), func(err error) { done <- err })
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("dead conn flush must report error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("onFlush must fire exactly once even on dead conn")
+	}
+}
