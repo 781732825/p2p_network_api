@@ -153,8 +153,9 @@ type Server struct {
 	rng       *rand.Rand
 	closed    chan struct{}
 	// 信令防重放：nonce → 首见时间（超窗口清理）
-	replayMu   sync.Mutex
-	replaySeen map[string]time.Time
+	replayMu    sync.Mutex
+	replaySeen  map[string]time.Time
+	replaySwept time.Time // 上次全表清理时刻（限频，避免高吞吐下每包全表扫）
 	// 已授权连接结果报告：challenge → reporter/target 关联。
 	connectAuthMu sync.Mutex
 	connectAuth   map[string]*connectAuth
@@ -442,14 +443,10 @@ func (s *Server) replayOK(ts int64, nonce []byte) (ok, stale bool) {
 	if _, dup := s.replaySeen[key]; dup {
 		return false, false
 	}
-	s.replaySeen[key] = now
-	// 惰性清理过期 nonce + 硬上限：长窗口（默认 1440 分钟）+ 高合法速率下
-	// 窗口内条目全部未过期、惰性清理失效，无上限则 map 无界增长。
-	// 超限时拒收新 nonce（该包按重放处理）：容量换安全，HMAC+限速仍兜底。
-	if len(s.replaySeen) > maxReplaySeen {
-		return false, false
-	}
-	if len(s.replaySeen) > 4096 {
+	// 惰性清理过期 nonce，限频：>4096 时每秒至多全表扫一次
+	//（此前每包全表扫，高吞吐下是数万条 × 每包的纯浪费）。
+	if len(s.replaySeen) > 4096 && now.Sub(s.replaySwept) >= time.Second {
+		s.replaySwept = now
 		cutoff := now.Add(-win)
 		for k, t0 := range s.replaySeen {
 			if t0.Before(cutoff) {
@@ -457,6 +454,14 @@ func (s *Server) replayOK(ts int64, nonce []byte) (ok, stale bool) {
 			}
 		}
 	}
+	// 硬上限：清理后仍满则拒收新 nonce（该包按重放处理）且【不插入】。
+	// 必须先判满再插入——此前先插入后判限，超限后惰性清理永不可达：
+	// map 每包 +1 无界增长，同时所有新包被当重放丢弃，一次泛洪即可
+	// 永久打瘫信令。HMAC+限速仍兜底。
+	if len(s.replaySeen) >= maxReplaySeen {
+		return false, false
+	}
+	s.replaySeen[key] = now
 	return true, false
 }
 
@@ -533,6 +538,7 @@ func (s *Server) sample() {
 
 // tcpObserveLoop 接收客户端 TCP 观测拨入：4 字节设备 ID，记录其公网 TCP 映射。
 func (s *Server) tcpObserveLoop(ln net.Listener) {
+	errBackoff := 0 // 持续 Accept 错误退避（fd 耗尽等）：不退避则 100% CPU 忙旋
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -541,8 +547,13 @@ func (s *Server) tcpObserveLoop(ln net.Listener) {
 				return
 			default:
 			}
+			errBackoff++
+			if errBackoff > 100 {
+				time.Sleep(10 * time.Millisecond)
+			}
 			continue
 		}
+		errBackoff = 0
 		go func(c net.Conn) {
 			defer c.Close()
 			c.SetReadDeadline(time.Now().Add(3 * time.Second))
