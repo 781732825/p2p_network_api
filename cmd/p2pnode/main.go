@@ -170,6 +170,14 @@ func main() {
 
 	var sessions []*sessEntry
 	var current *sessEntry
+	// current 在网络协程（attach）与 stdin 协程（use/命令）之间共享，
+	// 全部读写必须经 outMu：直接读是数据竞争，最坏消息发错会话。
+	getCurrent := func() *sessEntry {
+		outMu.Lock()
+		c := current
+		outMu.Unlock()
+		return c
+	}
 
 	attach := func(se *sessEntry) {
 		outMu.Lock()
@@ -255,12 +263,13 @@ func main() {
 			}
 			attach(&sessEntry{sess: s, sent: map[uint16]bool{}})
 		case "send":
-			if current == nil {
+			cur := getCurrent()
+			if cur == nil {
 				fmt.Println("无当前会话，先 connect")
 				break
 			}
 			text := strings.TrimSpace(strings.TrimPrefix(line, "send"))
-			if err := current.sess.SendMessage([]byte(text)); err != nil {
+			if err := cur.sess.SendMessage([]byte(text)); err != nil {
 				fmt.Println("发送失败:", err)
 			}
 		case "broadcast":
@@ -272,12 +281,13 @@ func main() {
 				fmt.Printf("群发完成: %d 个活动会话收到\n", sent)
 			}
 		case "ack":
-			if current == nil {
+			cur := getCurrent()
+			if cur == nil {
 				fmt.Println("无当前会话，先 connect")
 				break
 			}
 			text := strings.TrimSpace(strings.TrimPrefix(line, "ack"))
-			if err := current.sess.SendMessageWithAck([]byte(text), 5*time.Second); err != nil {
+			if err := cur.sess.SendMessageWithAck([]byte(text), 5*time.Second); err != nil {
 				fmt.Println("未获确认:", err)
 			} else {
 				fmt.Println("对方已确认收到")
@@ -287,15 +297,16 @@ func main() {
 				fmt.Println("用法: sendfile <路径>")
 				break
 			}
-			if current == nil {
+			cur := getCurrent()
+			if cur == nil {
 				fmt.Println("无当前会话，先 connect")
 				break
 			}
-			fid, err := current.sess.SendFile(fields[1])
+			fid, err := cur.sess.SendFile(fields[1])
 			if err != nil {
 				fmt.Println("发送失败:", err)
 			} else {
-				current.markSent(fid)
+				cur.markSent(fid)
 				fmt.Printf("文件传输已启动 (fileID=%d)\n", fid)
 			}
 		case "stats":
@@ -444,7 +455,7 @@ func main() {
 			fmt.Printf("任务 #%d 已请求取消\n", e.id)
 		case "share":
 			// share <文件路径> [源URL] [群组密钥] —— 把本地文件做种共享
-			// 源URL 可选（作为 HTTP 兜底源，留空 = 纯 P2P）
+			// 源URL 可选（登记进清单，供下载方做 HTTP 兜底；留空 = 纯 P2P 共享）
 			if len(fields) < 2 {
 				fmt.Println("用法: share <文件路径> [源URL] [群组密钥]")
 				break
@@ -511,8 +522,8 @@ func main() {
 			outMu.Unlock()
 			fmt.Println("当前会话:", remote)
 		case "close":
-			if current != nil {
-				current.sess.Close()
+			if cur := getCurrent(); cur != nil {
+				cur.sess.Close()
 				fmt.Println("已关闭当前会话")
 			}
 		case "disconnect":
@@ -558,7 +569,7 @@ func printHelp() {
   ack <文本>                  发送需确认回执的消息
   broadcast <文本>            群发消息给全部会话
   sendfile <路径>             向当前会话发送文件
-  share <文件路径> [源URL] [群组密钥]  做种共享（源URL = HTTP 兜底源，留空为纯 P2P）
+  share <文件路径> [源URL] [群组密钥]  做种共享（源URL 登记进清单供下载方 HTTP 兜底，留空为纯 P2P）
   shared                      查看本机已共享文件
   download <URL> [群组] [SHA256]      下载（支持 swarm 群组与完整性校验）
   downloads                   查看下载任务列表
