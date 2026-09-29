@@ -36,6 +36,10 @@ const (
 	DefaultMTU  = 1200 // 单个 UDP 包上限（避免 IP 分片）
 
 	FlagFIN = 0x01 // 序号占用型结束标记
+
+	// StreamMode 对端失联逃生阈值：流模式无 RTO 重传，最老未确认段
+	// 停滞超过该时长即判死通道，避免窗口满 + 对端死亡时写方永久阻塞。
+	streamStallTimeout = 30 * time.Second
 )
 
 var (
@@ -786,7 +790,24 @@ func (c *Conn) Tick(now time.Time) {
 			c.needAck = false
 		}
 		if c.p.StreamMode {
-			// 流载体：可靠由载体保证，无需 RTO 重传/拥塞坍缩
+			// 流载体：可靠由载体保证，无需 RTO 重传/拥塞坍缩；但必须保留
+			// 对端失联逃生——窗口满 + 对端死亡时 WriteFlush 的 cond.Wait
+			// 没有任何唤醒来源，会话将永久卡死。最老未确认段超过
+			// streamStallTimeout 仍未被确认即判死关闭（closeWith 会
+			// 广播唤醒全部等待者）。
+			if len(c.unacked) > 0 {
+				var oldest time.Time
+				for _, seg := range c.unacked {
+					if oldest.IsZero() || seg.sent.Before(oldest) {
+						oldest = seg.sent
+					}
+				}
+				if now.Sub(oldest) >= streamStallTimeout {
+					c.mu.Unlock()
+					c.closeWith(errors.New("p2p: stream stalled (peer unresponsive)"))
+					return
+				}
+			}
 			c.mu.Unlock()
 			c.sendAll(frames)
 			return
