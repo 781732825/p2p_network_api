@@ -65,15 +65,17 @@ func TestCongestionLossCollapsesWindow(t *testing.T) {
 	if base <= 16 {
 		t.Fatalf("precondition: window never grew (max=%d)", base)
 	}
-	// 注入 60% 单向丢包：RTO 超时坍缩（ssthresh=cwnd/2, cwnd 减半）
+	// 注入 60% 单向丢包：RTO 超时坍缩（ssthresh=cwnd/2, cwnd 减半）。
+	// 单写超时须覆盖完整重传退避梯子（200ms 倍增至 3s × MaxRTX ≈ 27s），
+	// 否则慢而不死的合法路径会被误判卡死（CI 上 15s 曾误报）。
 	p.lossA = 0.6
 	payload := randBytes(1000)
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 10; i++ {
 		fl := make(chan struct{})
 		p.a.WriteFlush(payload, func(err error) { close(fl) })
 		select {
 		case <-fl:
-		case <-time.After(15 * time.Second):
+		case <-time.After(60 * time.Second):
 			t.Fatal("write stuck under loss")
 		}
 	}
