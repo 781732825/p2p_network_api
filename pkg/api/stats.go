@@ -82,17 +82,6 @@ func (r *DiagReport) String() string {
 	return b.String()
 }
 
-// tcpFeasible TCP 回退可行性结论。
-func tcpFeasible(r *DiagReport) string {
-	if !r.ServerOK {
-		return "不可评估（服务器不可达）\n"
-	}
-	if !r.TCPObserveOK {
-		return "不可用（服务器 TCP 观测端口不可达，TCP 打洞缺少公网候选）\n"
-	}
-	return fmt.Sprintf("可用（观测端口 RTT %s，UDP 失败时自动回退）\n", r.TCPObserveRTT.Round(time.Millisecond))
-}
-
 func (r *DiagReport) minRTT() time.Duration {
 	var m time.Duration
 	for i, d := range r.ServerRTTs {
@@ -126,8 +115,8 @@ func (n *Node) Diagnose() *DiagReport {
 	if conn, err := tcpDialer.Dial("tcp", n.cfg.Server); err == nil {
 		var buf [4]byte
 		binary.LittleEndian.PutUint32(buf[:], n.id.Load()) // 上报身份，顺带刷新本机 TCP 公网映射
-		conn.Write(buf[:])
-		conn.Close()
+		_, _ = conn.Write(buf[:])
+		_ = conn.Close()
 		rep.TCPObserveOK = true
 		rep.TCPObserveRTT = time.Since(tcpStart)
 	}

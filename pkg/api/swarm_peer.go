@@ -103,10 +103,10 @@ func (n *Node) ConnectSwarm(peerID uint32, groupKey string) (*session.Session, e
 	})
 	sess, err := session.InitiateWithChallenge(n.hub, sep, conn.RemoteAddr(), groupKey, challenge, n.sessParams())
 	if err != nil {
-		sep.Close()
+		_ = sep.Close()
 		return nil, err
 	}
-	go func() { <-sess.Done(); sep.Close() }()
+	go func() { <-sess.Done(); _ = sep.Close() }()
 	n.trackSession(sess)
 	sessionSuccess = true
 	transport = "tcp"

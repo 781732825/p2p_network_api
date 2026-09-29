@@ -56,8 +56,14 @@ func (r *Report) String() string {
 
 func reuseAddr(network, address string, c syscall.RawConn) error {
 	return c.Control(func(fd uintptr) {
-		setReuse(fd)
+		_ = setReuse(fd)
 	})
+}
+
+// PunchListenConfig 返回打洞端口监听用的 ListenConfig（SO_REUSEADDR）。
+// 供节点级共享 TCP 回退监听复用同一端口语义。
+func PunchListenConfig() net.ListenConfig {
+	return net.ListenConfig{Control: reuseAddr}
 }
 
 // Listen 应答方：在本地打洞端口监听，接受发起方的第一条拨入连接。
@@ -129,7 +135,7 @@ func Listen(localPort int, timeout time.Duration, stop <-chan struct{}, logf fun
 	var ln net.Listener
 	var err error
 	for i := 0; i < 10; i++ {
-		ln, err = lc.Listen(nil, "tcp", fmt.Sprintf(":%d", localPort))
+		ln, err = lc.Listen(context.TODO(), "tcp", fmt.Sprintf(":%d", localPort))
 		if err == nil {
 			break
 		}
@@ -144,7 +150,7 @@ func Listen(localPort int, timeout time.Duration, stop <-chan struct{}, logf fun
 		rep.Outcome = fmt.Sprintf("本地 TCP 监听失败: %v%s", err, dumpPortHolders(localPort))
 		return nil, rep
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	if ta, ok := ln.Addr().(*net.TCPAddr); ok {
 		rep.LocalPort = ta.Port
 	}
@@ -163,7 +169,7 @@ func Listen(localPort int, timeout time.Duration, stop <-chan struct{}, logf fun
 		select {
 		case resC <- conn:
 		case <-done:
-			conn.Close()
+			_ = conn.Close()
 		}
 	}()
 

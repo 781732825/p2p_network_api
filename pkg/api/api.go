@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -127,9 +128,15 @@ type Node struct {
 	mu        sync.Mutex
 	punchers  map[*natdisco.Puncher]bool
 	punchReqs map[string]struct{}
-	tcpStops  map[chan struct{}]*sync.Once
 	sessMu    sync.Mutex
 	sessSet   map[*session.Session]struct{}
+
+	// TCP 回退共享监听：节点级懒创建、生命周期内常驻。此前每次 punch 各自
+	// tcpunch.Listen 同一端口，第二个并发请求 EADDRINUSE 重试 ~2s 后放弃，
+	// 该连接没有 TCP 回退可用；共享监听接受多条拨入，经握手 hub 路由。
+	tcpPunchMu  sync.Mutex
+	tcpPunchLn  net.Listener
+	tcpPunchEps map[*endpoint.StreamEndpoint]struct{}
 	// watchGen（wgMu 保护下的 watchGlobalGen/watchPeerGen）：主动断开时递增，
 	// 使在途的 watchLink 自动重连作废——否则断开与重连尝试窗口重叠时，
 	// 重连成功的新会话会把刚断开的连接悄悄拉回来
@@ -169,7 +176,7 @@ func StartNode(cfg Config) (*Node, error) {
 	if cfg.MTU <= 0 {
 		cfg.MTU = 1200
 	}
-	n := &Node{cfg: cfg, hub: session.NewHSHub(), punchers: make(map[*natdisco.Puncher]bool), punchReqs: make(map[string]struct{}), tcpStops: make(map[chan struct{}]*sync.Once), sessSet: make(map[*session.Session]struct{}), swarmFiles: make(map[string]*swarmShare), swarmBad: make(map[uint32]swarmBadEntry), dlTasks: make(map[*swarm.DownloadTask]struct{}), closed: make(chan struct{}), logf: cfg.Logf}
+	n := &Node{cfg: cfg, hub: session.NewHSHub(), punchers: make(map[*natdisco.Puncher]bool), punchReqs: make(map[string]struct{}), tcpPunchEps: make(map[*endpoint.StreamEndpoint]struct{}), sessSet: make(map[*session.Session]struct{}), swarmFiles: make(map[string]*swarmShare), swarmBad: make(map[uint32]swarmBadEntry), dlTasks: make(map[*swarm.DownloadTask]struct{}), closed: make(chan struct{}), logf: cfg.Logf}
 	n.watchPeerGen = make(map[uint32]uint64)
 
 	serverAddr, err := net.ResolveUDPAddr("udp", cfg.Server)
@@ -252,7 +259,7 @@ func StartNode(cfg Config) (*Node, error) {
 	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, st.Key, runtime.GOOS, runtime.GOARCH, "1",
 		secure.RegisterSig(n.priv, n.pub, salt, proofHash, st.Name, st.Key))
 	if err != nil {
-		n.ep.Close()
+		_ = n.ep.Close()
 		return nil, fmt.Errorf("p2p: register: %w", err)
 	}
 	n.id.Store(id)
@@ -272,7 +279,7 @@ func StartNode(cfg Config) (*Node, error) {
 	sig := secure.LoginSig(n.priv, n.id.Load(), ts)
 	public, _, err := n.sigc.Login(n.id.Load(), ts, sig, wire.NATUnknown, cands)
 	if err != nil {
-		n.ep.Close()
+		_ = n.ep.Close()
 		return nil, fmt.Errorf("p2p: login: %w", err)
 	}
 	n.logf("已上线，服务器观测公网地址: %s", public)
@@ -308,7 +315,7 @@ func (n *Node) refreshSecurity() {
 	if err != nil {
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var sec struct {
 		Enabled   bool   `json:"enabled"`
 		WindowMin int    `json:"window_min"`
@@ -735,11 +742,11 @@ func (n *Node) connect(peerID uint32, key string, autoWatch bool) (*session.Sess
 	n.logf("TCP 通路就绪，开始握手（本端 %s 对端 %s）", sep.LocalAddr(), conn.RemoteAddr())
 	sess, err := session.InitiateWithChallenge(n.hub, sep, conn.RemoteAddr(), key, challenge, n.sessParams())
 	if err != nil {
-		sep.Close()
+		_ = sep.Close()
 		report.Outcome += "；UDP 失败后 TCP 通路已建立但握手未完成（KEY 不匹配？）"
 		return nil, report, err
 	}
-	go func() { <-sess.Done(); sep.Close() }() // 流端点随会话存活
+	go func() { <-sess.Done(); _ = sep.Close() }() // 流端点随会话存活
 	report.Outcome += "；UDP 打洞失败，已自动回退 TCP 直连"
 	n.logf("TCP 直连成功（TCP 模式会话）")
 	n.trackSession(sess)
@@ -797,7 +804,7 @@ func (n *Node) tcpObserve(serverAddr *net.UDPAddr) {
 	var buf [4]byte
 	binary.LittleEndian.PutUint32(buf[:], n.id.Load())
 	if _, err := conn.Write(buf[:]); err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return
 	}
 	// 等服务器（读后即关）先发 FIN，本端被动关闭——本机不留 TIME_WAIT。
@@ -805,9 +812,9 @@ func (n *Node) tcpObserve(serverAddr *net.UDPAddr) {
 	// TIME_WAIT，期间 TCP 回退监听同号端口必然 EADDRINUSE（Linux 下
 	// SO_REUSEADDR 越不过对端无 REUSEADDR 的 TIME_WAIT socket；Windows
 	// 的 SO_REUSEADDR 语义宽松，因此该问题只在 Linux/CI 上暴露）。
-	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	conn.Read(make([]byte, 16)) // 读到 EOF 即服务器已关闭；超时也直接走 Close
-	conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _ = conn.Read(make([]byte, 16)) // 读到 EOF 即服务器已关闭；超时也直接走 Close
+	_ = conn.Close()
 }
 
 func (n *Node) addPuncher(p *natdisco.Puncher) bool {
@@ -877,7 +884,7 @@ func (n *Node) announcePresence(key string) {
 		return
 	}
 	if tc := swarm.NewTrackerClient(n.trackerURL(), key); tc != nil {
-		go tc.Presence(n.id.Load(), key)
+		go func() { _ = tc.Presence(n.id.Load(), key) }()
 	}
 }
 
@@ -894,7 +901,7 @@ func (n *Node) serveSwarmChunk(fileKey string, chunkIndex int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	// 块大小按登记清单的值（与块哈希的切分边界一致）；0 = 默认 256KB
 	chunkSize := sh.ChunkSize
 	if chunkSize <= 0 {
@@ -927,7 +934,7 @@ func (n *Node) serveSwarmChunk(fileKey string, chunkIndex int) ([]byte, error) {
 		n.swarmMu.Unlock()
 		if announceIt {
 			bm := fullBitmap(len(sh.Manifest.ChunkHashes))
-			go tc.AnnounceEx(fileKey, n.id.Load(), bm, totalUp, 0, 0, 0)
+			go func() { _ = tc.AnnounceEx(fileKey, n.id.Load(), bm, totalUp, 0, 0, 0) }()
 		}
 	}
 	return data, nil
@@ -947,7 +954,7 @@ func min(a, b int) int {
 // 永久拒绝本连接（自动续传等场景依赖重连）。
 func (n *Node) watchLink(sess *session.Session, peerID uint32, key string) {
 	<-sess.Done()
-	if sess.Err() == session.ErrSessionClosed {
+	if errors.Is(sess.Err(), session.ErrSessionClosed) {
 		return // 本端主动关闭，不重连
 	}
 	// 记录启动时的重连代数：重连成功后发现代数已变（期间发生过主动断开），立即放弃
@@ -1068,25 +1075,12 @@ func (n *Node) handlePunchReqWithNonce(ctrlID uint32, ctrlPublic *net.UDPAddr, c
 		if tcpTimeout <= 0 {
 			tcpTimeout = 10 * time.Second
 		}
-		tcpStop := make(chan struct{})
-		stopOnce := &sync.Once{}
-		n.mu.Lock()
-		n.tcpStops[tcpStop] = stopOnce
-		n.mu.Unlock()
-		stop := func() { stopOnce.Do(func() { close(tcpStop) }) }
-		defer func() {
-			n.mu.Lock()
-			delete(n.tcpStops, tcpStop)
-			n.mu.Unlock()
-			stop()
-		}()
-		tcpConnCh := make(chan *endpoint.StreamEndpoint, 1)
 		var tcpEndpoints []*endpoint.StreamEndpoint
 		var keptTCP *endpoint.StreamEndpoint
 		defer func() {
 			for _, tr := range tcpEndpoints {
 				if tr != keptTCP {
-					tr.Close()
+					_ = tr.Close()
 				}
 			}
 		}()
@@ -1097,34 +1091,18 @@ func (n *Node) handlePunchReqWithNonce(ctrlID uint32, ctrlPublic *net.UDPAddr, c
 			_, report := punchers[0].Wait()
 			reportDone <- report
 		}()
-		go func() {
-			conn, tcpReport := tcpunch.Listen(n.localPort, n.cfg.PunchTimeout+tcpTimeout+5*time.Second, tcpStop, n.logf)
-			if conn == nil {
-				if tcpReport != nil {
-					n.logf("TCP 阶段未就绪: %s", tcpReport.Outcome)
-				}
-				return
-			}
-			tr := endpoint.NewStreamEndpoint(conn)
-			tr.SetHSHandler(func(typ byte, body []byte, addr net.Addr) {
-				n.hub.DispatchT(tr, typ, body, addr)
-			})
-			select {
-			case tcpConnCh <- tr:
-			case <-tcpStop:
-				tr.Close()
-			}
-		}()
+		// TCP 回退监听为节点级共享：拨入连接各自成为 StreamEndpoint 并接入
+		// 握手 hub，本 punch 经 HS1 事件的 Tr 字段认领属于自己的连接
+		//（此前 per-punch 抢同一端口，并发 punch 第二个必 EADDRINUSE）。
+		if n.ensureTCPPunchListener() == nil {
+			n.logf("TCP 阶段未就绪: 本地监听 :%d 不可用", n.localPort)
+		}
 
 		deadline := time.Now().Add(n.cfg.PunchTimeout + tcpTimeout + 5*time.Second)
 		for time.Now().Before(deadline) {
 			select {
 			case <-n.closed:
 				return
-			case tr := <-tcpConnCh:
-				if tr != nil {
-					tcpEndpoints = append(tcpEndpoints, tr)
-				}
 			case ev := <-hsCh:
 				if ev.Type != wire.TypeHS1 {
 					continue
@@ -1163,7 +1141,7 @@ func (n *Node) handlePunchReqWithNonce(ctrlID uint32, ctrlPublic *net.UDPAddr, c
 				}
 				if sep, ok := tr.(*endpoint.StreamEndpoint); ok {
 					keptTCP = sep
-					go func() { <-s.Done(); sep.Close() }()
+					go func() { <-s.Done(); _ = sep.Close() }()
 				}
 				n.trackSession(s)
 				if n.onSession != nil {
@@ -1230,14 +1208,83 @@ func (n *Node) Close() {
 		for p := range n.punchers {
 			p.Stop()
 		}
-		for ch, stop := range n.tcpStops {
-			stop.Do(func() { close(ch) })
-		}
 		n.punchers = make(map[*natdisco.Puncher]bool)
-		n.tcpStops = make(map[chan struct{}]*sync.Once)
 		n.mu.Unlock()
-		n.ep.Close()
+
+		// TCP 回退共享监听与在途拨入端点一并释放
+		n.tcpPunchMu.Lock()
+		ln := n.tcpPunchLn
+		n.tcpPunchLn = nil
+		eps := make([]*endpoint.StreamEndpoint, 0, len(n.tcpPunchEps))
+		for tr := range n.tcpPunchEps {
+			eps = append(eps, tr)
+		}
+		n.tcpPunchEps = make(map[*endpoint.StreamEndpoint]struct{})
+		n.tcpPunchMu.Unlock()
+		if ln != nil {
+			_ = ln.Close()
+		}
+		for _, tr := range eps {
+			_ = tr.Close()
+		}
+
+		_ = n.ep.Close()
 	})
+}
+
+// ensureTCPPunchListener 返回节点级共享的 TCP 回退监听（懒创建）。
+// 返回 nil 表示本地端口绑定失败（本连接无 TCP 回退可用，不影响 UDP 打洞）。
+func (n *Node) ensureTCPPunchListener() net.Listener {
+	n.tcpPunchMu.Lock()
+	defer n.tcpPunchMu.Unlock()
+	if n.tcpPunchLn != nil {
+		return n.tcpPunchLn
+	}
+	lc := tcpunch.PunchListenConfig()
+	ln, err := lc.Listen(context.TODO(), "tcp", fmt.Sprintf(":%d", n.localPort))
+	if err != nil {
+		n.logf("TCP 回退监听 :%d 失败: %v", n.localPort, err)
+		return nil
+	}
+	n.tcpPunchLn = ln
+	go n.tcpPunchAcceptLoop(ln)
+	return ln
+}
+
+// tcpPunchAcceptLoop 接受发起方拨入：每条连接独立成 StreamEndpoint 接入握手
+// hub，由对应 punch 流程经 HS1 事件的 Tr 认领并在收尾时清理（非本 punch 的
+// 连接随其 defer 兜底关闭）。端点登记进 tcpPunchEps，Node.Close 统一释放。
+func (n *Node) tcpPunchAcceptLoop(ln net.Listener) {
+	errBackoff := 0
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			select {
+			case <-n.closed:
+				return
+			default:
+			}
+			errBackoff++
+			if errBackoff > 100 { // 持续错误退避，防 fd 耗尽时忙旋
+				time.Sleep(10 * time.Millisecond)
+			}
+			continue
+		}
+		errBackoff = 0
+		tr := endpoint.NewStreamEndpoint(conn)
+		tr.SetHSHandler(func(typ byte, body []byte, addr net.Addr) {
+			n.hub.DispatchT(tr, typ, body, addr)
+		})
+		n.tcpPunchMu.Lock()
+		n.tcpPunchEps[tr] = struct{}{}
+		n.tcpPunchMu.Unlock()
+		go func(tr *endpoint.StreamEndpoint) {
+			<-tr.Done() // 连接结束即出表，避免长期运行节点上登记表无界增长
+			n.tcpPunchMu.Lock()
+			delete(n.tcpPunchEps, tr)
+			n.tcpPunchMu.Unlock()
+		}(tr)
+	}
 }
 
 // ---------- 小工具 ----------

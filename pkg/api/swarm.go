@@ -10,20 +10,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"p2p/pkg/session"
 	"p2p/pkg/swarm"
 )
-
-// SwarmLimits 节点级限速配置。
-type SwarmLimits struct {
-	mu          sync.Mutex
-	limits      *swarm.Limits
-	uploadBPS   int64
-	downloadBPS int64
-}
 
 // SetUploadLimit 设置本节点 P2P 上传限速（字节/秒，0 = 不限速，默认不限）。
 func (n *Node) SetUploadLimit(bytesPerSec int64) {
@@ -170,10 +161,10 @@ func (n *Node) registerDownloadedHash(task *swarm.DownloadTask) {
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		f.Close()
+		_ = f.Close()
 		return
 	}
-	f.Close()
+	_ = f.Close()
 	sum := hex.EncodeToString(h.Sum(nil))
 	task.SHA256 = sum
 
@@ -182,7 +173,7 @@ func (n *Node) registerDownloadedHash(task *swarm.DownloadTask) {
 	if mErr != nil || m.FileKey == "" {
 		return
 	}
-	n.registerShare(*m, task.OutputPath, task.GroupKey)
+	_ = n.registerShare(*m, task.OutputPath, task.GroupKey)
 }
 
 // validFileKeyHex 校验 fileKey 为 64 位小写十六进制（内容身份格式）。
@@ -221,7 +212,7 @@ func (n *Node) ShareFile(url, groupKey, path string) error {
 	if err != nil {
 		return fmt.Errorf("share: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	const cs = swarm.DefaultChunkSize
 	var hashes []string
@@ -267,7 +258,7 @@ func (n *Node) registerShare(m swarm.Manifest, path, groupKey string) error {
 	if err := tc.RegisterManifest(&m); err != nil {
 		return err
 	}
-	tc.AnnounceEx(m.FileKey, n.id.Load(), fullBitmap(len(m.ChunkHashes)), 0, 0, 0, 0)
+	_ = tc.AnnounceEx(m.FileKey, n.id.Load(), fullBitmap(len(m.ChunkHashes)), 0, 0, 0, 0)
 	n.swarmMu.Lock()
 	// ChunkSize 须从清单带入：serveSwarmChunk 按它读块，恒 0 会退化为默认
 	// 256KB——未来非默认块大小的清单会导致做种方按错误边界读块、下载方哈希全败
@@ -292,7 +283,7 @@ func (n *Node) reannounceAll() {
 			return
 		default:
 		}
-		n.registerShare(sh.Manifest, sh.Path, sh.Group)
+		_ = n.registerShare(sh.Manifest, sh.Path, sh.Group)
 	}
 	// 群组归属重新申报（presence 随服务器重启清零）
 	for _, k := range keys {
@@ -404,7 +395,7 @@ func (n *Node) GroupMembers(groupKey string, page, size int) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("group query: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("group query: HTTP %d", resp.StatusCode)
 	}
