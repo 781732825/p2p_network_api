@@ -124,12 +124,10 @@ func TestCleanupMemoryClearsStaleCachesOnly(t *testing.T) {
 	if !hasCreditHot {
 		t.Fatal("窗口内 credit 记账记录不得被清除")
 	}
-	s.events.mu.Lock()
 	last := Event{}
-	if n := len(s.events.ring); n > 0 {
-		last = s.events.ring[n-1]
+	if latest := s.events.latest(1); len(latest) > 0 {
+		last = latest[0]
 	}
-	s.events.mu.Unlock()
 	if last.Result != "memory_cleaned" {
 		t.Fatalf("应记录 memory_cleaned 事件，实际 %+v", last)
 	}

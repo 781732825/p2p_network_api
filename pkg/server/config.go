@@ -20,7 +20,7 @@ type FileConfig struct {
 	WebPort              int      `json:"web_port"`               // Web 管理台 HTTP 端口
 	AdminPassword        string   `json:"admin_password"`         // 管理台密码的 SHA-256 hex（旧版明文加载时自动迁移）
 	EventMax             int      `json:"event_max"`              // 事件历史保留条数
-	MaxDevices           int      `json:"max_devices"`            // 注册设备数上限（0 = 不限）
+	MaxDevices           int      `json:"max_devices"`            // 注册设备数上限（0 = 不限；默认 1000）
 	MetricsEnabled       bool     `json:"metrics_enabled"`        // 指标时序采样开关（关闭后 P2P 统计页不再新增样本）
 	MetricsInterval      int      `json:"metrics_interval_min"`   // 采样间隔（分钟，1~1440，默认 1）
 	MetricsMax           int      `json:"metrics_max"`            // 指标采样保留条数（默认 1440）
@@ -47,7 +47,7 @@ func defaultConfig() *FileConfig {
 		WebPort:              9100,
 		AdminPassword:        "admin123",
 		EventMax:             1000,
-		MaxDevices:           0,
+		MaxDevices:           1000,
 		MetricsEnabled:       true,
 		MetricsInterval:      1,
 		MetricsMax:           1440,
@@ -63,6 +63,55 @@ func defaultConfig() *FileConfig {
 
 // SecurityOn 任一信令安全开关开启。
 func (fc *FileConfig) SecurityOn() bool { return fc.SigSecure || fc.SigReplay }
+
+// normalize 配置数值归一，加载与 Web 保存统一走此入口。
+// 此前归一化只在 Web 保存路径做——手改 config.json 完全绕过：
+// SigReplayMin 填大值会使 time.Duration 溢出、MetricsMax 无界等。
+// 端口类不在此处（非法端口是响亮失败，且加载时无从取"现值"回退）。
+func (fc *FileConfig) normalize() {
+	if fc.UploadResetDays < 0 {
+		fc.UploadResetDays = 0
+	}
+	if fc.UploadResetDays > 3650 {
+		fc.UploadResetDays = 3650
+	}
+	// 防重放时间窗：≤0 回退默认；上限 1 年（时间窗本就应为分钟级，
+	// 且远低于 time.Duration 溢出阈值）
+	if fc.SigReplayMin <= 0 {
+		fc.SigReplayMin = 1440
+	}
+	if fc.SigReplayMin > 525600 {
+		fc.SigReplayMin = 525600
+	}
+	if fc.MetricsInterval < 1 {
+		fc.MetricsInterval = 1
+	}
+	if fc.MetricsInterval > 1440 {
+		fc.MetricsInterval = 1440
+	}
+	if fc.MetricsMax < 10 {
+		fc.MetricsMax = 10
+	}
+	if fc.MetricsMax > 100000 {
+		fc.MetricsMax = 100000
+	}
+	if fc.MemoryCleanupHours < 1 {
+		fc.MemoryCleanupHours = 1
+	}
+	if fc.MemoryCleanupHours > 720 {
+		fc.MemoryCleanupHours = 720
+	}
+	// 事件保留条数：负数归零（0=不限制是合法语义）；正数封顶防误配吞内存
+	if fc.EventMax < 0 {
+		fc.EventMax = 0
+	}
+	if fc.EventMax > 100000 {
+		fc.EventMax = 100000
+	}
+	if fc.MaxDevices < 0 {
+		fc.MaxDevices = 0
+	}
+}
 
 // EffectiveResetDays 生效的累计上传清零天数（0 = 不清零）。
 func (fc *FileConfig) EffectiveResetDays() int {
@@ -123,6 +172,7 @@ func LoadConfigFile(path string) (*FileConfig, bool, error) {
 		if err := json.Unmarshal(data, fc); err != nil {
 			return nil, false, fmt.Errorf("parse %s: %w", path, err)
 		}
+		fc.normalize() // 手改配置同样过 clamp（此前只保护 Web 保存路径）
 	}
 	migrated := false
 	if fc.AdminPassword != "" && !isPasswordHash(fc.AdminPassword) {
@@ -137,12 +187,13 @@ func LoadConfigFile(path string) (*FileConfig, bool, error) {
 			return nil, false, fmt.Errorf("create default config: %w", err)
 		}
 	} else if migrated {
-		SaveConfigFile(path, fc) // 写回失败不致命：内存中已是哈希
+		_ = SaveConfigFile(path, fc) // 写回失败不致命：内存中已是哈希
 	}
 	return fc, created, nil
 }
 
 // SaveConfigFile 原子写入配置（0600 权限，含管理密码）。
+// 写入后 fsync 再 rename：断电/崩溃不会留下空文件或半截 JSON。
 func SaveConfigFile(path string, fc *FileConfig) error {
 	data, err := json.MarshalIndent(fc, "", "  ")
 	if err != nil {
@@ -152,7 +203,19 @@ func SaveConfigFile(path string, fc *FileConfig) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

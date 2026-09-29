@@ -2,6 +2,7 @@ package server
 
 import (
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -23,21 +24,10 @@ import (
 //go:embed web/assets
 var webFS embed.FS
 
-// startWeb 启动管理台 HTTP 服务。
-func (s *Server) startWeb() error {
-	mux := http.NewServeMux()
-	assetsSub, _ := fs.Sub(webFS, "web/assets")
-	mux.Handle("/assets/", http.StripPrefix("/assets/", http.FileServer(http.FS(assetsSub))))
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		data, _ := webFS.ReadFile("web/index.html")
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(data)
-	})
-	mux.HandleFunc("/api/login", s.apiLogin)
+// mountWebRoutes 注册管理台全部路由（鉴权包装集中可见，供 startWeb 与
+// 鉴权覆盖测试共用——新增端点时此处与测试清单同步）。
+func (s *Server) mountWebRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/api/login", s.publicLimit(s.apiLogin))
 	mux.HandleFunc("/api/overview", s.auth(s.apiOverview))
 	mux.HandleFunc("/api/devices", s.auth(s.apiDevices))
 	mux.HandleFunc("/api/device/delete", s.auth(postOnly(s.apiDeviceDelete)))
@@ -56,6 +46,23 @@ func (s *Server) startWeb() error {
 	mux.HandleFunc("/api/config/save", s.auth(postOnly(s.apiConfigSave)))
 	mux.HandleFunc("/api/cleanup", s.auth(s.apiCleanup))
 	mux.HandleFunc("/api/restart", s.auth(postOnly(s.apiRestart)))
+}
+
+// startWeb 启动管理台 HTTP 服务。
+func (s *Server) startWeb() error {
+	mux := http.NewServeMux()
+	assetsSub, _ := fs.Sub(webFS, "web/assets")
+	mux.Handle("/assets/", http.StripPrefix("/assets/", http.FileServer(http.FS(assetsSub))))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		data, _ := webFS.ReadFile("web/index.html")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(data)
+	})
+	s.mountWebRoutes(mux)
 
 	// 超时加固：登录/群组查询等公开端点可被慢速连接（slowloris）长期占用
 	s.webSrv = &http.Server{
@@ -75,13 +82,15 @@ func (s *Server) startWeb() error {
 	} else {
 		s.logf("Web 管理台: http://0.0.0.0:%d  （使用 config.json 中配置的管理密码）", s.conf().WebPort)
 	}
-	go s.webSrv.Serve(ln)
+	go func() { _ = s.webSrv.Serve(ln) }()
 	return nil
 }
 
 // startTrackerOnly 仅启动 swarm tracker HTTP 端点（WebDisabled 时使用）。
 // 端口沿用 web_port；不挂管理台页面与任何管理接口。
-func (s *Server) startTrackerOnly() {
+// Listen 与引用登记同步完成（调用方不再 go 它）：赋值经 trackerMu 与
+// cleanup 互斥，且"重启早于赋值"的泄漏窗口随同步化一并消除。
+func (s *Server) startTrackerOnly() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/security", s.publicLimit(s.apiSecurity)) // 公开端点：客户端自动适配信令安全（无管理台时也要可用）
 	s.mountSwarmEndpoints(mux)
@@ -93,18 +102,20 @@ func (s *Server) startTrackerOnly() {
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	// 先 Listen 成功再记录引用：ListenAndServe 内部才 Listen，若重启发生在
-	// goroutine 调度前，cleanup 读到 nil → 旧 listener 泄漏、新实例 bind 失败
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
-		s.logf("警告：tracker 端口绑定失败: %v", err)
-		return
+		return err
 	}
-	s.trackerSrv = srv // 记录引用：重启/关闭时释放（此前泄漏，旧实例一直占用 web 端口）
+	s.trackerMu.Lock()
+	s.trackerSrv = srv // 记录引用：重启/关闭时释放
+	s.trackerMu.Unlock()
 	s.logf("swarm tracker: http://0.0.0.0:%d（tracker-only 模式）", s.conf().WebPort)
-	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-		s.logf("警告：tracker 启动失败: %v", err)
-	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			s.logf("警告：tracker 启动失败: %v", err)
+		}
+	}()
+	return nil
 }
 
 func atoiDefault(s string, def int) int {
@@ -160,13 +171,9 @@ func tokenValid(t string) bool {
 }
 
 func randHex(n int) string {
-	const hexDigits = "0123456789abcdef"
-	b := secure.RandomBytes(n)
-	out := make([]byte, n)
-	for i, v := range b {
-		out[i] = hexDigits[v&0xf]
-	}
-	return string(out)
+	// 每 hex 字符须消耗 4 位随机：此前 v&0xf 只取低 4 位（n 字节 → n 字符，
+	// 实际熵 4n 而非 8n）。hex.EncodeToString 用满全部随机位。
+	return hex.EncodeToString(secure.RandomBytes((n + 1) / 2))[:n]
 }
 
 // auth 简单 token 校验中间件。
@@ -215,7 +222,7 @@ func postOnly(next http.HandlerFunc) http.HandlerFunc {
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	json.NewEncoder(w).Encode(v)
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 type loginReq struct {
@@ -250,7 +257,8 @@ func (g *loginGuard) locked(ip string) bool {
 	return ok && time.Now().Before(f.until)
 }
 
-func (g *loginGuard) fail(ip string) {
+// fail 记一次失败；本次失败恰好触发锁定时返回 true（调用方据此记审计事件）。
+func (g *loginGuard) fail(ip string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	f, ok := g.fails[ip]
@@ -263,7 +271,9 @@ func (g *loginGuard) fail(ip string) {
 	if f.count >= lockThreshold {
 		f.until = time.Now().Add(lockWindow)
 		f.count = 0
+		return true
 	}
+	return false
 }
 
 func (g *loginGuard) success(ip string) {
@@ -295,10 +305,8 @@ func clientIP(r *http.Request) string {
 func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
 	if s.loginGuard.locked(ip) {
-		s.addEvent(Event{
-			Kind: "system", Text: fmt.Sprintf("管理台登录锁定中: %s", ip),
-			Status: "rejected", Result: "locked", ActorAddr: ip, Error: "too many login failures",
-		})
+		// 锁定态不逐请求记事件：单 IP 洪泛此前可无限刷事件环、
+		// 挤掉真实事件（限流由外层 publicLimit 兜底，此处只做静默拒绝）
 		http.Error(w, `{"error":"失败次数过多，已临时锁定"}`, http.StatusTooManyRequests)
 		return
 	}
@@ -307,7 +315,13 @@ func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
 	// 与 swarm 端点的 1MB 限制对齐）
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || HashPassword(req.Password) != s.conf().AdminPassword {
-		s.loginGuard.fail(ip)
+		if justLocked := s.loginGuard.fail(ip); justLocked {
+			// 仅在锁定生效瞬间记事件：锁定期间洪泛不再逐请求刷事件环
+			s.addEvent(Event{
+				Kind: "system", Text: fmt.Sprintf("管理台登录锁定生效: %s", ip),
+				Status: "rejected", Result: "locked", ActorAddr: ip, Error: "too many login failures",
+			})
+		}
 		http.Error(w, `{"error":"密码错误"}`, http.StatusUnauthorized)
 		return
 	}
@@ -416,7 +430,7 @@ func (s *Server) apiDevices(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	days := s.conf().EffectiveResetDays()
 	for i := range out {
-		out[i].Uploaded = s.swarmRegistry.uploadedTotal(ids[i], days)
+		out[i].Uploaded = uploadedTotal(ids[i], days)
 	}
 	groups := s.swarmRegistry.nodeGroups()
 	for i := range out {
@@ -819,14 +833,8 @@ func (s *Server) apiConfigSave(w http.ResponseWriter, r *http.Request) {
 	} else {
 		fc.AdminPassword = HashPassword(fc.AdminPassword) // 新明文 → 哈希
 	}
-	// 上传清零周期归一：days>0 = 周期清零，否则关闭
-	if fc.UploadResetDays < 0 {
-		fc.UploadResetDays = 0
-	}
-	if fc.UploadResetDays > 3650 {
-		fc.UploadResetDays = 3650
-	}
-	// 防重放时间窗保护：未提供或非法时保留现值（全新配置用默认 1440 分钟）
+	// 防重放时间窗保护：未提供或非法时保留现值（全新配置用默认 1440 分钟）——
+	// 须在 normalize 之前（normalize 会把 ≤0 归为默认，覆盖"保留现值"语义）
 	if fc.SigReplayMin <= 0 {
 		if s.conf().SigReplayMin > 0 {
 			fc.SigReplayMin = s.conf().SigReplayMin
@@ -836,33 +844,8 @@ func (s *Server) apiConfigSave(w http.ResponseWriter, r *http.Request) {
 	}
 	// 开启安全开关但未填密钥：自动生成（客户端自动获取，无需配置）
 	fc.ensureAPISecret()
-	// 采样间隔与保留条数保护
-	if fc.MetricsInterval < 1 {
-		fc.MetricsInterval = 1
-	}
-	if fc.MetricsInterval > 1440 {
-		fc.MetricsInterval = 1440
-	}
-	if fc.MetricsMax < 10 {
-		fc.MetricsMax = 10
-	}
-	if fc.MetricsMax > 100000 {
-		fc.MetricsMax = 100000
-	}
-	// 定时清理间隔保护
-	if fc.MemoryCleanupHours < 1 {
-		fc.MemoryCleanupHours = 1
-	}
-	if fc.MemoryCleanupHours > 720 {
-		fc.MemoryCleanupHours = 720
-	}
-	// 事件保留条数保护：负数一律归零（0=不限制是合法语义）；正数封顶防误配吞内存
-	if fc.EventMax < 0 {
-		fc.EventMax = 0
-	}
-	if fc.EventMax > 100000 {
-		fc.EventMax = 100000
-	}
+	// 其余纯数值 clamp（上传清零周期/采样/清理/事件条数等）与加载路径共用
+	fc.normalize()
 	// 端口/设备数/最低版本保护：非法端口会让重启后 net.ListenUDP 失败，
 	// 服务器永久起不来（只能手改 config.json）；误配 min_api_version 会静默拒收全部客户端
 	if fc.Port < 0 || fc.Port > 65535 {

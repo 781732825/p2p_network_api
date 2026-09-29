@@ -119,17 +119,14 @@ func completeChallenge(ch *challenge, response []byte) {
 // connectAuth binds a successfully authorized signaling connection to the
 // reporter that may later submit its client-side transport/session result.
 type connectAuth struct {
-	reporterID    uint32
-	targetID      uint32
-	targetAddr    string
-	group         string
-	isSwarm       bool
-	expire        time.Time
-	reported      bool
-	requestID     string
-	requestHash   [32]byte
-	response      []byte
-	responseReady chan struct{}
+	reporterID uint32
+	targetID   uint32
+	targetAddr string
+	group      string
+	isSwarm    bool
+	expire     time.Time
+	reported   bool
+	requestID  string
 }
 
 // Server 信令服务器。
@@ -165,6 +162,7 @@ type Server struct {
 	events        *eventLog
 	webSrv        *http.Server
 	trackerSrv    *http.Server // tracker-only 模式的 HTTP 服务（重启/关闭需一并释放）
+	trackerMu     sync.Mutex   // trackerSrv 赋值（启动）与读取（cleanup）互斥
 	tcpLn         net.Listener // TCP 观测端口（重启/关闭需一并释放）
 	closeOnce     sync.Once    // Close 幂等（双重启/关闭并发不得双重 close）
 	loginGuard    *loginGuard
@@ -360,7 +358,9 @@ func (s *Server) serve(fc *FileConfig) (restart bool, err error) {
 		// 仍提供 swarm tracker 端点——否则 P2P 下载无 tracker 可用。
 		// 此前仅 -web-disabled 分支会启动 tracker，配置 web_enabled:false
 		// 会静默禁用整个 P2P 下载功能。
-		go s.startTrackerOnly()
+		if err := s.startTrackerOnly(); err != nil {
+			s.logf("警告：tracker 端口绑定失败: %v", err)
+		}
 	}
 	// TCP 观测端口（TCP 回退候选）
 	if fc.TCPObserve {
@@ -555,8 +555,8 @@ func (s *Server) tcpObserveLoop(ln net.Listener) {
 		}
 		errBackoff = 0
 		go func(c net.Conn) {
-			defer c.Close()
-			c.SetReadDeadline(time.Now().Add(3 * time.Second))
+			defer func() { _ = c.Close() }()
+			_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 			var buf [4]byte
 			if err := readFull(c, buf[:]); err != nil {
 				return
@@ -579,6 +579,28 @@ func (s *Server) tcpObserveLoop(ln net.Listener) {
 	}
 }
 
+// sameUDPAddr 比较 UDP 地址的 IP 与端口（不比较字符串呈现形态）：
+// IPv6 存在多种等价呈现（[::ffff:1.2.3.4] 与 1.2.3.4 等），字符串比较会
+// 误判不一致，PUNCH_ACK 被静默丢弃、打洞空跑至超时。
+func sameUDPAddr(a *net.UDPAddr, b string) bool {
+	if a == nil || b == "" {
+		return false
+	}
+	host, portStr, err := net.SplitHostPort(b)
+	if err != nil {
+		return false
+	}
+	bip := net.ParseIP(host)
+	if bip == nil {
+		return false
+	}
+	bport, err := strconv.Atoi(portStr)
+	if err != nil {
+		return false
+	}
+	return a.Port == bport && a.IP.Equal(bip)
+}
+
 func readFull(c net.Conn, buf []byte) error {
 	n := 0
 	for n < len(buf) {
@@ -593,21 +615,25 @@ func readFull(c net.Conn, buf []byte) error {
 
 // cleanup 内部清理（重启前调用）。
 func (s *Server) cleanup() {
-	s.main.Close()
+	_ = s.main.Close()
 	if s.alt != nil {
-		s.alt.Close()
+		_ = s.alt.Close()
 	}
 	if s.altIP != nil {
-		s.altIP.Close()
+		_ = s.altIP.Close()
 	}
 	if s.webSrv != nil {
-		s.webSrv.Close()
+		_ = s.webSrv.Close()
 	}
-	if s.trackerSrv != nil {
-		s.trackerSrv.Close() // 此前泄漏：重启后旧 tracker 一直占用 web 端口
+	s.trackerMu.Lock()
+	ts := s.trackerSrv
+	s.trackerSrv = nil
+	s.trackerMu.Unlock()
+	if ts != nil {
+		_ = ts.Close() // 此前泄漏：重启后旧 tracker 一直占用 web 端口
 	}
 	if s.tcpLn != nil {
-		s.tcpLn.Close() // 此前泄漏：旧 TCP 观测 listener 常驻
+		_ = s.tcpLn.Close() // 此前泄漏：旧 TCP 观测 listener 常驻
 	}
 }
 
@@ -621,9 +647,10 @@ func (s *Server) Close() {
 
 // ---------- 存取 ----------
 
-func b64e(b []byte) string { return jsonEncodeBytes(b) }
+// hexEnc/hexDec 字节的 hex 编解码（此前误名 b64e/b64d，实为 hex 而非 base64）。
+func hexEnc(b []byte) string { return hexEncodeBytes(b) }
 
-func jsonEncodeBytes(b []byte) string {
+func hexEncodeBytes(b []byte) string {
 	const hexDigits = "0123456789abcdef"
 	out := make([]byte, len(b)*2)
 	for i, v := range b {
@@ -633,8 +660,7 @@ func jsonEncodeBytes(b []byte) string {
 	return string(out)
 }
 
-func b64d(s string) []byte {
-	const hexDigits = "0123456789abcdef"
+func hexDec(s string) []byte {
 	out := make([]byte, len(s)/2)
 	for i := 0; i+1 < len(s); i += 2 {
 		hi := hexIndex(s[i])
@@ -699,7 +725,7 @@ func (s *Server) deriveID(pub []byte) uint32 {
 			if d, taken := s.devices[id]; !taken {
 				s.idCount[L]++
 				return id
-			} else if d.rec.Pub == b64e(pub) {
+			} else if d.rec.Pub == hexEnc(pub) {
 				return id
 			}
 		}
@@ -738,6 +764,17 @@ func (s *Server) allocID() uint32 {
 // ---------- 收包处理 ----------
 
 func (s *Server) handle(b []byte, addr *net.UDPAddr, from *net.UDPConn) {
+	// handler panic 兜底：UDP 读循环没有 net/http 的 per-request recover，
+	// 任一 handler panic 会直接终止整个服务器进程（wire 解码虽有边界
+	// 检查，这里保留最后一道防线）。
+	defer func() {
+		if r := recover(); r != nil {
+			s.logf("严重: 信令处理 panic（已拦截，进程存活）: %v @ %s", r, addr)
+			s.addEvent(Event{Kind: "system",
+				Text:   fmt.Sprintf("信令处理 panic（已拦截）: %v", r),
+				Result: "panic_recovered", ActorAddr: addr.String()})
+		}
+	}()
 	typ, err := wire.ParseHeader(b)
 	if err != nil || typ != wire.TypeSignaling {
 		return
@@ -803,7 +840,7 @@ func (s *Server) handle(b []byte, addr *net.UDPAddr, from *net.UDPConn) {
 			auth = nil
 		}
 		s.connectAuthMu.Unlock()
-		if auth == nil || auth.targetAddr == "" || addr.String() != auth.targetAddr {
+		if auth == nil || !sameUDPAddr(addr, auth.targetAddr) {
 			return
 		}
 		s.notifyPunchAck(key)
@@ -865,6 +902,9 @@ func (s *Server) allowRate(typ uint16, addr *net.UDPAddr) bool {
 
 // ---------- 注册 ----------
 
+// maxRegisterField 注册包单个文本字段（设备名/KEY/os/arch/version）的长度上限。
+const maxRegisterField = 128
+
 func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDPConn) {
 	r := wire.NewRd(sf.Payload)
 	pub := r.Raw(32)
@@ -892,6 +932,13 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 		s.respond(from, sf, wire.SigRegisterRsp, errPayload("bad register payload"), addr)
 		return
 	}
+	// 注册包文本字段长度上限：签名覆盖这些字段（不可截断，只能拒绝）。
+	// 无上限时单包可携带 ~64KB 文本原样入库，被用来撑大 devices/事件环内存。
+	if len(name) > maxRegisterField || len(keyPlain) > maxRegisterField ||
+		len(osName) > maxRegisterField || len(arch) > maxRegisterField || len(version) > maxRegisterField {
+		s.respond(from, sf, wire.SigRegisterRsp, errPayload("register field too long"), addr)
+		return
+	}
 	if errMsg := checkAPIVersionVer(apiVer, s.conf().MinAPIVer, s.conf().MinVerMsg); errMsg != "" {
 		s.respond(from, sf, wire.SigRegisterRsp, errPayload(errMsg), addr)
 		return
@@ -901,7 +948,7 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 		return
 	}
 	s.mu.Lock()
-	pubKey := b64e(pub)
+	pubKey := hexEnc(pub)
 	existingID, known := s.pubIdx[pubKey]
 	existing := (*device)(nil)
 	if known {
@@ -923,8 +970,8 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 		// 幂等重注册（同公钥）：只刷新记录，不发“注册”事件——
 		// 客户端每 60s 探活重注册，逐次发事件会刷屏
 		id = existing.rec.ID
-		existing.rec.Salt = b64e(salt)
-		existing.rec.KeyHash = b64e(keyHash)
+		existing.rec.Salt = hexEnc(salt)
+		existing.rec.KeyHash = hexEnc(keyHash)
 		existing.rec.Name = name
 		existing.rec.OS = osName
 		existing.rec.Arch = arch
@@ -937,7 +984,7 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 		// 同一设备（同公钥）重新注册仍能取回同一 ID，身份跨重启稳定
 		id = s.deriveID(pub)
 		s.devices[id] = &device{rec: DeviceRecord{
-			ID: id, Salt: b64e(salt), KeyHash: b64e(keyHash), Pub: b64e(pub),
+			ID: id, Salt: hexEnc(salt), KeyHash: hexEnc(keyHash), Pub: hexEnc(pub),
 			Name: name, Key: keyPlain, OS: osName, Arch: arch, Version: version, Created: time.Now(),
 		}}
 		s.pubIdx[pubKey] = id
@@ -974,7 +1021,7 @@ func (s *Server) onLogin(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDPCon
 		s.respond(from, sf, wire.SigLoginRsp, errPayload("unknown id"), addr)
 		return
 	}
-	pub := b64d(d.rec.Pub)
+	pub := hexDec(d.rec.Pub)
 	s.mu.Unlock()
 	if !secure.VerifyLoginSig(pub, id, ts, sig) {
 		s.respond(from, sf, wire.SigLoginRsp, errPayload("bad signature"), addr)
@@ -1051,7 +1098,7 @@ func (s *Server) onHeartbeat(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UD
 	var pub []byte
 	banned := false
 	if d != nil {
-		pub = b64d(d.rec.Pub)
+		pub = hexDec(d.rec.Pub)
 		banned = d.banned
 	}
 	s.mu.Unlock()
@@ -1151,7 +1198,7 @@ func (s *Server) onConnectChal(sf *wire.SignFrame, addr *net.UDPAddr, from *net.
 	ch := &challenge{reporterID: reporterID, targetID: targetID, expire: time.Now().Add(chalTTL)}
 
 	s.chalsByKey[string(nonce)] = ch
-	salt := b64d(d.rec.Salt)
+	salt := hexDec(d.rec.Salt)
 	s.mu.Unlock()
 	w := wire.NewBuf(40).U8(1).Raw(salt).Raw(nonce).Str("")
 	s.respond(from, sf, wire.SigConnectChalRsp, w.Bytes(), addr)
@@ -1189,7 +1236,7 @@ func (s *Server) onConnectReq(sf *wire.SignFrame, addr *net.UDPAddr, from *net.U
 		s.respond(from, sf, wire.SigConnectRsp, errPayload("invalid or expired challenge"), addr)
 		return
 	}
-	keyHash := b64d(d.rec.KeyHash)
+	keyHash := hexDec(d.rec.KeyHash)
 	devAddr := d.addr
 	devTCP := d.tcpAddr
 	devNAT := d.nat
@@ -1406,7 +1453,7 @@ func (s *Server) onConnectReport(sf *wire.SignFrame, addr *net.UDPAddr, from *ne
 	reporter := s.devices[reporterID]
 	target := s.devices[targetID]
 	if reporter != nil && !reporter.banned {
-		pub = b64d(reporter.rec.Pub)
+		pub = hexDec(reporter.rec.Pub)
 		actorName = reporter.rec.Name
 	}
 	if target != nil {

@@ -81,6 +81,8 @@ const (
 	maxCreditBytes    = 64 << 20
 	maxCreditSeen     = 100000
 	creditTimeWindow  = 10 * time.Minute
+	maxGroupNameLen   = 128 // presence 群组名长度上限
+	maxGroupsPerNode  = 64  // 每节点可申报的群组数上限
 )
 
 // registerManifestErr 带容量校验的登记；超限返回错误文本。
@@ -184,17 +186,6 @@ func (r *swarmRegistry) announce(fileKey string, nodeID uint32, addr string, bit
 	}
 	p.LastSeen = time.Now()
 	r.sweepExpired(sf, p.LastSeen)
-}
-
-func (r *swarmRegistry) hasSeeder(fileKey string, seederID uint32) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	sf, ok := r.files[fileKey]
-	if !ok {
-		return false
-	}
-	p, ok := sf.Peers[seederID]
-	return ok && p != nil && p.ChunkCount > 0
 }
 
 func (r *swarmRegistry) getManifest(fileKey string) (swarmManifestJSON, bool) {
@@ -337,8 +328,10 @@ func (r *swarmRegistry) nodeGroups() map[uint32][]string {
 }
 
 // setPresence 记录节点申报的群组归属（设备表“群组”列即时可见）。
+// 群组名长度与每节点群组数设上限：开放模式下恶意节点此前可用超长群组名
+// 或海量群组申报膨胀内存。
 func (r *swarmRegistry) setPresence(nodeID uint32, group string) {
-	if nodeID == 0 || group == "" {
+	if nodeID == 0 || group == "" || len(group) > maxGroupNameLen {
 		return
 	}
 	r.mu.Lock()
@@ -348,6 +341,11 @@ func (r *swarmRegistry) setPresence(nodeID uint32, group string) {
 			return // 防伪造 node_id 无限膨胀
 		}
 		r.presence[nodeID] = make(map[string]struct{})
+	}
+	if len(r.presence[nodeID]) >= maxGroupsPerNode {
+		if _, ok := r.presence[nodeID][group]; !ok {
+			return // 已达上限且是新群组：拒绝申报
+		}
 	}
 	r.presence[nodeID][group] = struct{}{}
 }
@@ -512,11 +510,6 @@ func uploadedTotal(nodeID uint32, days int) uint64 {
 	return 0
 }
 
-// uploadedTotal 查询设备当前周期的累计上传（先按周期判断是否清零）。
-func (r *swarmRegistry) uploadedTotal(nodeID uint32, days int) uint64 {
-	return uploadedTotal(nodeID, days)
-}
-
 // totals 全局累计收发字节（供指标采样）。
 func (r *swarmRegistry) totals() (up, down uint64) {
 	r.mu.Lock()
@@ -612,7 +605,7 @@ func (s *Server) swarmRegister(w http.ResponseWriter, r *http.Request, group str
 		group = m.Group
 	}
 	if errMsg := s.swarmRegistry.registerManifestErr(m, group); errMsg != "" {
-		http.Error(w, `{"error":"`+errMsg+`"}`, 429)
+		http.Error(w, `{"error":"`+errMsg+`"}`, http.StatusTooManyRequests)
 		return
 	}
 	writeJSON(w, map[string]bool{"ok": true})
@@ -705,7 +698,7 @@ func (s *Server) swarmCredit(w http.ResponseWriter, r *http.Request, group strin
 	s.mu.Lock()
 	dl := s.devices[req.Downloader]
 	if dl != nil && !dl.banned {
-		pub = b64d(dl.rec.Pub)
+		pub = hexDec(dl.rec.Pub)
 	}
 	s.mu.Unlock()
 	if len(pub) != 32 || !validHexSig(req.DeviceSig) || !secure.VerifyCreditSig(pub, req.FileKey, req.Group, req.Downloader, req.Seeder, req.Bytes, req.Timestamp, req.RequestID, decodeHex(req.DeviceSig)) {
@@ -853,6 +846,10 @@ func (s *Server) swarmPresence(w http.ResponseWriter, r *http.Request, group str
 	}
 	if group == "" {
 		http.Error(w, `{"error":"group required"}`, http.StatusBadRequest)
+		return
+	}
+	if len(group) > maxGroupNameLen {
+		http.Error(w, `{"error":"group name too long"}`, http.StatusBadRequest)
 		return
 	}
 	s.mu.Lock()

@@ -32,10 +32,13 @@ type Event struct {
 }
 
 // eventLog 事件环形缓冲（纯内存）。
+// 头索引环形存储：addEvent 恒 O(1)——此前满环后每条事件整体 memmove
+// （EventMax 可配 10 万，热路径单条 ~30MB 拷贝且持锁）。
 type eventLog struct {
 	mu       sync.Mutex
-	ring     []Event
-	max      int
+	buf      []Event // cap == max（max>0 时）；head==0 且 len<cap 为填充期，len==cap 后进入环形覆盖
+	head     int     // 最老条目的物理下标（仅环形期非 0）
+	max      int     // 0 = 不限制（退化为无界追加）
 	runID    string
 	sequence *atomic.Uint64
 }
@@ -48,7 +51,21 @@ func newLifetimeEventLog(max int, runID string, sequence *atomic.Uint64) *eventL
 	if max < 0 {
 		max = 0
 	}
-	return &eventLog{ring: make([]Event, 0, max), max: max, runID: runID, sequence: sequence}
+	return &eventLog{buf: make([]Event, 0, max), max: max, runID: runID, sequence: sequence}
+}
+
+// physicalIdx 逻辑下标（0=最老）→ 物理下标。调用方须持锁。
+func (el *eventLog) physicalIdx(i int) int {
+	return (el.head + i) % cap(el.buf)
+}
+
+// orderedLocked 按最老→最新返回全部有效条目的拷贝。调用方须持锁。
+func (el *eventLog) orderedLocked() []Event {
+	out := make([]Event, len(el.buf))
+	for i := range el.buf {
+		out[i] = el.buf[el.physicalIdx(i)]
+	}
+	return out
 }
 
 func (el *eventLog) addEvent(ev Event) {
@@ -70,21 +87,14 @@ func (el *eventLog) addEvent(ev Event) {
 		ev.RunID = el.runID
 	}
 	el.mu.Lock()
-	el.ring = append(el.ring, ev)
-	trimEventRing(el)
-	el.mu.Unlock()
-}
-
-// trimEventRing 把 ring 裁剪到 max 条。直接 reslice（ring[n-max:]）不释放
-// 底层数组头部——最坏驻留约 2 倍上限的内存且周期性扩容复制；copy 到满容量
-// 前缀让被淘汰条目可被 GC 回收。
-func trimEventRing(el *eventLog) {
-	if el.max <= 0 || len(el.ring) <= el.max {
+	defer el.mu.Unlock()
+	if el.max <= 0 || len(el.buf) < el.max {
+		el.buf = append(el.buf, ev)
 		return
 	}
-	k := len(el.ring) - el.max
-	copy(el.ring, el.ring[k:])
-	el.ring = el.ring[:el.max]
+	// 环满：覆盖最老条目，head 前移（O(1)，不再整体搬移）
+	el.buf[el.head] = ev
+	el.head = (el.head + 1) % el.max
 }
 
 // addEvent 统一写入服务端结构化事件；测试和精简 Server 实例可能没有事件日志。
@@ -94,31 +104,35 @@ func (s *Server) addEvent(ev Event) {
 	}
 }
 
-func (el *eventLog) add(kind, text string) {
-	el.addEvent(Event{Kind: kind, Text: text})
-}
-
 // SetMax 动态调整事件保留上限（0=不限制，可随时切换）。
+// 重建为 head==0 的规范态：保留最新 min(len, n) 条原有顺序。
 func (el *eventLog) SetMax(n int) {
 	el.mu.Lock()
+	defer el.mu.Unlock()
 	if n < 0 {
 		n = 0
 	}
+	ord := el.orderedLocked()
+	if n > 0 && len(ord) > n {
+		ord = ord[len(ord)-n:]
+	}
 	el.max = n
-	trimEventRing(el)
-	el.mu.Unlock()
+	el.head = 0
+	el.buf = make([]Event, len(ord), max(n, len(ord)))
+	copy(el.buf, ord)
 }
 
 func (el *eventLog) latest(n int) []Event {
 	el.mu.Lock()
 	defer el.mu.Unlock()
-	if n <= 0 || n > len(el.ring) {
-		n = len(el.ring)
+	total := len(el.buf)
+	if n <= 0 || n > total {
+		n = total
 	}
 	out := make([]Event, n)
-	copy(out, el.ring[len(el.ring)-n:])
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
+	// 最新→最老直接落位，免去再反转
+	for i := 0; i < n; i++ {
+		out[i] = el.buf[el.physicalIdx(total-1-i)]
 	}
 	return out
 }
@@ -126,7 +140,7 @@ func (el *eventLog) latest(n int) []Event {
 func (el *eventLog) count() int {
 	el.mu.Lock()
 	defer el.mu.Unlock()
-	return len(el.ring)
+	return len(el.buf)
 }
 
 // currentMax 线程安全读取当前保留上限（0=不限制）。

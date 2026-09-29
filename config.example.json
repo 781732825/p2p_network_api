@@ -6,7 +6,7 @@
   "web_port": 9100,
   "admin_password": "CHANGE_ME",
   "event_max": 1000,
-  "max_devices": 0,
+  "max_devices": 1000,
   "metrics_enabled": true,
   "metrics_interval_min": 1,
   "metrics_max": 1440,
