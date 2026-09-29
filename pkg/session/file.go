@@ -65,7 +65,11 @@ func (s *Session) SendFile(path string) (uint16, error) {
 		f.Close()
 		return 0, errors.New("p2p: not a regular file")
 	}
-	ch := s.allocChannel()
+	ch, err := s.allocChannel()
+	if err != nil {
+		f.Close()
+		return 0, err
+	}
 	conn := s.getConn(ch)
 	if conn == nil {
 		f.Close()
@@ -79,7 +83,8 @@ func (s *Session) SendFile(path string) (uint16, error) {
 func (s *Session) sendFileSession(ch uint16, conn *rudp.Conn, f *os.File, abs string, st os.FileInfo) {
 	name := filepath.Base(abs)
 	prepFail := func(msg string) {
-		conn.Close()
+		s.releaseFileChannel(ch)
+		f.Close() // 前置失败不会进入 sendFileLoop（那里有 defer Close），在此补上
 		s.fmu.Lock()
 		delete(s.sendFiles, ch)
 		s.fmu.Unlock()
@@ -103,7 +108,7 @@ func (s *Session) sendFileSession(ch uint16, conn *rudp.Conn, f *os.File, abs st
 	// 先注册断点等待再发 header：否则接收方的 CtrlResumeAt 可能先于注册
 	// 到达被丢弃，发送方按 offset=0 重发而接收方已 Seek——数据整体错位
 	var offset int64
-	rch := make(chan int64, 1)
+	rch := make(chan resumeResp, 1)
 	s.fmu.Lock()
 	s.resumeCh[ch] = rch
 	s.fmu.Unlock()
@@ -134,7 +139,15 @@ func (s *Session) sendFileSession(ch uint16, conn *rudp.Conn, f *os.File, abs st
 			return
 		}
 		select {
-		case offset = <-rch:
+		case r := <-rch:
+			if r.rejectMsg != "" {
+				s.fmu.Lock()
+				delete(s.resumeCh, ch)
+				s.fmu.Unlock()
+				prepFail("文件被接收方拒绝: " + r.rejectMsg)
+				return
+			}
+			offset = r.off
 		case <-time.After(30 * time.Second):
 			if _, err := conn.Write(marshalCtrl(&FrameCtrl{Type: CtrlFileHeader, Payload: hb})); err != nil {
 				prepFail("resend header: " + err.Error())
@@ -177,8 +190,18 @@ type fileSend struct {
 	prog progState
 }
 
+// resumeResp 断点协商应答：rejectMsg 非空表示接收方已提前拒绝/失败，
+// 不再存在断点（合法断点非负，-1/负值不与真实偏移冲突）。
+type resumeResp struct {
+	off       int64
+	rejectMsg string
+}
+
 func (s *Session) sendFileLoop(sf *fileSend, conn *rudp.Conn, f *os.File, sum string) {
 	defer f.Close()
+	// 终端态（成功/失败/超时/会话关闭）统一回收通道：此前连接与发送泵
+	// 协程随会话存活，64 通道上限触顶后 SendFile 永久失败。
+	defer s.releaseFileChannel(sf.id)
 	finish := func(ok bool, msg string) {
 		s.fmu.Lock()
 		sf.done = ok // 仅成功才算完成；中断的留在 UnfinishedFiles 里供自动续传
@@ -273,6 +296,9 @@ func (s *Session) readFile(ch uint16) {
 		delete(s.readers, ch)
 		s.finished[ch] = true
 		s.fmu.Unlock()
+		// 接收侧终端态关闭通道连接（只关不删，见 releaseFileChannel 注释）：
+		// 否则发送泵随会话存活，长会话多次失败同样累积
+		conn.Close()
 		s.logf("文件接收失败: %s", msg)
 		if cb := s.getFileDone(); cb != nil {
 			res := FileResult{FileID: ch, Name: rf.name, OK: false, Err: msg}
@@ -291,10 +317,12 @@ func (s *Session) readFile(ch uint16) {
 	}
 	rf.name, rf.size = sanitizeName(hdr.Name), hdr.Size
 
-	// 接收确认钩子（未注册 = 自动接收）
+	// 接收确认钩子（未注册 = 自动接收；钩子超时 30 秒按拒绝处理，
+	// 与 OnFileRequest 文档一致——初值必须为 false，否则确认 UI 卡死
+	// 即静默接收任意入站文件）
 	if s.getFileRequest() != nil {
 		req := FileRequest{FileID: ch, Name: rf.name, Size: hdr.Size}
-		allow := true
+		allow := false
 		done := make(chan bool, 1)
 		s.dispatch(func() { done <- s.getFileRequest()(req) })
 		select {
@@ -474,6 +502,7 @@ func (s *Session) readFile(ch uint16) {
 		res := FileResult{FileID: ch, Name: rf.name, OK: true}
 		s.dispatch(func() { cb(res) })
 	}
+	conn.Close() // 接收完成：关闭通道连接（只关不删，吸收迟到重发帧）
 }
 
 // ---------- 进度 ----------

@@ -218,6 +218,21 @@ func (s *Session) dispatchCtrl(f *FrameCtrl) {
 			case wait <- FileResult{FileID: ch, OK: ok, Err: msg}:
 			default:
 			}
+			return
+		}
+		// 发送方仍在断点协商阶段（pendingResult 尚未注册）：接收方拒绝/
+		// 失败的结果改经 resumeCh 唤醒，否则发送方按无应答重发 header
+		// 空等 3×30s，文件句柄与协程一直挂着。
+		if !ok {
+			s.fmu.Lock()
+			rch, rExists := s.resumeCh[ch]
+			s.fmu.Unlock()
+			if rExists {
+				select {
+				case rch <- resumeResp{rejectMsg: msg}:
+				default:
+				}
+			}
 		}
 	case CtrlResumeAt:
 		if len(f.Payload) >= 10 {
@@ -230,7 +245,7 @@ func (s *Session) dispatchCtrl(f *FrameCtrl) {
 			s.fmu.Unlock()
 			if exists {
 				select {
-				case wait <- off:
+				case wait <- resumeResp{off: off}:
 				default:
 				}
 			}

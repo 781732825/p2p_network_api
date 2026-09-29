@@ -853,3 +853,54 @@ func TestE2EBroadcastMessage(t *testing.T) {
 		}
 	}
 }
+
+// TestE2EFileReject 接收方 OnFileRequest 明确拒绝 → 发送方收到失败结果，
+// 接收方不落任何文件。回归：确认钩子的拒绝/超时语义此前未覆盖。
+func TestE2EFileReject(t *testing.T) {
+	srv := startServer(t)
+	a := newNode(t, srv, "alice-rej")
+	defer a.Close()
+	b := newNode(t, srv, "bob-rej")
+	defer b.Close()
+
+	sessCh := make(chan *session.Session, 4)
+	a.OnSession(func(s *session.Session) { sessCh <- s })
+
+	src := randFile(t, t.TempDir(), 1<<20)
+
+	sB, _, err := b.Connect(a.ID(), a.Key())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	sA := waitSession(t, sessCh, 10*time.Second)
+
+	resCh := make(chan string, 8)
+	sB.OnFileDone(func(r session.FileResult) {
+		select {
+		case resCh <- fmt.Sprintf("send:%v:%s", r.OK, r.Err):
+		default:
+		}
+	})
+	sA.OnFileRequest(func(req session.FileRequest) bool { return false })
+
+	if _, err := sB.SendFile(src); err != nil {
+		t.Fatalf("SendFile: %v", err)
+	}
+	waitFor(t, 30*time.Second, "sender notified of rejection", func() bool {
+		select {
+		case ev := <-resCh:
+			t.Logf("[file] %s", ev)
+			return strings.HasPrefix(ev, "send:false")
+		default:
+			return false
+		}
+	})
+	// 接收方不得产生最终文件或断点 partial
+	if entries, err := os.ReadDir(a.cfg.DownloadDir); err == nil {
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".p2ppart") {
+				t.Fatalf("rejected transfer must not leave partial: %s", e.Name())
+			}
+		}
+	}
+}

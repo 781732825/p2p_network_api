@@ -130,7 +130,7 @@ type Session struct {
 	fmu           sync.Mutex
 	pendingAcks   map[uint32]chan error
 	pendingResult map[uint16]chan FileResult
-	resumeCh      map[uint16]chan int64
+	resumeCh      map[uint16]chan resumeResp
 	readers       map[uint16]bool
 	finished      map[uint16]bool // 已结束（成功/失败）的接收通道（防 FIN 重传重复回调）
 	sendFiles     map[uint16]*fileSend
@@ -170,7 +170,7 @@ func newSession(id uint32, initiator bool, tr endpoint.PacketTransport, remote n
 		closed:        make(chan struct{}),
 		pendingAcks:   make(map[uint32]chan error),
 		pendingResult: make(map[uint16]chan FileResult),
-		resumeCh:      make(map[uint16]chan int64),
+		resumeCh:      make(map[uint16]chan resumeResp),
 		readers:       make(map[uint16]bool),
 		finished:      make(map[uint16]bool),
 		sendFiles:     make(map[uint16]*fileSend),
@@ -298,13 +298,31 @@ func (s *Session) lookupConn(ch uint16) *rudp.Conn {
 	return s.conns[ch]
 }
 
+// releaseFileChannel 回收文件通道：关闭 rudp 连接（发送泵协程随之退出）
+// 并从会话连接表删除，通道号空间得以保住上限语义。
+// 仅发送侧调用——接收侧只 Close 不删除：迟到的重发 header 是数据帧，
+// 走 getConn 会重建连接；关闭后的 conn 留在表里可无害吸收这些帧。
+func (s *Session) releaseFileChannel(ch uint16) {
+	s.connsMu.Lock()
+	c := s.conns[ch]
+	delete(s.conns, ch)
+	s.connsMu.Unlock()
+	if c != nil {
+		c.Close()
+	}
+}
+
 // allocChannel 分配本端拥有的文件通道号（发起方偶数、应答方奇数，避免冲突）。
-func (s *Session) allocChannel() uint16 {
+// 通道号耗尽（回绕会撞控制通道 0 或破坏奇偶约定）时报错而非回绕。
+func (s *Session) allocChannel() (uint16, error) {
 	s.connsMu.Lock()
 	defer s.connsMu.Unlock()
 	ch := s.nextCh
+	if s.nextCh > 0xFFFF-2 {
+		return 0, errors.New("p2p: channel numbers exhausted for this session")
+	}
 	s.nextCh += 2
-	return ch
+	return ch, nil
 }
 
 // pktPool 出站包缓冲池（大于 64KB 的缓冲不归还，避免池被大帧占满）。
@@ -563,13 +581,23 @@ func (s *Session) Err() error {
 func (s *Session) Done() <-chan struct{} { return s.closed }
 
 // sendBye 尽力而为的 BYE（不可靠，对端超时兜底）。
+// 写入最多等待 500ms：窗口满 + 对端失联时 WriteFlush 的窗口等待没有
+// 外部唤醒源，关闭流程绝不能被它卡死——超时后照常推进 shutdown，
+// 残留写入方由随后的 conns.Close 的 cond.Broadcast 唤醒退出。
 func (s *Session) sendBye() {
-	f := FrameCtrl{Type: CtrlBye}
 	cc := s.getConn(ChanControl)
 	if cc == nil {
 		return
 	}
-	cc.WriteFlush(marshalCtrl(&f), nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cc.WriteFlush(marshalCtrl(&FrameCtrl{Type: CtrlBye}), nil)
+	}()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+	}
 }
 
 // serveSwarmChunk 处理 swarm 块请求：读本地文件、发响应。
