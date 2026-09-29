@@ -98,7 +98,7 @@ func initiateWithHSKey(hub *HSHub, tr endpoint.PacketTransport, remote net.Addr,
 	deadline := time.Now().Add(HandshakeTimeout)
 	var h2 *secure.HS2
 	for time.Now().Before(deadline) {
-		tr.WriteTo(pkt, remote)
+		_ = tr.WriteTo(pkt, remote)
 		select {
 		case ev := <-hsCh:
 			if ev.Type == wire.TypeHS2 && matchHS(ev, tr, remote) {
@@ -192,7 +192,7 @@ func respondWithHSKey(hub *HSHub, tr endpoint.PacketTransport, h1body []byte, fr
 	resend := time.NewTicker(time.Second)
 	defer resend.Stop()
 	for time.Now().Before(deadline) {
-		tr.WriteTo(pkt, from)
+		_ = tr.WriteTo(pkt, from)
 	drain:
 		for {
 			select {

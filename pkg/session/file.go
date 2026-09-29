@@ -62,17 +62,17 @@ func (s *Session) SendFile(path string) (uint16, error) {
 	}
 	st, err := f.Stat()
 	if err != nil || st.IsDir() {
-		f.Close()
+		_ = f.Close()
 		return 0, errors.New("p2p: not a regular file")
 	}
 	ch, err := s.allocChannel()
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return 0, err
 	}
 	conn := s.getConn(ch)
 	if conn == nil {
-		f.Close()
+		_ = f.Close()
 		return 0, errors.New("p2p: session closed")
 	}
 	go s.sendFileSession(ch, conn, f, abs, st)
@@ -84,7 +84,7 @@ func (s *Session) sendFileSession(ch uint16, conn *rudp.Conn, f *os.File, abs st
 	name := filepath.Base(abs)
 	prepFail := func(msg string) {
 		s.releaseFileChannel(ch)
-		f.Close() // 前置失败不会进入 sendFileLoop（那里有 defer Close），在此补上
+		_ = f.Close() // 前置失败不会进入 sendFileLoop（那里有 defer Close），在此补上
 		s.fmu.Lock()
 		delete(s.sendFiles, ch)
 		s.fmu.Unlock()
@@ -198,7 +198,7 @@ type resumeResp struct {
 }
 
 func (s *Session) sendFileLoop(sf *fileSend, conn *rudp.Conn, f *os.File, sum string) {
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	// 终端态（成功/失败/超时/会话关闭）统一回收通道：此前连接与发送泵
 	// 协程随会话存活，64 通道上限触顶后 SendFile 永久失败。
 	defer s.releaseFileChannel(sf.id)
@@ -298,7 +298,7 @@ func (s *Session) readFile(ch uint16) {
 		s.fmu.Unlock()
 		// 接收侧终端态关闭通道连接（只关不删，见 releaseFileChannel 注释）：
 		// 否则发送泵随会话存活，长会话多次失败同样累积
-		conn.Close()
+		_ = conn.Close()
 		s.logf("文件接收失败: %s", msg)
 		if cb := s.getFileDone(); cb != nil {
 			res := FileResult{FileID: ch, Name: rf.name, OK: false, Err: msg}
@@ -354,22 +354,24 @@ func (s *Session) readFile(ch uint16) {
 
 	// 同名并发接收互斥：两个协程按 os.Stat 各自算出同一个 partial 路径会交叉
 	// 写同一文件，双方哈希全败。partial 已被占用时后来者直接失败退出。
+	// 注册表为包级（非 per-Session）：不同会话（如同一对端的第二条会话、
+	// 或对两个不同对端同时收同名文件）此前互不可见，照样交叉写坏。
 	key := filepath.Clean(partial)
-	s.fmu.Lock()
-	if s.partialBusy[key] > 0 {
-		s.fmu.Unlock()
+	partialBusyMu.Lock()
+	if partialBusy[key] > 0 {
+		partialBusyMu.Unlock()
 		fail("concurrent transfer of the same filename in progress")
 		return
 	}
-	s.partialBusy[key]++
-	s.fmu.Unlock()
+	partialBusy[key]++
+	partialBusyMu.Unlock()
 	defer func() {
-		s.fmu.Lock()
-		s.partialBusy[key]--
-		if s.partialBusy[key] <= 0 {
-			delete(s.partialBusy, key)
+		partialBusyMu.Lock()
+		partialBusy[key]--
+		if partialBusy[key] <= 0 {
+			delete(partialBusy, key)
 		}
-		s.fmu.Unlock()
+		partialBusyMu.Unlock()
 	}()
 
 	// 断点判断
@@ -396,7 +398,7 @@ func (s *Session) readFile(ch uint16) {
 	default:
 	}
 	if _, err := pfRaw.Seek(offset, io.SeekStart); err != nil {
-		pfRaw.Close()
+		_ = pfRaw.Close()
 		fail("seek: " + err.Error())
 		return
 	}
@@ -406,7 +408,7 @@ func (s *Session) readFile(ch uint16) {
 	if offset > 0 {
 		if rd, err := os.Open(partial); err == nil {
 			_, _ = io.CopyN(hash, rd, offset)
-			rd.Close()
+			_ = rd.Close()
 		}
 	}
 	rf.done = offset
@@ -445,13 +447,13 @@ func (s *Session) readFile(ch uint16) {
 				s.p.RateLimit(false, n)
 			}
 			if _, werr := pf.Write(buf[:n]); werr != nil {
-				pf.Flush()
-				pfRaw.Close()
+				_ = pf.Flush()
+				_ = pfRaw.Close()
 				fail("write disk: " + werr.Error())
 				return
 			}
 			if rf.done-fileChunkSize >= lastFlush+fileChunkSize {
-				pf.Flush()
+				_ = pf.Flush()
 				lastFlush = rf.done
 			}
 			hash.Write(buf[:n])
@@ -459,15 +461,15 @@ func (s *Session) readFile(ch uint16) {
 			s.progress(&rf.prog, ch, rf.name, rf.done, rf.size)
 		}
 		if rerr != nil {
-			pf.Flush()
-			pfRaw.Close()
+			_ = pf.Flush()
+			_ = pfRaw.Close()
 			// 保留 partial + meta，等待续传
 			fail("connection lost at " + fmt.Sprint(rf.done) + "/" + fmt.Sprint(rf.size) + " (partial kept, resumable)")
 			return
 		}
 	}
 	if err := pf.Flush(); err != nil {
-		pfRaw.Close()
+		_ = pfRaw.Close()
 		fail("flush: " + err.Error() + " (partial kept)")
 		return
 	}
@@ -478,8 +480,8 @@ func (s *Session) readFile(ch uint16) {
 	if hex.EncodeToString(hash.Sum(nil)) != hdr.SHA256 {
 		// 内容不匹配的 partial 是"中毒"状态：大小可能已完整但内容错位/损坏，
 		// meta 却匹配——保留会导致后续重试 offset=size 零字节传输且哈希必再失败。删除重来。
-		os.Remove(partial)
-		os.Remove(metaPath)
+		_ = os.Remove(partial)
+		_ = os.Remove(metaPath)
 		fail("sha256 mismatch (partial discarded, will restart from 0)")
 		return
 	}
@@ -487,7 +489,7 @@ func (s *Session) readFile(ch uint16) {
 		fail("rename: " + err.Error())
 		return
 	}
-	os.Remove(metaPath)
+	_ = os.Remove(metaPath)
 	s.fmu.Lock()
 	delete(s.readers, ch)
 	s.finished[ch] = true // 防 FIN 重传再次触发回调
@@ -502,7 +504,7 @@ func (s *Session) readFile(ch uint16) {
 		res := FileResult{FileID: ch, Name: rf.name, OK: true}
 		s.dispatch(func() { cb(res) })
 	}
-	conn.Close() // 接收完成：关闭通道连接（只关不删，吸收迟到重发帧）
+	_ = conn.Close() // 接收完成：关闭通道连接（只关不删，吸收迟到重发帧）
 }
 
 // ---------- 进度 ----------
@@ -569,5 +571,5 @@ func readMeta(path string) (fileMeta, error) {
 
 func writeMeta(path string, m fileMeta) {
 	data, _ := json.Marshal(&m)
-	os.WriteFile(path, data, 0o644)
+	_ = os.WriteFile(path, data, 0o644)
 }

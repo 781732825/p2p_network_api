@@ -36,3 +36,25 @@ func TestStreamModeStallEscape(t *testing.T) {
 		t.Fatalf("udp mode must not use stream stall escape, got %v", err)
 	}
 }
+
+// 回归：按序接收队列此前无上界——读方停滞时窗口被压到最小值仍持续接收，
+// 每通道内存无界增长。越过 RecvBuf+余量必须判死通道。
+func TestInOrderReadQBounded(t *testing.T) {
+	c := NewConn(1, Params{MTU: 200, RecvBuf: 1024, InitialWindow: 16}, func(Frame) {})
+	// 限额内：正常入队不判死
+	for i := 0; i < 5; i++ {
+		f := Frame{Channel: 1, Seq: uint32(i), Wnd: 64, Payload: make([]byte, 100)}
+		c.HandleFrame(&f, time.Now())
+	}
+	if _, err := c.Write([]byte("x")); err != nil {
+		t.Fatalf("within limit conn must stay open, got %v", err)
+	}
+	// 持续灌入越过 RecvBuf+recvStallSlack（不 Read）：必须判死
+	for i := 5; i < 1200; i++ {
+		f := Frame{Channel: 1, Seq: uint32(i), Wnd: 64, Payload: make([]byte, 100)}
+		c.HandleFrame(&f, time.Now())
+	}
+	if _, err := c.Write([]byte("y")); err == nil {
+		t.Fatal("stalled receiver conn must be closed")
+	}
+}

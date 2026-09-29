@@ -134,7 +134,6 @@ type Session struct {
 	readers       map[uint16]bool
 	finished      map[uint16]bool // 已结束（成功/失败）的接收通道（防 FIN 重传重复回调）
 	sendFiles     map[uint16]*fileSend
-	partialBusy   map[string]int // 正在接收的 .p2ppart 归一化路径 → 占用计数（同名并发接收互斥）
 	swarmProvider SwarmFileProvider
 	swarmReqMu    sync.Mutex             // swarm 块请求等待表锁
 	swarmReqWait  map[string]chan []byte // 键=请求前缀(fileKey32+idx4)，并发请求互不串扰
@@ -174,9 +173,10 @@ func newSession(id uint32, initiator bool, tr endpoint.PacketTransport, remote n
 		readers:       make(map[uint16]bool),
 		finished:      make(map[uint16]bool),
 		sendFiles:     make(map[uint16]*fileSend),
-		partialBusy:   make(map[string]int),
 		ctrlSend:      make(chan []byte, 256),
-		dispCh:        make(chan func(), 512),
+		// 分发队列容量：64×4MB 消息 = 256MB 最坏峰值。此前 512 缓冲 +
+		// 每条再拷贝一次可达 ~2GB；慢消费者靠 dispatch 阻塞背压而非堆内存。
+		dispCh: make(chan func(), 64),
 	}
 	if initiator {
 		s.nextCh = 2 // 发起方占用偶数文件通道
@@ -225,7 +225,7 @@ func (s *Session) controlWriter() {
 	for {
 		select {
 		case b := <-s.ctrlSend:
-			c.Write(b)
+			_, _ = c.Write(b)
 		case <-s.closed:
 			return
 		}
@@ -285,7 +285,7 @@ func (s *Session) getConn(ch uint16) *rudp.Conn {
 	select {
 	case <-s.closed:
 		delete(s.conns, ch)
-		c.Close()
+		_ = c.Close()
 		return nil
 	default:
 	}
@@ -308,7 +308,7 @@ func (s *Session) releaseFileChannel(ch uint16) {
 	delete(s.conns, ch)
 	s.connsMu.Unlock()
 	if c != nil {
-		c.Close()
+		_ = c.Close()
 	}
 }
 
@@ -326,6 +326,13 @@ func (s *Session) allocChannel() (uint16, error) {
 }
 
 // pktPool 出站包缓冲池（大于 64KB 的缓冲不归还，避免池被大帧占满）。
+// partialBusy 正在接收的 .p2ppart 归一化路径 → 占用计数（同名并发接收互斥）。
+// 包级而非 per-Session：跨会话接收同名文件此前互不可见，会交叉写坏同一 partial。
+var (
+	partialBusyMu sync.Mutex
+	partialBusy   = make(map[string]int)
+)
+
 var pktPool = sync.Pool{New: func() any { b := make([]byte, 0, 2048); return &b }}
 
 func (s *Session) getPkt() *[]byte { return pktPool.Get().(*[]byte) }
@@ -528,7 +535,7 @@ func (s *Session) shutdown(err error) {
 		}
 		s.connsMu.Unlock()
 		for _, c := range conns {
-			c.Close()
+			_ = c.Close()
 		}
 		s.tr.RemoveSink(s.id)
 		// 唤醒所有等待者

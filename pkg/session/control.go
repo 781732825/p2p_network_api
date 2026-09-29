@@ -122,15 +122,16 @@ func (s *Session) SendMessageWithAck(data []byte, timeout time.Duration) error {
 		return errors.New("p2p: message too large (max 4MB), use SendFile")
 	}
 	id := s.msgID.Add(1)
+	f := FrameCtrl{Type: CtrlUser, Flags: CtrlFlagNeedAck, MsgID: id, Payload: data}
+	c := s.getConn(ChanControl)
+	if c == nil {
+		// 先取连接再登记：此前登记在 getConn 之前，会话已关时条目泄漏
+		return errors.New("p2p: session closed")
+	}
 	ch := make(chan error, 1)
 	s.fmu.Lock()
 	s.pendingAcks[id] = ch
 	s.fmu.Unlock()
-	f := FrameCtrl{Type: CtrlUser, Flags: CtrlFlagNeedAck, MsgID: id, Payload: data}
-	c := s.getConn(ChanControl)
-	if c == nil {
-		return errors.New("p2p: session closed")
-	}
 	_, err := c.Write(marshalCtrl(&f))
 	if err != nil {
 		s.fmu.Lock()
@@ -147,6 +148,10 @@ func (s *Session) SendMessageWithAck(data []byte, timeout time.Duration) error {
 		s.fmu.Unlock()
 		return errors.New("p2p: application ack timeout")
 	case <-s.closed:
+		// shutdown 快照 pendingAcks 之后才注册的条目无人清理，必须自删
+		s.fmu.Lock()
+		delete(s.pendingAcks, id)
+		s.fmu.Unlock()
 		return errors.New("p2p: session closed")
 	}
 }
@@ -170,7 +175,9 @@ func (s *Session) controlLoop() {
 func (s *Session) dispatchCtrl(f *FrameCtrl) {
 	switch f.Type {
 	case CtrlUser:
-		msg := append([]byte(nil), f.Payload...)
+		// readCtrlFrame 每帧新分配 Payload，所有权可直接移交回调，
+		// 不必再整体拷贝一次（单条上限 4MB 的无谓放大）
+		msg := f.Payload
 		needAck := f.Flags&CtrlFlagNeedAck != 0
 		msgID := f.MsgID
 		s.dispatch(func() {

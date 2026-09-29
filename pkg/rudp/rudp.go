@@ -226,6 +226,10 @@ type Conn struct {
 	eofPending bool
 	readErr    error
 
+	// 接收停滞判死：pushInOrder（持锁）发现越过接收缓冲上界时置位，
+	// 由 HandleFrame 解锁后调 closeWith 完成判死（closeWith 会重入加锁）。
+	pendingCloseErr error
+
 	nextSeq    uint32
 	unacked    map[uint32]*segment
 	lowUnacked uint32
@@ -585,11 +589,28 @@ func (c *Conn) HandleFrame(f *Frame, now time.Time) {
 		frames = append(frames, c.ackFrame())
 		c.needAck = false
 	}
+	stall := c.pendingCloseErr
 	c.mu.Unlock()
+	if stall != nil {
+		_ = c.closeWith(stall)
+		return
+	}
 	c.sendAll(frames)
 }
 
+// recvStallSlack 按序接收队列的余量：正常满窗在途即接近 RecvBuf，
+// 只在明显越过已通告窗口（读方停滞却持续收新数据）时判死。
+const recvStallSlack = 64 << 10
+
+// pushInOrder 按序入读队列。
+// 失序路径有 RecvBuf 约束（HandleFrame ooo 分支）而按序路径此前无上界：
+// 读方停滞（用户回调占满分发协程等）时窗口被压到最小值 1 仍持续接收，
+// 每通道内存无界增长。越过上界判死通道——宁可响亮失败也不无界吃内存。
+// 须持锁调用；判死交由 HandleFrame 解锁后执行（closeWith 会重入加锁）。
 func (c *Conn) pushInOrder(data []byte) {
+	if c.pendingCloseErr == nil && c.bufN+len(data) > c.p.RecvBuf+recvStallSlack {
+		c.pendingCloseErr = errors.New("p2p: receive stalled (reader not draining)")
+	}
 	c.readQ = append(c.readQ, chunk{data: append([]byte(nil), data...)})
 	c.bufN += len(data)
 	c.cond.Broadcast()
@@ -723,10 +744,18 @@ func (c *Conn) HandleAck(ack, sack uint32, wnd uint16, now time.Time) {
 		}
 	}
 	// SACK 快速重传：未确认段的后面第 3 个包已被确认收到 ⇒ 判定该段丢失
-	// （流载体模式跳过：TCP 自会重传，RUDP 层重发是浪费）
+	// （流载体模式跳过：TCP 自会重传，RUDP 层重发是浪费）。
+	// 扫描范围限定在 SACK 位图视野（ack+32）内：位图之外的段来自更早的帧、
+	// 其 sacked 标记早已落定，逐 ACK 全区间扫描到 highSacked 是纯浪费
+	//（大窗口丢包期 CPU 放大 + 无谓重复重传）。缺口只可能 ≥ 当前累计 ack
+	//（小于 ack 的段已被确认释放），故 [lowUnacked, ack+32) 恰是有效全区间。
 	highest := c.highSacked
 	if highest > 0 && !c.p.StreamMode {
-		for seq := c.lowUnacked; seq < highest; seq++ {
+		limit := ack + 33
+		if highest < limit {
+			limit = highest
+		}
+		for seq := c.lowUnacked; seq < limit; seq++ {
 			seg, ok := c.unacked[seq]
 			if !ok || seg.sacked {
 				continue
@@ -804,7 +833,7 @@ func (c *Conn) Tick(now time.Time) {
 				}
 				if now.Sub(oldest) >= streamStallTimeout {
 					c.mu.Unlock()
-					c.closeWith(errors.New("p2p: stream stalled (peer unresponsive)"))
+					_ = c.closeWith(errors.New("p2p: stream stalled (peer unresponsive)"))
 					return
 				}
 			}
@@ -822,7 +851,7 @@ func (c *Conn) Tick(now time.Time) {
 		for _, seg := range over {
 			if seg.rtx >= c.p.MaxRTXPerPacket {
 				c.mu.Unlock()
-				c.closeWith(errors.New("p2p: retransmit limit exceeded"))
+				_ = c.closeWith(errors.New("p2p: retransmit limit exceeded"))
 				return
 			}
 			// 连续第二次超时才判定真实拥塞（首次重传可能是调度/GC 抖动导致的伪超时）

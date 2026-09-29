@@ -45,6 +45,7 @@ type Client struct {
 	candFn              func() []wire.Cand
 
 	hbStop     chan struct{}
+	hbStopMu   sync.Mutex // close(hbStop) 互斥：并发 StopHeartbeat 此前可 double-close panic
 	natData    atomic.Uint32
 	hbOnce     sync.Once
 	signer     func(ts uint64) []byte // 心跳签名器（证明设备身份，支持地址迁移）
@@ -153,9 +154,8 @@ func (c *Client) route(sf *wire.SignFrame, addr net.Addr) {
 				} else {
 					punchReq(ctrlID, ctrlPublic, ctrlNAT, cands, isSwarm)
 				}
-			} else {
-				// malformed unsolicited PUNCH_REQ is ignored; diagnostics are intentionally omitted
 			}
+			// malformed unsolicited PUNCH_REQ is ignored; diagnostics are intentionally omitted
 		}
 	}
 }
@@ -180,7 +180,7 @@ func (c *Client) call(typ uint16, payload []byte, tries int, timeout time.Durati
 }
 
 func (c *Client) callTo(typ uint16, payload []byte, tries int, timeout time.Duration, dest *net.UDPAddr, accept func(net.Addr) bool) (*wire.SignFrame, error) {
-	var lastErr error = ErrNoResponse
+	var lastErr = ErrNoResponse
 	resyncs := 0 // 安全参数自适应重试预算（防服务器持续拒绝导致热循环）
 	for i := 0; i < tries; i++ {
 		id := atomic.AddUint32(&c.reqID, 1)
@@ -491,6 +491,10 @@ func (c *Client) SetClockOffset(off int64) { c.clockOff.Store(off) }
 // StopHeartbeat 停止心跳协程（节点关闭时调用；幂等）。
 func (c *Client) StopHeartbeat() {
 	c.hbOnce.Do(func() {}) // 若从未启动则标记已启动，避免之后重复拉起
+	// select+default 的判重与 close 非原子，Node.Close 与用户并发停止时
+	// 第二个 close 会 panic——互斥保证幂等
+	c.hbStopMu.Lock()
+	defer c.hbStopMu.Unlock()
 	select {
 	case <-c.hbStop:
 	default:
