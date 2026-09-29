@@ -63,8 +63,9 @@ type DownloadProgress = swarm.DownloadProgress
 // DownloadFile 下载文件。分流规则（fileKey = 文件 SHA256，内容即身份）：
 //   - task.SHA256 为空 → 纯 HTTP 下载（不走 swarm）；完成后自动计算 SHA256
 //     并登记为 swarm，本机随即成为做种方
-//   - task.SHA256 非空 → P2P 加速下载：有共享则 P2P 优先 + HTTP 兜底（URL 可选）；
-//     服务器无匹配 → 回退 HTTP 下载并校验内容哈希一致（不一致报错）
+//   - task.SHA256 非空 → P2P 加速下载：有共享则 P2P 优先，拉不到的块由本机
+//     （下载方）自动 HTTP 兜底——优先 task.URL，未提供时采用清单里共享方
+//     登记的源 URL；服务器无匹配 → 回退 HTTP 下载并校验内容哈希一致（不一致报错）
 //
 // 下载成功后本机自动注册为该文件的块供应方（自动做种），
 // 且登记信息会随服务器重连自动重新申报。

@@ -391,7 +391,8 @@ func (t *DownloadTask) setState(st string, err error) {
 // DownloadFile 执行下载。分流规则（fileKey = 文件 SHA256，内容即身份）：
 //   - task.SHA256 为空 → 纯 HTTP 下载（不走 swarm）；完成后自动计算 SHA256
 //     并登记为 swarm（本机随即成为做种方）
-//   - task.SHA256 非空 → 查询 tracker：有清单 → P2P 优先 + HTTP 兜底；
+//   - task.SHA256 非空 → 查询 tracker：有清单 → P2P 优先，拉不到的块由下载方
+//     自动 HTTP 兜底（优先 task.URL，其次清单登记的源 URL）；
 //     无清单 → 若提供了 URL 则 HTTP 下载并校验内容哈希一致（不一致报错），
 //     未提供 URL → 报错
 func DownloadFile(task *DownloadTask, nodeID uint32, limits *Limits) error {
@@ -605,8 +606,15 @@ func downloadWithManifest(ctx context.Context, task *DownloadTask, fk string, ma
 
 	// P2P 优先 + HTTP 兜底：由 SwarmDownloader 编排。
 	// fetchers 来自上层注入的 Dialer（swarm 会话拉块），拉不到的块自动 HTTP 兜底。
+	// 兜底源优先用任务自带的 URL；任务未提供时自动采用清单登记的源 URL
+	//（共享方 ShareFile/首下登记时写入）——对端连不上/未持有/缺块时，
+	// 由下载方自己直连 HTTP 源补齐，而非依赖对端中转。
+	fallbackURL := task.URL
+	if fallbackURL == "" {
+		fallbackURL = manifest.URL
+	}
 	d := NewSwarmDownloader(DownloadConfig{
-		URL:            task.URL,
+		URL:            fallbackURL,
 		FileKey:        fk,
 		GroupKey:       task.GroupKey,
 		OutputPath:     task.OutputPath,

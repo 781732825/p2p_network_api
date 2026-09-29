@@ -42,9 +42,11 @@ sendfile D:\video\big.iso        # 大文件：流式、进度、SHA-256 校验�
 客户端命令：`connect <ID> <KEY>` / `send <文本>` / `ack <文本>` / `sendfile <路径>` /
 `download <URL> [群组] [SHA256]`（P2P 加速下载；进度实时显示 P2P/HTTP 块数；
 SHA256 可选——提供则内容锚定并整包校验，留空跟随服务器上最新同 URL 文件）/
-`share <文件路径> [源URL] [群组]`（做种共享；源URL 可选兜底，留空=纯 P2P）/
+`share <文件路径> [源URL] [群组]`（做种共享；源URL 登记进清单，供下载方做 HTTP 兜底，留空=纯 P2P）/
 `shared`（列出本机做种文件）/ `downloads`（任务列表+进度）/ `cancel <任务号>` / `sessions` / `use <序号>` / `close` / `quit`。
 下载完成的文件自动成为做种源：第二个节点下载同一 URL 时自动从第一个节点 P2P 拉块。
+P2P 拉不到的块（对端离线/未持有/缺块）由**下载方自己**从 HTTP 源兜底补齐：优先任务提供的 URL，
+否则自动采用清单里共享方登记的源 URL。
 
 客户端命令行内置 `stats`（会话统计：RTT/重传/窗口）与 `diag`（自检报告：服务器连通、NAT 类型、打洞可行性）——
 框架级 API 为 `node.Stats()` / `node.Diagnose()`，应用可直接调用并自行呈现。
