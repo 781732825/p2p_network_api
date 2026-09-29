@@ -143,26 +143,34 @@ bash scripts/build-all.sh
 ## 6. 测试
 
 ```bash
-go test ./... -count=1 -timeout 600s   # 全量
-go vet ./pkg/...
+go test ./pkg/... ./cmd/... -count=1 -timeout 600s   # 全量（cgo 包需 MSYS2 CC，见 §4）
+PATH="/c/msys64/mingw64/bin:$PATH" CC=/c/msys64/mingw64/bin/gcc.exe go test -race ./pkg/... ./cmd/...   # CI 同款竞态检测
+go vet ./pkg/... ./cmd/...
 ```
 
 覆盖点：
 - **rudp**：丢包注入（20%/40%）、乱序、重复包、大消息分片。
 - **端到端**（`pkg/api/e2e_test.go`）：打洞建连、双向消息、应用级确认、4MB 文件 SHA-256 校验、断点续传、错误 KEY、死节点诊断。
 - **server**：challenge 幂等、manifest 冲突、bitmap 边界、credit 并发、lifetime 快照、swarmSeen 清理、登录守卫。
-- **wire/signaling/rudp/endpoint**：严格解析、fuzz（短包/尾随/未知枚举/溢出）。
+- **wire/endpoint**：严格解析、fuzz（短包/尾随/未知枚举/溢出）。
+- **signaling**：连接应答解析、服务器拒绝映射、NAT 子类型校验；fuzz 覆盖注册载荷。
+- **natdisco**：DetectNAT 决策表（7 路 NAT 类型）、打洞结论文案。
+- **server 管理台**：全部 /api/* 路由的 HTTP 级鉴权覆盖（401 断言）。
 - **lossy**：透传/丢包/延迟注入。
 
 ---
 
 ## 7. 发布流程
 
-1. `gofmt -l` 检查 + `go vet`。
-2. 全量测试通过。
-3. `bash scripts/build-all.sh`（含 ABI 检查）→ `dist/`。
-4. 同步根目录与 `bin/` 的 amd64 二进制（服务器内嵌前端，必须重新构建才生效）。
-5. 校验关键文件哈希一致。
+推送 `v*` 标签即自动发布 GitHub Release（CI 全平台构建 + SHA256SUMS，见 `.github/workflows/test.yml` 的 release job）：
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+- 带连字符的标签（如 `v0.1.0-rc1`）自动标记为 pre-release。
+- 本地手动出包仍可用 `bash scripts/build-all.sh`（含 ABI 检查）→ `dist/`；
+  同步根目录与 `bin/` 的 amd64 二进制（服务器内嵌前端，必须重新构建才生效）。
 
 ---
 

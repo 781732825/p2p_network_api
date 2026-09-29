@@ -43,7 +43,7 @@ func (c *Conn) WriteTo(b []byte, addr net.Addr) (int, error) {
 		// 延迟发出必须拷贝：调用方（如 endpoint 发送循环）会复用发送缓冲，
 		// 延迟期间原缓冲被改写会导致发出的数据失真
 		buf := append([]byte(nil), b...)
-		time.AfterFunc(d, func() { c.PacketConn.WriteTo(buf, addr) })
+		time.AfterFunc(d, func() { _, _ = c.PacketConn.WriteTo(buf, addr) })
 		return len(b), nil
 	}
 	return c.PacketConn.WriteTo(b, addr)

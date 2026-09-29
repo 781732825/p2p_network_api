@@ -308,7 +308,7 @@ err := node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/
 | `p2p_rotate_key` | `int p2p_rotate_key(int64_t node, char* buf, int cap)` | **在线换 KEY**：ID 不变、服务器连接不断；新 KEY 写入 buf 返回长度，缓冲不足返回负需求值 |
 | `p2p_poll_event` | `int p2p_poll_event(int64_t node, p2p_event* ev)` | 轮询事件；1=取到 0=无 |
 | `p2p_set_callbacks` | `int p2p_set_callbacks(node, msgCB, stateCB, progCB, doneCB)` | 回调模式（传 0 禁用对应回调） |
-| `p2p_get_stats` | `int p2p_get_stats(int64_t node, char* buf, int cap)` | 会话统计（JSON） |
+| `p2p_get_stats` | `int p2p_get_stats(int64_t node, char* buf, int cap)` | 会话统计（人类可读文本，分节） |
 | `p2p_diagnose` | `int p2p_diagnose(int64_t node, char* buf, int cap)` | 自检报告（JSON） |
 | `p2p_last_error` | `int p2p_last_error(char* buf, int cap)` | 最近一次错误文本 |
 
@@ -409,6 +409,21 @@ GET /api/security  →  {"enabled":bool,"secure":bool,"replay":bool,"window_min"
 
 客户端启动时自动获取；密钥不符时由服务器错误应答（`SEC:密钥|窗口|服务器时间`）自动下发并重试，全程对开发者无感。
 
+### 4.5 swarm tracker HTTP 端点
+
+P2P 加速下载/做种使用的 tracker 接口（客户端自动调用；Web 关闭时随 tracker-only 模式仍可用，端口同 `web_port`）。
+
+| 端点 | 方法 | 用途 |
+| --- | --- | --- |
+| `/swarm/register` | POST | 登记文件清单（file_key/URL/块哈希表），首下者建立 swarm |
+| `/swarm/announce` | POST | 公告持有位图与上传量（服务器 30 分钟无公告清扫该 peer） |
+| `/swarm/presence` | POST | 申报节点群组归属（管理台设备表"群组"列来源） |
+| `/swarm/peers` | GET | 查询某文件的提供者列表（NodeID/位图/上传量） |
+| `/swarm/manifest` | GET | 查询文件清单（块大小/块哈希，分块与校验的权威来源） |
+| `/swarm/credit` | POST | 下载方上报对做种方的贡献字节（发奖励用） |
+
+认证：`swarm_group_keys` 白名单非空时要求 `X-Group-HMAC` 头（`HMAC-SHA256(群组密钥, 请求体)`，见 `pkg/swarm/protocol.go` 的 `GroupHMAC`）；白名单为空 = 开放模式（鉴权由客户端之间完成）。请求体上限 1MB。
+
 ---
 
 ## 5. config.json 配置项
@@ -422,14 +437,14 @@ GET /api/security  →  {"enabled":bool,"secure":bool,"replay":bool,"window_min"
 | `web_port` | int | 9100 | 管理台 HTTP 端口 |
 | `admin_password` | string | "admin123" | 管理密码（SHA-256 hex，明文自动迁移） |
 | `event_max` | int | 1000 | 事件保留条数 |
-| `max_devices` | int | 0 | 设备上限（0=不限） |
+| `max_devices` | int | 1000 | 设备上限（0=不限） |
 | `metrics_enabled` | bool | true | 指标采样开关（关闭后 P2P 统计不再新增样本） |
 | `metrics_interval_min` | int | 1 | **采样间隔（分钟，1~1440）** |
 | `metrics_max` | int | 1440 | 指标保留条数 |
 | `swarm_group_keys` | [string] | null | 群组密钥白名单（留空=开放模式） |
 | `min_api_version` | uint32 | 1 | 客户端最低协议版本 |
 | `min_ver_msg` | string | — | 低版本拒绝提示 |
-| `upload_reset_days` | int | 0 | 累计上传清零周期（天，0=不清零） |
+| `upload_reset_days` | int | 1 | 累计上传清零周期（天，0=不清零） |
 | `credit_same_ip` | bool | false | 同 IP 互传是否计入累计上传 |
 | `sig_secure` | bool | false | 信令防篡改（HMAC 信封） |
 | `sig_replay` | bool | false | 信令防重放 |

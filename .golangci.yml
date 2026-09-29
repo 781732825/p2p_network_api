@@ -1,0 +1,25 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - errcheck    # 被忽略的错误必须显式 `_ =`（尽力而为路径也要写明意图）
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+
+  settings:
+    staticcheck:
+      # QF*：quickfix 风格建议（De Morgan、tagged switch 等）
+      # ST1003：secure_PunchNonce 等常量镜像 C ABI 命名，刻意带下划线
+      # ST1020/21/22：导出符号注释格式（历史注释风格，非缺陷）
+      checks: ["all", "-QF*", "-ST1003", "-ST1020", "-ST1021", "-ST1022"]
+
+  exclusions:
+    rules:
+      # 测试代码不检查被忽略的错误/风格（t 前的尽力而为读写是惯例）
+      - path: _test\.go
+        linters:
+          - errcheck
+          - staticcheck

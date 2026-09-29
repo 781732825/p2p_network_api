@@ -15,7 +15,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     permissions:
-      contents: write # 失败时回传诊断日志到仓库
+      contents: read # 诊断日志经 artifact 转交 ci-debug job 提交（本 job 无写权限）
     steps:
       - uses: actions/checkout@v7
 
@@ -56,7 +56,7 @@ jobs:
           echo "linux=$s1 windows=$s2"
           [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]
 
-      - name: 失败日志回传（诊断用，job 末尾覆盖全部步骤，提交到 ci-debug 分支）
+      - name: 打包诊断日志（失败时供 ci-debug job 回传仓库）
         if: failure()
         env:
           OUT_GOFMT: ${{ steps.gofmt.outcome }}
@@ -70,6 +70,36 @@ jobs:
             git log --oneline -3
             ss -tan 2>/dev/null | head -40
           } > ci-context.txt 2>&1
+          mkdir -p ci-debug
+          mv ci-context.txt ci-debug/
+          mv ci-test.log ci-debug/ 2>/dev/null || true
+          mv ci-build.log ci-debug/ 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: ci-debug-logs
+          path: ci-debug/
+          if-no-files-found: ignore
+
+  # 失败诊断回传：单独 job 持有写权限（最小权限原则），把 test job
+  # 打包的日志提交到 ci-debug 分支（commit 带 [skip ci] 防递归）。
+  ci-debug:
+    if: failure()
+    needs: [test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # force push 需完整对象链，浅克隆会被拒
+      - uses: actions/download-artifact@v7
+        with:
+          name: ci-debug-logs
+          path: .
+      - name: 提交并推送诊断日志到 ci-debug 分支
+        run: |
           git config user.name "ci-debug-bot"
           git config user.email "ci-debug-bot@users.noreply.github.com"
           git add -f ci-context.txt
@@ -77,6 +107,36 @@ jobs:
           git add -f ci-build.log 2>/dev/null || true
           git commit -m "ci: 自动回传失败诊断日志 [skip ci]"
           git push --force origin "HEAD:refs/heads/ci-debug" && echo "回传成功" || echo "PUSH-FAILED（见上方 git 输出）"
+
+  # 基准 smoke：保证 benchmark 可编译可运行（1x 即止，不做性能门禁）
+  bench:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.23'
+      - run: go test -bench=. -benchtime=1x -run='^$' ./pkg/rudp/ ./pkg/swarm/
+
+  # fuzz smoke：种子语料 + 每个 fuzz 目标 15 秒探索（定时深挖可另起 schedule）
+  fuzz:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.23'
+      - run: |
+          set -e
+          go test -fuzz=FuzzUnmarshalFrame -fuzztime=15s -run='^$' ./pkg/rudp/
+          go test -fuzz=FuzzDecodePunchReq -fuzztime=15s -run='^$' ./pkg/signaling/
+          go test -fuzz=FuzzDecodeCands -fuzztime=15s -run='^$' ./pkg/signaling/
+          go test -fuzz=FuzzParseHeader -fuzztime=15s -run='^$' ./pkg/wire/
+          go test -fuzz=FuzzUnmarshalSign -fuzztime=15s -run='^$' ./pkg/wire/
+          go test -fuzz=FuzzAddrCodec -fuzztime=15s -run='^$' ./pkg/wire/
+          go test -fuzz=FuzzRdStr -fuzztime=15s -run='^$' ./pkg/wire/
 
   # 全平台全架构二进制矩阵（p2pserver / p2pnode，CGO=0 无需 C 工具链）
   build:
@@ -239,13 +299,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           cd dist
-          find . -maxdepth 1 -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS
-          wc -l SHA256SUMS
+          # xargs -r：dist 为空时不执行 sha256sum（否则产出"空串哈希"而非报错）
+          find . -maxdepth 1 -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs -r sha256sum > SHA256SUMS
+          n=$(wc -l < SHA256SUMS)
+          echo "artifacts: $n"
+          if [ "$n" -eq 0 ]; then
+            echo "::error::dist 为空，无产物可发布" >&2
+            exit 1
+          fi
           cd ..
           prerelease=""
           case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
-          # create 失败（Release 已存在，如重跑）时改为覆盖上传资产
-          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes $prerelease \
-            || gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          # 已存在（重跑）→ 覆盖上传资产；否则新建。
+          # 先探测再分支，避免把网络/权限失败误当"已存在"吞掉。
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes $prerelease
+          fi
 
