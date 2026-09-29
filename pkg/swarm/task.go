@@ -36,13 +36,12 @@ type ChunkFetcher interface {
 
 // TrackerClient p2pserver /swarm/* HTTP 接口的客户端。
 type TrackerClient struct {
-	serverURL     string // 如 "http://1.2.3.4:9100"
-	groupKey      string
-	http          *http.Client
-	mu            sync.RWMutex
-	nodeID        uint32
-	priv          []byte
-	announceEpoch string
+	serverURL string // 如 "http://1.2.3.4:9100"
+	groupKey  string
+	http      *http.Client
+	mu        sync.RWMutex
+	nodeID    uint32
+	priv      []byte
 }
 
 func NewTrackerClient(serverURL, groupKey string) *TrackerClient {
@@ -92,7 +91,7 @@ func (t *TrackerClient) doContext(ctx context.Context, method, path string, body
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("tracker %s: %d", path, resp.StatusCode)
 	}
@@ -320,9 +319,7 @@ func (t *DownloadTask) Wait() error {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		select {
-		case <-done:
-		}
+		<-done
 	}
 }
 
@@ -486,10 +483,10 @@ func httpDownloadAndRegister(ctx context.Context, task *DownloadTask, expectSHA 
 	}
 	// HEAD 可能被服务器拒绝/不返回长度：回退到 GET whole，避免误判不可下载。
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return httpDownloadWhole(ctx, task, nodeID, limits)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	size := resp.ContentLength
 	chunkSize := chunkSizeOrDefault(task.ChunkSize)
 	if size <= 0 {
@@ -511,7 +508,7 @@ func httpDownloadAndRegister(ctx context.Context, task *DownloadTask, expectSHA 
 		task.setState("error", err)
 		return err
 	}
-	defer out.Close()
+	defer func() { _ = out.Close() }()
 
 	var hashes []string
 	wholeHash := sha256.New()
@@ -586,14 +583,13 @@ func httpDownloadAndRegister(ctx context.Context, task *DownloadTask, expectSHA 
 		SHA256:      wholeSHA,
 	}
 	if tc := task.Tracker; tc != nil {
-		tc.RegisterManifest(&manifest)
+		_ = tc.RegisterManifest(&manifest)
 		full := make([]byte, (totalChunks+7)/8)
 		for j := 0; j < totalChunks; j++ {
 			SetBitmapBit(full, j)
 		}
-		tc.AnnounceEx(wholeSHA, nodeID, full, 0, uint64(size), 0, totalChunks)
+		_ = tc.AnnounceEx(wholeSHA, nodeID, full, 0, uint64(size), 0, totalChunks)
 	}
-
 	task.setState("done", nil)
 	return nil
 }
@@ -675,7 +671,7 @@ func httpDownloadWhole(ctx context.Context, task *DownloadTask, nodeID uint32, l
 		task.setState("error", e)
 		return e
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		e := fmt.Errorf("http get: status %d", resp.StatusCode)
 		task.setState("error", e)
@@ -688,7 +684,7 @@ func httpDownloadWhole(ctx context.Context, task *DownloadTask, nodeID uint32, l
 		task.setState("error", err)
 		return err
 	}
-	defer out.Close()
+	defer func() { _ = out.Close() }()
 
 	const chunkSize = DefaultChunkSize
 	totalChunks := int(-1)
@@ -766,12 +762,12 @@ func httpDownloadWhole(ctx context.Context, task *DownloadTask, nodeID uint32, l
 		m := Manifest{FileKey: wholeSHA, URL: task.URL,
 			Name: displayName(task.URL, task.OutputPath), Group: task.GroupKey,
 			Size: doneBytes, ChunkSize: chunkSize, ChunkHashes: hashes, SHA256: wholeSHA}
-		tc.RegisterManifest(&m)
+		_ = tc.RegisterManifest(&m)
 		full := make([]byte, (len(hashes)+7)/8)
 		for j := 0; j < len(hashes); j++ {
 			SetBitmapBit(full, j)
 		}
-		tc.AnnounceEx(wholeSHA, nodeID, full, 0, uint64(doneBytes), 0, len(hashes))
+		_ = tc.AnnounceEx(wholeSHA, nodeID, full, 0, uint64(doneBytes), 0, len(hashes))
 	}
 	task.setState("done", nil)
 	return nil

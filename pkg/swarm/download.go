@@ -91,7 +91,7 @@ func probeRange(ctx context.Context, client *http.Client, rawURL string) rangeCa
 	if err != nil {
 		return rangeCapability{}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusPartialContent {
 		return rangeCapability{}
 	}
@@ -122,6 +122,15 @@ type lockedFetcher struct {
 	mu sync.Mutex
 	f  ChunkFetcher
 }
+
+const (
+	// chunkStallBudget 单块无进展总预算（P2P 重试与 HTTP 兜底共用）：
+	// 死源场景此前可停滞小时级（600 次重试 × 15s 超时 / 空转等源 50 分钟）。
+	chunkStallBudget = 2 * time.Minute
+	// maxZeroSourceRounds 连续刷新无新源的轮次上限（刷新节流 5s ⇒ ~60s），
+	// 超过后停止等源，尽快落到 HTTP 兜底或判死。
+	maxZeroSourceRounds = 12
+)
 
 func (l *lockedFetcher) RequestChunk(fileKey string, chunkIndex int, timeout time.Duration) ([]byte, error) {
 	l.mu.Lock()
@@ -242,20 +251,26 @@ func (s *peerScheduler) snapshot() []*peerHandle {
 // 刷新位图；服务器已剔除的 peer（30 分钟无公告被清扫，典型为已离线节点）
 // 主动移出调度器并关闭会话，把"连不上→冷却→重试"的无效窗口缩短到一次
 // 刷新周期。查询失败时不做剔除（瞬时网络错误不得清空候选）。
-func (d *SwarmDownloader) refreshPeers(ctx context.Context, scheduler *peerScheduler, existing map[uint32]bool) {
+// refreshPeers 向 tracker 查询最新提供者列表：新增 peer 拨号接入、已知 peer
+// 刷新位图；服务器已剔除的 peer（30 分钟无公告被清扫，典型为已离线节点）
+// 主动移出调度器并关闭会话，把"连不上→冷却→重试"的无效窗口缩短到一次
+// 刷新周期。查询失败时不做剔除（瞬时网络错误不得清空候选）。
+// 返回（新增接入的 peer 数, 是否实际发起过查询）——节流窗口内的调用
+// 返回 (0,false)，调用方不得计入"连续无源"轮次。
+func (d *SwarmDownloader) refreshPeers(ctx context.Context, scheduler *peerScheduler, existing map[uint32]bool) (added int, queried bool) {
 	if d.cfg.Tracker == nil || d.cfg.Dialer == nil {
-		return
+		return 0, false
 	}
 	d.refreshMu.Lock()
 	if time.Since(d.lastRefresh) < 5*time.Second {
 		d.refreshMu.Unlock()
-		return
+		return 0, false
 	}
 	d.lastRefresh = time.Now()
 	d.refreshMu.Unlock()
 	state, err := d.cfg.Tracker.QueryPeersContext(ctx, d.cfg.FileKey)
 	if err != nil || state == nil {
-		return
+		return 0, true
 	}
 	seen := make(map[uint32]bool, len(state.Peers))
 	for _, info := range state.Peers {
@@ -277,6 +292,7 @@ func (d *SwarmDownloader) refreshPeers(ctx context.Context, scheduler *peerSched
 		}
 		if f, err := d.cfg.Dialer(info.NodeID, d.cfg.GroupKey); err == nil {
 			scheduler.add(&peerHandle{id: info.NodeID, info: info, fetcher: &lockedFetcher{f: f}})
+			added++
 		} else {
 			d.peerIDsMu.Lock()
 			delete(existing, info.NodeID)
@@ -292,6 +308,7 @@ func (d *SwarmDownloader) refreshPeers(ctx context.Context, scheduler *peerSched
 		delete(existing, h.id)
 		d.peerIDsMu.Unlock()
 	}
+	return added, true
 }
 
 func (s *peerScheduler) remove(p *peerHandle) {
@@ -327,20 +344,6 @@ func (s *peerScheduler) begin(p *peerHandle) bool {
 	}
 	p.inflight = true
 	return true
-}
-
-func (s *peerScheduler) waiting() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, p := range s.peers {
-		p.mu.Lock()
-		waiting := p.inflight || time.Now().Before(p.cooldown)
-		p.mu.Unlock()
-		if waiting {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *peerScheduler) empty() bool {
@@ -495,7 +498,7 @@ func (d *SwarmDownloader) Run() error {
 	if err != nil {
 		return fmt.Errorf("open output: %w", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	start := time.Now()
 
@@ -576,6 +579,12 @@ func (d *SwarmDownloader) Run() error {
 				var data []byte
 				fromP2P := false
 				var lastPeerErr error
+				var lastHTTPErr error
+				var lastHTTPAt time.Time
+				zeroSourceRounds := 0
+				// 单块无进展预算：此前 600 次重试 × 15s 请求超时（或空转等源
+				// 50 分钟）才能判死，死源场景整体下载停滞小时级。
+				budget := time.Now().Add(chunkStallBudget)
 				for attempt := 0; attempt < 600 && data == nil; attempt++ {
 					candidates := scheduler.candidates(i)
 					for _, h := range candidates {
@@ -613,44 +622,62 @@ func (d *SwarmDownloader) Run() error {
 								h.id, evictAfterFailures, lastPeerErr)
 						}
 					}
+					if data == nil && d.cfg.URL != "" && d.rangeUsable(ctx) && time.Since(lastHTTPAt) >= 5*time.Second {
+						// HTTP 兜底（限频 5s 防打爆死源 URL）：P2P 未果的块由
+						// 下载方自己从 HTTP 源补齐。兜底失败不再立即判死整体——
+						// 清单 URL 可能过期而新 P2P 源还可能接入，与 P2P 共用
+						// 无进展预算继续尝试。
+						lastHTTPAt = time.Now()
+						hdata, herr := fetchRange(ctx, d.cfg.URL, offset, chunkSz, size)
+						if herr != nil {
+							lastHTTPErr = herr
+						} else {
+							data = hdata
+						}
+					}
 					if data == nil {
-						// 调度器已空（如慢速节点被剔除后）但 tracker 还能补充新源时，
-						// 等待下一轮刷新接入而不是立即判死；无 tracker 时不等待，
-						// 让 HTTP 兜底尽快接管。
-						if scheduler.waiting() || (d.cfg.Tracker != nil && d.cfg.Dialer != nil && scheduler.empty()) {
+						// 有 peer 在途/冷却（等它释放即可能成功）或 tracker 还能
+						// 补充新源时，等待下一轮刷新而不是立即判死；彻底无源
+						// （调度器空且无 tracker）时不等，让 HTTP 兜底/失败尽快接管。
+						if !scheduler.empty() || (d.cfg.Tracker != nil && d.cfg.Dialer != nil) {
 							select {
 							case <-ctx.Done():
 								fail(ctx.Err())
 								return
 							case <-time.After(25 * time.Millisecond):
 							}
+							if added, queried := d.refreshPeers(ctx, scheduler, peerIDs); queried {
+								if added > 0 {
+									zeroSourceRounds = 0
+								} else {
+									zeroSourceRounds++
+								}
+							}
+							// 连续多轮刷新无新源或预算耗尽：停止干等，落到兜底/判死
+							if zeroSourceRounds >= maxZeroSourceRounds || time.Now().After(budget) {
+								break
+							}
+						} else {
+							break
 						}
-						d.refreshPeers(ctx, scheduler, peerIDs)
 					}
 				}
 				if data == nil {
-					if d.cfg.URL == "" {
-						if lastPeerErr != nil {
-							fail(fmt.Errorf("chunk %d: P2P: %w", i, lastPeerErr))
-						} else {
-							fail(fmt.Errorf("chunk %d: 无可用源（对端未持有且未提供 HTTP 兜底 URL）", i))
-						}
-						return
+					switch {
+					case d.cfg.URL == "" && lastPeerErr != nil:
+						fail(fmt.Errorf("chunk %d: P2P: %w", i, lastPeerErr))
+					case d.cfg.URL == "":
+						fail(fmt.Errorf("chunk %d: 无可用源（对端未持有且未提供 HTTP 兜底 URL）", i))
+					case lastHTTPErr != nil && lastPeerErr != nil:
+						fail(fmt.Errorf("chunk %d: P2P 最后错误: %v；HTTP 兜底: %v", i, lastPeerErr, lastHTTPErr))
+					case lastHTTPErr != nil:
+						fail(fmt.Errorf("chunk %d: %v", i, lastHTTPErr))
+					case !d.rangeUsable(ctx):
+						fail(fmt.Errorf("chunk %d: HTTP 源不支持 Range，无法作为分块兜底", i))
+					default:
+						fail(fmt.Errorf("chunk %d: 无可用源", i))
 					}
-					if !d.rangeUsable(ctx) {
-						if lastPeerErr != nil {
-							fail(fmt.Errorf("chunk %d: HTTP 源不支持 Range，P2P 最后错误: %w", i, lastPeerErr))
-						} else {
-							fail(fmt.Errorf("chunk %d: HTTP 源不支持 Range，无法作为分块兜底", i))
-						}
-						return
-					}
-					var herr error
-					data, herr = fetchRange(ctx, d.cfg.URL, offset, chunkSz, size)
-					if herr != nil {
-						fail(fmt.Errorf("chunk %d: %w", i, herr))
-						return
-					}
+					return
 				}
 				if d.limits != nil {
 					d.limits.WaitDownload(len(data))
@@ -687,7 +714,7 @@ func (d *SwarmDownloader) Run() error {
 					d.cfg.OnProgress(snap)
 				}
 				if announce {
-					d.cfg.Tracker.AnnounceEx(fk, d.cfg.NodeID, bmSnap, 0,
+					_ = d.cfg.Tracker.AnnounceEx(fk, d.cfg.NodeID, bmSnap, 0,
 						uint64(snap.DoneBytes), snap.P2PChunks, snap.HTTPChunks)
 				}
 			}
@@ -706,10 +733,10 @@ func (d *SwarmDownloader) Run() error {
 		}
 		h := sha256.New()
 		if _, err := io.Copy(h, f); err != nil {
-			f.Close()
+			_ = f.Close()
 			return fmt.Errorf("final sha256 verify: read: %w", err)
 		}
-		f.Close()
+		_ = f.Close()
 		if hex.EncodeToString(h.Sum(nil)) != d.cfg.SHA256 {
 			return fmt.Errorf("sha256 mismatch")
 		}
@@ -720,7 +747,7 @@ func (d *SwarmDownloader) Run() error {
 		full := append([]byte(nil), bitmap...)
 		snapP2P, snapHTTP := p2pChunks, httpChunks
 		mu.Unlock()
-		d.cfg.Tracker.AnnounceEx(fk, d.cfg.NodeID, full, 0, uint64(size), snapP2P, snapHTTP)
+		_ = d.cfg.Tracker.AnnounceEx(fk, d.cfg.NodeID, full, 0, uint64(size), snapP2P, snapHTTP)
 	}
 	return nil
 }
@@ -749,7 +776,7 @@ func fetchRange(ctx context.Context, rawURL string, offset, size, total int64) (
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusPartialContent {
 		return nil, fmt.Errorf("HTTP range status %d", resp.StatusCode)
 	}
@@ -779,7 +806,7 @@ func (d *SwarmDownloader) getFileSize(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("http head: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
 		return 0, fmt.Errorf("http head: status %d", resp.StatusCode)
 	}

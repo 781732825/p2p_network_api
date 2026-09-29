@@ -91,7 +91,6 @@ func TestProbeRangeRequiresOneByteAndContentRange(t *testing.T) {
 
 type fakeFetcher struct {
 	mu      sync.Mutex
-	id      uint32
 	chunks  map[int][]byte
 	calls   []int
 	bad     int
