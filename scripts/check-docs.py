@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -191,6 +192,18 @@ def check_config() -> None:
             warn(f"[配置] 字段 {f} 未出现在 docs/07-operations.md（建议补充运维含义）")
         if example and f != "admin_password" and f not in example:
             warn(f"[配置] 字段 {f} 未出现在 config.example.json")
+
+    # example 反向检查：出现但代码里没有的字段 = 用户照着配了却无效。
+    # 这比"缺字段"更糟：缺字段是显式缺失，多余字段是静默无效。
+    if example:
+        try:
+            ex = json.loads(example)
+        except json.JSONDecodeError as e:
+            fail(f"[配置] config.example.json 不是合法 JSON: {e}")
+            ex = {}
+        stale = sorted(k for k in ex if k not in fields and k != "admin_password")
+        for k in stale:
+            fail(f"[配置] config.example.json 有 {k} 但 FileConfig 里没有（配了也不会生效）")
 
 
 # ---------------------------------------------------------------- 5. 功能台账

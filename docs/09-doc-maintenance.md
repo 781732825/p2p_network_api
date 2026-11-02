@@ -121,7 +121,8 @@
 ### 3.1 机械校验
 
 ```bash
-python scripts/check-docs.py        # 导出/路由/CLI/配置字段/链接
+python scripts/check-coverage.py    # 安全/协议核心包的覆盖率门槛
+python scripts/check-docs.py        # 导出/路由/CLI/配置字段/链接/前端 API
 python scripts/check-docs.py -v     # 附带统计
 ```
 
@@ -169,6 +170,12 @@ python scripts/check-docs.py -v     # 附带统计
 2. 在 `docs/README.md` 的"文档地图"表格加一行（含"什么时候必须更新"）。
 3. 在本文 §1 表格里加上"你改了什么 → 该文档"的映射。
 4. 若该文档有可机械校验的清单，扩展 `scripts/check-docs.py`。
+
+   **优先做反向检查**：「文档说了但代码没有」比「代码有但文档没写」危害更大——
+   前者会让人按错误的预期行动（配了不生效的字段、找不存在的页面）。
+   已有的反向检查：`config.example.json` 里多余字段、`docs/04` 声明"管理台页面"
+   的条目必须在 `web/src` 找得到对应实现、`web/src` 引用的 `/api/*` 必须在
+   `docs/05` 登记。
 5. 跑 `python scripts/check-docs.py` 确认链接与清单对账通过。
 
 > **不要跳过第 4 步**：只写在文档里的约束会随着时间腐化。能被脚本校验的就一定加进去——
