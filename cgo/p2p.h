@@ -99,6 +99,10 @@ int64_t P2P_CALL p2p_share_file(int64_t node, const char *url, const char *group
 void P2P_CALL p2p_set_upload_limit(int64_t node, int64_t bps);
 void P2P_CALL p2p_set_download_limit(int64_t node, int64_t bps);
 int P2P_CALL p2p_set_swarm_keys(int64_t node, const char *keys_json);
+/* 确认群组已在服务器登记（加入前的前置校验）。0 = 可加入；<0 = 错误已写入 errBuf。
+ * 服务器未提供该端点时返回 0（放行）——最终准入判定始终在服务端。 */
+int     P2P_CALL p2p_ensure_group(int64_t node, const char *groupKey, char *errBuf, int cap);
+
 int P2P_CALL p2p_group_members(int64_t node, const char *group, int page, int size, char *buf, int cap);
 void P2P_CALL p2p_set_download_workers(int workers);
 void P2P_CALL p2p_close_session(int64_t session);

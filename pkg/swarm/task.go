@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -192,7 +191,10 @@ type DownloadTask struct {
 	GroupKey   string
 	OutputPath string
 	ChunkSize  int64
-	SHA256     string // 非空 = 内容锚定（fileKey 由 URL+SHA256 派生，下载后整包校验）
+	// 非空 = 内容锚定：下载完成后按整包 SHA-256 校验，并可据此登记到内容身份下做种。
+	// 注意：fileKey 就是整包 SHA-256（swarm.FileKey 仅做小写/去空白），**与 URL 无关**——
+	// 同一内容无论来自哪个 URL 都属同一 swarm。切勿把 URL 掺入 fileKey，那会破坏内容寻址。
+	SHA256     string
 	Tracker    *TrackerClient
 	Dialer     SwarmPeerDialer
 	NodeID     uint32
@@ -304,6 +306,9 @@ type DownloadProgress struct {
 	P2PChunks   int     // 本次下载从 peer（P2P）取到的块数
 	HTTPChunks  int     // 本次下载从 HTTP 兜底取到的块数
 	Speed       float64 // B/s
+	// Resumed 表示本次运行从断点续传（.p2ppart + meta）而非从零开始。
+	// 续传时 ChunkDone/DoneBytes 的初值包含上次已完成的部分。
+	Resumed bool
 }
 
 func (t *DownloadTask) Wait() error {
@@ -476,7 +481,7 @@ func httpDownloadAndRegister(ctx context.Context, task *DownloadTask, expectSHA 
 		task.setState("error", err)
 		return err
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := safeDo(ctx, httpClient, req)
 	if err != nil {
 		task.setState("error", fmt.Errorf("http head: %w", err))
 		return err
@@ -502,13 +507,30 @@ func httpDownloadAndRegister(ctx context.Context, task *DownloadTask, expectSHA 
 		return httpDownloadWhole(ctx, task, nodeID, limits)
 	}
 
-	// 打开输出文件（O_TRUNC：同名旧文件残留会污染新下载内容）
-	out, err := os.OpenFile(task.OutputPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	// 写入 <output>.p2ppart，全部块成功后再校验并改名为正式文件。
+	// 此前直接 O_TRUNC 写正式名：失败会留下"看起来完整、内容残缺"的文件。
+	if !acquirePart(task.OutputPath) {
+		task.setState("error", errPartBusy)
+		return errPartBusy
+	}
+	defer releasePart(task.OutputPath)
+	out, _, _, err := preparePartFile(task.OutputPath, partMeta{
+		FileKey: expectSHA, Size: size, ChunkSize: chunkSize, Total: totalChunks,
+	})
 	if err != nil {
 		task.setState("error", err)
 		return err
 	}
-	defer func() { _ = out.Close() }()
+	committed := false
+	defer func() {
+		_ = out.Close()
+		if !committed {
+			// 失败：保留 .p2ppart 数据残片（用户可见的证据，也可能是后续
+			// 手工恢复的材料），但删除 meta——本路径不使用断点续传，
+			// 残留 meta 会让下次 preparePartFile 误判为可续传并跳过未写块。
+			removePartMeta(task.OutputPath)
+		}
+	}()
 
 	var hashes []string
 	wholeHash := sha256.New()
@@ -571,6 +593,13 @@ func httpDownloadAndRegister(ctx context.Context, task *DownloadTask, expectSHA 
 		task.setState("error", e)
 		return e
 	}
+
+	// 校验并落定为正式文件（失败会丢弃残片）
+	if err := finishPart(task.OutputPath, out, wholeSHA); err != nil {
+		task.setState("error", err)
+		return err
+	}
+	committed = true
 
 	manifest := Manifest{
 		FileKey:     wholeSHA,
@@ -665,7 +694,9 @@ func httpDownloadWhole(ctx context.Context, task *DownloadTask, nodeID uint32, l
 		task.setState("error", err)
 		return err
 	}
-	resp, err := httpClient.Do(req)
+	// 这里可能是用户显式给的 URL，也可能是我们从清单拿到的兜底源；
+	// 一律走 safeDo 校验目标地址（防被当作 SSRF 代理）。
+	resp, err := safeDo(ctx, httpClient, req)
 	if err != nil {
 		e := fmt.Errorf("http get: %w", err)
 		task.setState("error", e)
@@ -679,12 +710,33 @@ func httpDownloadWhole(ctx context.Context, task *DownloadTask, nodeID uint32, l
 	}
 
 	// whole 路径支持 chunked 响应且检查所有写盘错误。
-	out, err := os.OpenFile(task.OutputPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	// 同样写 .p2ppart，成功后才改名为正式文件。
+	if !acquirePart(task.OutputPath) {
+		task.setState("error", errPartBusy)
+		return errPartBusy
+	}
+	defer releasePart(task.OutputPath)
+	// whole 路径的总大小可能未知（chunked）：先用响应长度，未知时按 0 占位，
+	// 写完后按实际大小截断再校验。
+	wholeSize := resp.ContentLength
+	if wholeSize < 0 {
+		wholeSize = 0
+	}
+	out, _, _, err := preparePartFile(task.OutputPath, partMeta{
+		FileKey: task.SHA256, Size: wholeSize, ChunkSize: DefaultChunkSize,
+		Total: TotalChunks(wholeSize, DefaultChunkSize),
+	})
 	if err != nil {
 		task.setState("error", err)
 		return err
 	}
-	defer func() { _ = out.Close() }()
+	committed2 := false
+	defer func() {
+		_ = out.Close()
+		if !committed2 {
+			removePartMeta(task.OutputPath)
+		}
+	}()
 
 	const chunkSize = DefaultChunkSize
 	totalChunks := int(-1)
@@ -757,6 +809,19 @@ func httpDownloadWhole(ctx context.Context, task *DownloadTask, nodeID uint32, l
 		task.setState("error", e)
 		return e
 	}
+
+	// 落定为正式文件：whole 路径的总大小在 chunked 响应下事先未知，
+	// 需先截断到实际字节数（预分配时按 0 或 ContentLength 占位）。
+	if err := out.Truncate(doneBytes); err != nil {
+		e := fmt.Errorf("truncate part: %w", err)
+		task.setState("error", e)
+		return e
+	}
+	if err := finishPart(task.OutputPath, out, wholeSHA); err != nil {
+		task.setState("error", err)
+		return err
+	}
+	committed2 = true
 
 	if tc := task.Tracker; tc != nil {
 		m := Manifest{FileKey: wholeSHA, URL: task.URL,

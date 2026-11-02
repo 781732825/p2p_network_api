@@ -68,7 +68,7 @@ func TestReadCtrlFrameAcceptsMaxConfiguredPayload(t *testing.T) {
 
 func TestParseSwarmChunkRequestRequiresExactLength(t *testing.T) {
 	calls := 0
-	s := &Session{swarmProvider: func(string, int) ([]byte, error) {
+	s := &Session{swarmProvider: func(string, int, string) ([]byte, error) {
 		calls++
 		return []byte("unexpected"), nil
 	}}
@@ -149,7 +149,7 @@ func TestServeSwarmChunkResponseDataLength(t *testing.T) {
 		conns:      make(map[uint16]*rudp.Conn),
 		closed:     make(chan struct{}),
 		sendCipher: cipher,
-		swarmProvider: func(fileKey string, chunkIndex int) ([]byte, error) {
+		swarmProvider: func(fileKey string, chunkIndex int, group string) ([]byte, error) {
 			if fileKey != fmt.Sprintf("%x", bytes.Repeat([]byte{0x33}, swarmFileKeySize)) || chunkIndex != 4 {
 
 				t.Fatalf("provider args = (%q, %d)", fileKey, chunkIndex)

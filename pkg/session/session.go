@@ -41,6 +41,25 @@ type Params struct {
 	// RateLimit 会话内流量限速钩子（文件传输收发方向；nil = 不限速）。
 	// upload=true 为发送方向，n 为本次字节数（同步阻塞直到配额可用）。
 	RateLimit func(upload bool, n int)
+
+	// MaxRecvFileSize 单次文件接收的大小上限（字节）。0 = 不限（保持向后兼容）。
+	//
+	// 为什么需要：接收路径此前只校验 hdr.Size >= 0，没有任何上限——对端可声明
+	// 一个 100TB 的文件把接收方磁盘写满。OnFileRequest 钩子能拦，但它是可选的，
+	// 未注册时是自动接收。
+	//
+	// 注意与消息上限（ctrlFrameMax 4MB）的区别：文件本来就是大对象，默认不限；
+	// 面向不可信环境的宿主应显式设置（例如 16GB）。
+	MaxRecvFileSize int64
+
+	// Group 建连时使用的群组密钥（swarm 群组会话）；空字串 = 设备 KEY 会话。
+	// 会话层不理解群组语义，也不会把它发给对端——仅在握手时随本端密钥一起
+	// 记录，供上层（api）在做“谁能取哪些共享块”的授权判定时使用。
+	//
+	// 为什么必须存在：此前块供应器（SwarmFileProvider）的回调里只有 fileKey，
+	// 上层无法得知呼求方属于哪个群组，导致任何能建立设备会话的节点都能
+	// 拉取本机全部群的共享块（越权）。
+	Group string
 }
 
 func (p *Params) fill() {
@@ -113,6 +132,11 @@ type Session struct {
 	closeErr  atomic.Value
 	closeOnce sync.Once
 
+	// group 建连群组（来自 Params.Group，空 = 设备 KEY 会话）。
+	// 只读：握手时确定，此后不变。用 atomic.Value 是为了不引入额外锁，
+	// 且多个协程（供块协程/用户代码）会并发读取。
+	group atomic.Value // string
+
 	// socket 出口持续失败检测（writeOut 用）：首败时间戳，10s 窗口判定
 	firstWriteErr   atomic.Int64
 	lastWriteErrLog atomic.Int64
@@ -178,6 +202,7 @@ func newSession(id uint32, initiator bool, tr endpoint.PacketTransport, remote n
 		// 每条再拷贝一次可达 ~2GB；慢消费者靠 dispatch 阻塞背压而非堆内存。
 		dispCh: make(chan func(), 64),
 	}
+	s.group.Store(p.Group)
 	if initiator {
 		s.nextCh = 2 // 发起方占用偶数文件通道
 	} else {
@@ -630,7 +655,7 @@ func (s *Session) serveSwarmChunk(payload []byte) {
 	if provider == nil {
 		return
 	}
-	data, err := provider(fileKey, chunkIndex)
+	data, err := provider(fileKey, chunkIndex, s.Group())
 	if err != nil {
 		data = nil // 不可用
 	}
@@ -719,6 +744,11 @@ func (s *Session) RequestSwarmChunkContext(ctx context.Context, fileKey string, 
 
 	select {
 	case data := <-respCh:
+		if data == nil {
+			// nil = 对端拒绝（未共享 / 无权访问 / 读取失败）。不能返回空块，
+			// 否则调用方会把零字节当成成功数据写入文件（静默损坏）。
+			return nil, ErrSwarmChunkRejected
+		}
 		return data, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -729,6 +759,10 @@ func (s *Session) RequestSwarmChunkContext(ctx context.Context, fileKey string, 
 	}
 }
 
+// ErrSwarmChunkRejected 表示对端拒绝提供该块：未共享、请求方无权限（跨群组）
+// 或读取失败。对端刻意不区分具体原因，避免被用来枚举其共享清单。
+var ErrSwarmChunkRejected = errors.New("p2p: 对端拒绝提供该块（未共享或无权访问）")
+
 // RequestSwarmChunk 向对端请求一个块（兼容旧 API，无显式取消）。
 func (s *Session) RequestSwarmChunk(fileKey string, chunkIndex int, timeout time.Duration) ([]byte, error) {
 	return s.RequestSwarmChunkContext(context.Background(), fileKey, chunkIndex, timeout)
@@ -736,6 +770,13 @@ func (s *Session) RequestSwarmChunk(fileKey string, chunkIndex int, timeout time
 
 // deliverSwarmChunkResp 按请求前缀投递 swarm 块响应（控制帧分发协程调用）。
 // 同键的多个并发等待者全部投递（等待者各自 channel 缓冲 1 + default 丢弃）。
+//
+// dataLen == 0 表示对端明确拒绝（未共享 / 无权限 / 读取失败）：投递 nil 唤醒
+// 等待者，由等待者侧转换为 ErrSwarmChunkRejected。此前 dataLen=0 被当作合法
+// 空块返回，使越权取块在客户端表现为"下载成功但内容为零字节"（静默数据损坏）。
+//
+// 用 dataLen==0 作拒绝标记是安全的：TotalChunks 对任何非空文件都不会产生零长
+// 块（最后一块至少 1 字节），而空文件本身没有可请求的块。
 func (s *Session) deliverSwarmChunkResp(resp []byte) {
 	if len(resp) < swarmChunkRespHeaderSize {
 		return
@@ -748,16 +789,24 @@ func (s *Session) deliverSwarmChunkResp(resp []byte) {
 	if len(resp) != swarmChunkRespHeaderSize+dataLen {
 		return
 	}
+	rejected := dataLen == 0
 	prefix := resp[:swarmChunkReqSize]
 	s.swarmReqMu.Lock()
 	for k, ch := range s.swarmReqWait {
-		// 键 = 前缀（原始 key）或 前缀+"\x00"+序号（同键并发者）
-		if len(k) >= swarmChunkReqSize && k[:swarmChunkReqSize] == string(prefix) {
-			delete(s.swarmReqWait, k)
+		if len(k) < swarmChunkReqSize || k[:swarmChunkReqSize] != string(prefix) {
+			continue
+		}
+		delete(s.swarmReqWait, k)
+		if rejected {
 			select {
-			case ch <- resp[swarmChunkRespHeaderSize:]:
+			case ch <- nil: // nil = 被拒绝，等待者转 ErrSwarmChunkRejected
 			default:
 			}
+			continue
+		}
+		select {
+		case ch <- resp[swarmChunkRespHeaderSize:]:
+		default:
 		}
 	}
 	s.swarmReqMu.Unlock()

@@ -109,6 +109,19 @@ func GetBitmapBit(bitmap []byte, idx int) bool {
 	return bitmap[byteIdx]&(1<<uint(idx%8)) != 0
 }
 
+// CountBitmapBits 统计位图中已置位的块数（断点续传进度用）。
+func CountBitmapBits(bitmap []byte) int {
+	n := 0
+	for _, b := range bitmap {
+		// 标准 popcount（避免依赖 math/bits 之外的额外导入）
+		for b != 0 {
+			n++
+			b &= b - 1
+		}
+	}
+	return n
+}
+
 // FormatChunkRequest 编码块请求：fileKey(32B raw) + chunkIndex(4B LE)。
 func FormatChunkRequest(fileKeyHex string, chunkIndex int) ([]byte, error) {
 	fk, err := hex.DecodeString(fileKeyHex)

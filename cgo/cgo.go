@@ -1081,6 +1081,31 @@ func p2p_group_members_impl(h C.longlong, group *C.char, page C.int, size C.int,
 	return C.int(len(data))
 }
 
+// p2p_ensure_group_impl 确认群组已在服务器登记（加入前的前置校验）。
+// 返回 0 = 已登记可加入；负数 = 错误码已写入 errBuf；正数 = 无法判定（放行）。
+//
+//export p2p_ensure_group_impl
+func p2p_ensure_group_impl(h C.longlong, group *C.char, errBuf *C.char, cap0 C.int) C.int {
+	defer func() {
+		if r := recover(); r != nil {
+			_ = setErr(fmt.Errorf("internal panic: %v", r))
+		}
+	}()
+	regMu.Lock()
+	n := nodes[int64(h)]
+	regMu.Unlock()
+	if n == nil {
+		return C.int(setErr(fmt.Errorf("invalid node handle")))
+	}
+	if err := n.node.EnsureGroup(C.GoString(group)); err != nil {
+		return C.int(setErr(err))
+	}
+	if errBuf != nil && cap0 > 0 {
+		*errBuf = 0
+	}
+	return 0
+}
+
 // p2p_set_download_workers 设置 P2P 下载默认并发拉取协程数（1~64，0 = 恢复默认 4）。
 // 多 peer 并行分块下载；作用于之后创建的下载任务（任务未单独指定 Workers 时生效）。
 //

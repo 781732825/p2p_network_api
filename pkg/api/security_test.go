@@ -28,16 +28,18 @@ func startSecureServer(t *testing.T, secret string) (udp, web string) {
 	webPort := udpPort + 2
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	b, _ := json.Marshal(map[string]any{
-		"port": udpPort, "web_port": webPort, "web_enabled": true,
+		"port": udpPort, "web_port": webPort, "web_enabled": true, "enforce_group_exist": false,
 		"sig_secure": true, "sig_replay": true, "sig_replay_min": 1440, "api_secret": secret,
 	})
 	if err := os.WriteFile(cfgPath, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ready := make(chan int, 1)
+	inst := make(chan *server.Server, 1)
 	go func() {
 		_ = server.Run(server.Config{
-			Port: udpPort, ConfigPath: cfgPath,
+			Instance: func(s *server.Server) { inst <- s },
+			Port:     udpPort, ConfigPath: cfgPath,
 			Ready: func(p int) { ready <- p },
 			Logf:  func(string, ...any) {},
 		})

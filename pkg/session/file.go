@@ -52,6 +52,10 @@ type progState struct {
 // （此前大文件哈希会同步阻塞调用方数十秒）；打开/校验类错误同样经
 // OnFileDone(失败) 回调而非返回值。
 func (s *Session) SendFile(path string) (uint16, error) {
+	// 与 SendMessage 同一道闸：群组会话（免设备 KEY）不得传文件。
+	if s.Group() != "" {
+		return 0, errGroupSessionNotForUser
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return 0, err
@@ -305,6 +309,13 @@ func (s *Session) readFile(ch uint16) {
 			s.dispatch(func() { cb(res) })
 		}
 	}
+	// 群组会话（免设备 KEY）不得传文件：文件传输是"用户级"能力，必须建立在
+	// 设备 KEY 鉴权过的会话之上（与 CtrlUser 同一道闸，见 dispatchCtrl）。
+	// 在读取之前就拒绝，避免对端把文件头之后的字节流当成有效传输。
+	if s.Group() != "" {
+		fail("文件传输仅限设备 KEY 会话（群组会话只用于 swarm 块共享）")
+		return
+	}
 	head, err := readCtrlFrame(conn)
 	if err != nil || head.Type != CtrlFileHeader {
 		fail("bad file header")
@@ -313,6 +324,17 @@ func (s *Session) readFile(ch uint16) {
 	var hdr fileHeader
 	if err := json.Unmarshal(head.Payload, &hdr); err != nil || hdr.Size < 0 {
 		fail("bad file header json")
+		return
+	}
+	// 大小上限：对端声明的 Size 是外部输入，不设上限可让接收方磁盘写满。
+	if !recvSizeAllowed(hdr.Size, s.p.MaxRecvFileSize) {
+		res := wire.NewBuf(64).U16(ch).U8(0).
+			Str(fmt.Sprintf("file too large: %d > limit %d", hdr.Size, s.p.MaxRecvFileSize)).Bytes()
+		select {
+		case s.ctrlSend <- marshalCtrl(&FrameCtrl{Type: CtrlFileResult, Payload: res}):
+		default:
+		}
+		fail(fmt.Sprintf("文件超过接收上限（%d > %d 字节）", hdr.Size, s.p.MaxRecvFileSize))
 		return
 	}
 	rf.name, rf.size = sanitizeName(hdr.Name), hdr.Size
@@ -348,9 +370,32 @@ func (s *Session) readFile(ch uint16) {
 		fail("mkdir: " + err.Error())
 		return
 	}
+
 	final := availablePath(s.p.DownloadDir, rf.name)
 	partial := final + filePartSuffix
 	metaPath := final + fileMetaSuffix
+
+	// 磁盘空间预检：对端声明的 Size 是外部输入，空间不足时应在写入前就拒绝，
+	// 而不是写到一半 ENOSPC 留下半成品。续传场景按"剩余待写量"计算，
+	// 否则已有部分会被重复计入。
+	//
+	// freeSpace 在未知平台返回错误：此时跳过预检（加固而非功能前提），
+	// 不能因平台缺实现就拒绝所有文件传输。
+	if free, ferr := freeSpace(s.p.DownloadDir); ferr == nil {
+		need := diskNeedFor(partial, rf.size)
+		const headroom = 1 << 20 // 1MB 余量给元数据与文件系统开销
+		if uint64(need)+headroom > free {
+			msg := fmt.Sprintf("磁盘空间不足：需要约 %d MB，可用 %d MB",
+				(need+int64(headroom))>>20, int64(free)>>20)
+			res := wire.NewBuf(128).U16(ch).U8(0).Str(msg).Bytes()
+			select {
+			case s.ctrlSend <- marshalCtrl(&FrameCtrl{Type: CtrlFileResult, Payload: res}):
+			default:
+			}
+			fail(msg)
+			return
+		}
+	}
 
 	// 同名并发接收互斥：两个协程按 os.Stat 各自算出同一个 partial 路径会交叉
 	// 写同一文件，双方哈希全败。partial 已被占用时后来者直接失败退出。
@@ -453,7 +498,14 @@ func (s *Session) readFile(ch uint16) {
 				return
 			}
 			if rf.done-fileChunkSize >= lastFlush+fileChunkSize {
-				_ = pf.Flush()
+				// 周期 flush 的错误不能吞：虽然 bufio.Writer 的 err 是粘滞的（下次
+				// Write 会复现），但那样错误要等下一轮才暴露、bad 消息指向错误的
+				// 位置。直接在此处报错并保留 partial（释放空间后可续传）。
+				if ferr := pf.Flush(); ferr != nil {
+					_ = pfRaw.Close()
+					fail("flush at " + fmt.Sprint(rf.done) + ": " + ferr.Error() + " (partial kept, resumable)")
+					return
+				}
 				lastFlush = rf.done
 			}
 			hash.Write(buf[:n])
@@ -461,10 +513,16 @@ func (s *Session) readFile(ch uint16) {
 			s.progress(&rf.prog, ch, rf.name, rf.done, rf.size)
 		}
 		if rerr != nil {
-			_ = pf.Flush()
+			// 保留 partial + meta，等待续传。flush 失败不改变结论（partial 仍可续传：
+			// 续传 offset 取磁盘实际大小），但记录原因便于定位磁盘问题。
+			flushErr := pf.Flush()
 			_ = pfRaw.Close()
-			// 保留 partial + meta，等待续传
-			fail("connection lost at " + fmt.Sprint(rf.done) + "/" + fmt.Sprint(rf.size) + " (partial kept, resumable)")
+			msg := "connection lost at " + fmt.Sprint(rf.done) + "/" + fmt.Sprint(rf.size) + " (partial kept, resumable)"
+			if flushErr != nil {
+				msg = "connection lost at " + fmt.Sprint(rf.done) + "/" + fmt.Sprint(rf.size) +
+					" (partial kept, resumable; flush: " + flushErr.Error() + ")"
+			}
+			fail(msg)
 			return
 		}
 	}
@@ -572,4 +630,36 @@ func readMeta(path string) (fileMeta, error) {
 func writeMeta(path string, m fileMeta) {
 	data, _ := json.Marshal(&m)
 	_ = os.WriteFile(path, data, 0o644)
+}
+
+// recvSizeAllowed 判定对端声明的文件大小是否在接收上限内。
+// limit <= 0 表示不限（Params.MaxRecvFileSize 的默认值为 0，保持向后兼容）。
+//
+// 边界语义：size == limit 允许（"上限"含端点），只有严格超过才拒绝。
+func recvSizeAllowed(size, limit int64) bool {
+	if limit <= 0 {
+		return true
+	}
+	if size < 0 {
+		return false
+	}
+	return size <= limit
+}
+
+// diskNeedFor 返回接收 size 字节还需要多少可用空间：
+// 已有断点（partial 存在且不超过目标大小）的部分不再占用新空间。
+//
+// 断点大于目标（异常/被外部改动）时返回 0 而不是负值——负值会让上层
+// 的 uint64 比较变成巨大的数，误判"空间严重不足"。
+func diskNeedFor(partial string, size int64) int64 {
+	if size <= 0 {
+		return 0
+	}
+	if fi, err := os.Stat(partial); err == nil && fi.Size() > 0 {
+		if fi.Size() >= size {
+			return 0 // 断点已覆盖（甚至超过）目标：无需额外空间
+		}
+		return size - fi.Size()
+	}
+	return size
 }

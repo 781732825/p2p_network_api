@@ -38,13 +38,15 @@ func startServer(t *testing.T) string {
 	udpPort := int(21000 + seq*4)
 	webPort := udpPort + 2
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
-	cfgData, _ := json.Marshal(map[string]any{"port": udpPort, "web_port": webPort, "web_enabled": false})
+	cfgData, _ := json.Marshal(map[string]any{"port": udpPort, "web_port": webPort, "web_enabled": false, "enforce_group_exist": false})
 	if err := os.WriteFile(cfgPath, cfgData, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ready := make(chan int, 1)
+	inst := make(chan *server.Server, 1)
 	go func() {
 		_ = server.Run(server.Config{
+			Instance:    func(s *server.Server) { inst <- s },
 			Port:        udpPort,
 			WebDisabled: true,
 			ConfigPath:  cfgPath,
@@ -56,6 +58,14 @@ func startServer(t *testing.T) string {
 	case p := <-ready:
 		srv := fmt.Sprintf("127.0.0.1:%d", p)
 		testTrackerURLs.Store(srv, fmt.Sprintf("http://127.0.0.1:%d", webPort))
+		// 必须关闭服务器：群组数据库句柄不释放时 Windows 上 TempDir 清理失败
+		t.Cleanup(func() {
+			select {
+			case s := <-inst:
+				s.Close()
+			case <-time.After(time.Second):
+			}
+		})
 		return srv
 	case <-time.After(5 * time.Second):
 		t.Fatal("server start timeout")
@@ -72,7 +82,10 @@ func newNode(t *testing.T, srv, name string) *Node {
 		Name:        name,
 		DownloadDir: filepath.Join(dir, "dl"),
 		LocalPort:   nextNodePort(),
-		Logf:        logf,
+		// 所有 HTTP 源都是 httptest（监听 127.0.0.1），必须显式放行私有地址，
+		// 否则 SSRF 策略会把测试用的兜底源全部拦下。
+		AllowPrivateHTTPFallback: true,
+		Logf:                     logf,
 	}
 	if tracker, ok := testTrackerURLs.Load(srv); ok {
 		cfg.TrackerURL = tracker.(string)

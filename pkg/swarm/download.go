@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -87,7 +86,7 @@ func probeRange(ctx context.Context, client *http.Client, rawURL string) rangeCa
 		return rangeCapability{}
 	}
 	req.Header.Set("Range", "bytes=0-0")
-	resp, err := client.Do(req)
+	resp, err := safeDo(ctx, client, req)
 	if err != nil {
 		return rangeCapability{}
 	}
@@ -352,6 +351,28 @@ func (s *peerScheduler) empty() bool {
 	return len(s.peers) == 0
 }
 
+// busy 是否有 peer 当前不可用但稍后会可用（在途 inflight 或冷却中）。
+//
+// 用途：区分"彻底没有源"与"源正忙"。前者应尽快落到 HTTP 兜底或报错；
+// 后者只应短暂等待——否则并发 worker 会把自己唯一的做种方挤掉：
+// 单 peer + 4 worker 时，1 个 worker 在传，另外 3 个立刻转 HTTP，
+// 结果是 "P2P=1 HTTP=11"，P2P 加速形同虚设。
+func (s *peerScheduler) busy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for _, p := range s.peers {
+		p.mu.Lock()
+		inflight := p.inflight
+		cooling := now.Before(p.cooldown)
+		p.mu.Unlock()
+		if inflight || cooling {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *peerScheduler) success(p *peerHandle) {
 	p.mu.Lock()
 	p.inflight = false
@@ -405,6 +426,86 @@ type SwarmDownloader struct {
 	lastRefresh    time.Time
 	peerIDsMu      sync.Mutex
 	probeMu        sync.Mutex
+	// httpGateMu/httpNextAt 是全 worker 共享的 HTTP 兜底限频：
+	// 死源 URL 一旦被并发 worker 同时打，连接数与带宽会被瞬间打满。
+	httpGateMu sync.Mutex
+	httpNextAt time.Time
+}
+
+// httpFallbackBackoff 一次 HTTP 兜底**失败**后，全 worker 共同退避的时长。
+//
+// 语义必须区分成功与失败：
+//   - 成功：不限频。HTTP 源常常是唯一可用源（清单自带 URL、或 P2P 全体失联），
+//     此时限频会把下载速度钉死在 "1 块 / 间隔"，等于功能退化。
+//   - 失败：全 worker 退避一段时间。死源被 N 个 worker 同时打会瞬间耗尽
+//     连接数与带宽，且对端只会更慢。
+//
+// 早期实现是 per-worker 的 "距上次请求 ≥5s"，两个毛病：成功也限频（唯一源场景
+// 直接卡死），且节流是 worker 级——4 个 worker 实际速率是 4×(1/5s)。
+const httpFallbackBackoff = 5 * time.Second
+
+// peerAcquireWait 等待"忙碌中的 peer"释放的轮询间隔与总时限。
+//
+// 背景：peer 是块级独占的（begin 置 inflight）。单做种方 + 4 worker 时，
+// 只有 1 个 worker 能拿到它，另外 3 个 fetch 不到数据就落 HTTP 兜底，
+// 实测 3MB/12 块只有 1 块走 P2P（P2P=1 HTTP=11）——自动更新的 P2P 加速
+// 在最常见场景（早期只有一两个做种方）直接失效。
+//
+// 正确语义：源"忙"不等于"不可用"。应当等它空出来，而不是立刻降级。
+// 总时限与单块超时同量级：真死源由 chunkStallBudget 负责判死，
+// 这里只覆盖"健康的单源被并发 worker 挤掉"这一种情况。
+const (
+	peerAcquirePoll = 5 * time.Millisecond
+	peerAcquireWait = 3 * time.Second
+)
+
+// acquire 阻塞式获取一个可用 peer：优先取拥有该块的，其次未知位图的。
+// 与 candidates+begin 的区别是它会**等待**在途/冷却中的 peer，
+// 而不是把它们跳过——跳过会让调用方的并发度变成"源数量的倒挂"。
+// 返回 nil 表示超时无源（调用方再决定 HTTP 兜底或失败）。
+func (s *peerScheduler) acquire(ctx context.Context, chunk int, wait time.Duration) *peerHandle {
+	deadline := time.Now().Add(wait)
+	for {
+		for _, p := range s.candidates(chunk) {
+			if s.begin(p) {
+				return p
+			}
+		}
+		if s.empty() || time.Now().After(deadline) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(peerAcquirePoll):
+		}
+	}
+}
+
+// httpFallbackAllowed 全 worker 共享的失败退避判定。
+// 处于退避期返回 false；否则返回 true（成功路径不占位、不限频）。
+func (d *SwarmDownloader) httpFallbackAllowed() bool {
+	d.httpGateMu.Lock()
+	defer d.httpGateMu.Unlock()
+	return !time.Now().Before(d.httpNextAt)
+}
+
+// httpFallbackFailed 记录一次兜底失败，进入全局退避。
+func (d *SwarmDownloader) httpFallbackFailed() {
+	d.httpGateMu.Lock()
+	defer d.httpGateMu.Unlock()
+	next := time.Now().Add(httpFallbackBackoff)
+	// 只延长不缩短：并发失败时避免后到者把退避时间改小
+	if next.After(d.httpNextAt) {
+		d.httpNextAt = next
+	}
+}
+
+// httpFallbackSucceeded 成功即清除退避（源是健康的，不应受惩罚）。
+func (d *SwarmDownloader) httpFallbackSucceeded() {
+	d.httpGateMu.Lock()
+	defer d.httpGateMu.Unlock()
+	d.httpNextAt = time.Time{}
 }
 
 // rangeUsable 懒探测 HTTP 源是否支持 Range。不支持 Range 的源对分块请求
@@ -468,7 +569,6 @@ func (d *SwarmDownloader) Run() error {
 	if len(hashes) > 0 && len(hashes) != total {
 		return fmt.Errorf("manifest chunk count mismatch: got %d want %d", len(hashes), total)
 	}
-	bitmap := make([]byte, (total+7)/8)
 
 	var handles []*peerHandle
 	peerIDs := make(map[uint32]bool)
@@ -494,11 +594,26 @@ func (d *SwarmDownloader) Run() error {
 	scheduler := newPeerScheduler(handles)
 	defer scheduler.closeAll()
 
-	file, err := os.OpenFile(d.cfg.OutputPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return fmt.Errorf("open output: %w", err)
+	// 断点续传：写入 <output>.p2ppart，完成后校验并改名为正式文件。
+	// 此前直接 O_TRUNC 写正式名：下载一半失败会留下"看起来完整、内容残缺"
+	// 的文件，且每次重试都从 0 开始。
+	if !acquirePart(d.cfg.OutputPath) {
+		return errPartBusy
 	}
-	defer func() { _ = file.Close() }()
+	defer releasePart(d.cfg.OutputPath)
+
+	meta := partMeta{
+		FileKey:   fk,
+		Size:      size,
+		ChunkSize: cs,
+		Total:     total,
+		SHA256:    d.cfg.SHA256,
+	}
+	file, bitmap, resumed, err := preparePartFile(d.cfg.OutputPath, meta)
+	if err != nil {
+		return err
+	}
+	_, metaPath := partPaths(d.cfg.OutputPath)
 
 	start := time.Now()
 
@@ -527,6 +642,38 @@ func (d *SwarmDownloader) Run() error {
 			firstErr = err
 			close(abort)
 		})
+	}
+
+	// 失败/取消时保留 .p2ppart 并落盘位图，使下次 Run 从断点续传。
+	// 成功改名为正式文件后 partDone 置真，defer 不再写 meta。
+	partDone := false
+	defer func() {
+		_ = file.Close()
+		if partDone {
+			return
+		}
+		mu.Lock()
+		snapBM := append([]byte(nil), bitmap...)
+		mu.Unlock()
+		meta.Bitmap = snapBM
+		savePartMeta(metaPath, meta)
+	}()
+
+	// 续传：先把已有进度上报一次，让调用方立刻看到非零起点
+	if resumed {
+		if done := CountBitmapBits(bitmap); done > 0 {
+			pre := DownloadProgress{
+				FileKey: fk, TotalBytes: size,
+				DoneBytes: int64(done) * cs, ChunkDone: done, ChunkTotal: total,
+				Resumed: true,
+			}
+			if pre.DoneBytes > size {
+				pre.DoneBytes = size
+			}
+			if d.cfg.OnProgress != nil {
+				d.cfg.OnProgress(pre)
+			}
+		}
 	}
 
 	queue := make(chan int)
@@ -580,17 +727,16 @@ func (d *SwarmDownloader) Run() error {
 				fromP2P := false
 				var lastPeerErr error
 				var lastHTTPErr error
-				var lastHTTPAt time.Time
 				zeroSourceRounds := 0
 				// 单块无进展预算：此前 600 次重试 × 15s 请求超时（或空转等源
 				// 50 分钟）才能判死，死源场景整体下载停滞小时级。
 				budget := time.Now().Add(chunkStallBudget)
 				for attempt := 0; attempt < 600 && data == nil; attempt++ {
-					candidates := scheduler.candidates(i)
-					for _, h := range candidates {
-						if !scheduler.begin(h) {
-							continue
-						}
+					var p2pPeers []*peerHandle
+					if h := scheduler.acquire(ctx, i, peerAcquireWait); h != nil {
+						p2pPeers = []*peerHandle{h}
+					}
+					for _, h := range p2pPeers {
 						var ferr error
 						data, ferr = requestChunkContext(ctx, h.fetcher, fk, i, 15*time.Second)
 						if ferr == nil && len(data) > 0 && int64(len(data)) == chunkSz {
@@ -622,17 +768,22 @@ func (d *SwarmDownloader) Run() error {
 								h.id, evictAfterFailures, lastPeerErr)
 						}
 					}
-					if data == nil && d.cfg.URL != "" && d.rangeUsable(ctx) && time.Since(lastHTTPAt) >= 5*time.Second {
+					if data == nil && d.cfg.URL != "" && d.rangeUsable(ctx) && d.httpFallbackAllowed() {
 						// HTTP 兜底（限频 5s 防打爆死源 URL）：P2P 未果的块由
 						// 下载方自己从 HTTP 源补齐。兜底失败不再立即判死整体——
 						// 清单 URL 可能过期而新 P2P 源还可能接入，与 P2P 共用
 						// 无进展预算继续尝试。
-						lastHTTPAt = time.Now()
+						//
+						// 限频状态在 SwarmDownloader 上（全 worker 共享）：
+						// 此前是 per-worker 局部变量，4 个 worker 就是每 5s
+						// 打 4 次，16 个就是 16 次——限频意图完全失效。
 						hdata, herr := fetchRange(ctx, d.cfg.URL, offset, chunkSz, size)
 						if herr != nil {
 							lastHTTPErr = herr
+							d.httpFallbackFailed() // 死源：全 worker 一起退避
 						} else {
 							data = hdata
+							d.httpFallbackSucceeded()
 						}
 					}
 					if data == nil {
@@ -708,7 +859,25 @@ func (d *SwarmDownloader) Run() error {
 				if announce {
 					bmSnap = append([]byte(nil), bitmap...)
 				}
+				// 周期性落盘断点位图：只在 defer（Run 返回）时写的话，
+				// 进程被 kill -9 / 断电时全部进度丢失，续传退化为从 0 开始。
+				// 每 partMetaSaveEvery 块写一次（默认 8 块 ≈ 2MB，代价可忽略）。
+				persist := doneCount%partMetaSaveEvery == 0
+				var metaBM []byte
+				if persist {
+					metaBM = append([]byte(nil), bitmap...)
+				}
 				mu.Unlock()
+				if persist {
+					// 顺序至关重要：必须先 Sync 数据再写 meta。
+					// 反过来（先写 meta 后落数据）在崩溃时会出现"meta 声称块已完成、
+					// 但磁盘上还是空洞"的情况——续传会跳过这些块，最终整包哈希失败，
+					// 之前的下载全白做。Sync 失败只是本次落盘延后，不中止下载
+					// （真正的写错误会在下一次 WriteAt 暴露）。
+					_ = file.Sync()
+					meta.Bitmap = metaBM
+					savePartMeta(metaPath, meta)
+				}
 
 				if d.cfg.OnProgress != nil {
 					d.cfg.OnProgress(snap)
@@ -722,25 +891,17 @@ func (d *SwarmDownloader) Run() error {
 	}
 	wg.Wait()
 	if firstErr != nil {
+		// 保留 .p2ppart：defer 会落盘已成功块，下次 Run 从断点续传。
 		return firstErr
 	}
 
-	if d.cfg.SHA256 != "" {
-		// 最终校验必须可感知失败：打开/读取出错时静默跳过会把未验证内容登记做种
-		f, err := os.Open(d.cfg.OutputPath)
-		if err != nil {
-			return fmt.Errorf("final sha256 verify: open: %w", err)
-		}
-		h := sha256.New()
-		if _, err := io.Copy(h, f); err != nil {
-			_ = f.Close()
-			return fmt.Errorf("final sha256 verify: read: %w", err)
-		}
-		_ = f.Close()
-		if hex.EncodeToString(h.Sum(nil)) != d.cfg.SHA256 {
-			return fmt.Errorf("sha256 mismatch")
-		}
+	// 全部块就绪：校验并改名为正式文件。
+	// finishPart 内部负责 Sync + SHA-256 校验 + Rename；校验失败会丢弃残片
+	// （内容已坏，保留只会让下次续传的"已完成块"全是错的）。
+	if err := finishPart(d.cfg.OutputPath, file, d.cfg.SHA256); err != nil {
+		return err
 	}
+	partDone = true // 已改名为正式文件，defer 不再写 meta
 
 	if d.cfg.Tracker != nil {
 		mu.Lock()
@@ -772,7 +933,9 @@ func fetchRange(ctx context.Context, rawURL string, offset, size, total int64) (
 		return nil, err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, end))
-	resp, err := httpChunkClient.Do(req)
+	// safeDo 而非直接 Do：rawURL 可能来自 manifest.URL（其他节点申报的
+	// 任意字符串），不校验就等于把下载方变成 SSRF 代理。
+	resp, err := safeDo(ctx, httpChunkClient, req)
 	if err != nil {
 		return nil, err
 	}
@@ -802,7 +965,7 @@ func (d *SwarmDownloader) getFileSize(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := safeDo(ctx, httpClient, req)
 	if err != nil {
 		return 0, fmt.Errorf("http head: %w", err)
 	}

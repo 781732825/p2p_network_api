@@ -24,7 +24,7 @@ func TestSwarmCreditUpdatesDeviceUpload(t *testing.T) {
 	webPort := udpPort + 2
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	cfg := map[string]any{
-		"port": udpPort, "web_port": webPort, "web_enabled": true,
+		"port": udpPort, "web_port": webPort, "web_enabled": true, "enforce_group_exist": false,
 		"upload_reset": "none", "upload_reset_days": 0, "credit_same_ip": true,
 	}
 	cfgBytes, _ := json.Marshal(cfg)
@@ -32,14 +32,23 @@ func TestSwarmCreditUpdatesDeviceUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready := make(chan int, 1)
+	inst := make(chan *server.Server, 1)
 	go func() {
-		_ = server.Run(server.Config{Port: udpPort, ConfigPath: cfgPath, Ready: func(p int) { ready <- p }, Logf: func(string, ...any) {}})
+		_ = server.Run(server.Config{
+			Instance: func(s *server.Server) { inst <- s }, Port: udpPort, ConfigPath: cfgPath, Ready: func(p int) { ready <- p }, Logf: func(string, ...any) {}})
 	}()
 	select {
 	case <-ready:
 	case <-time.After(5 * time.Second):
 		t.Fatal("server start timeout")
 	}
+	t.Cleanup(func() {
+		select {
+		case s := <-inst:
+			s.Close() // 释放 SQLite 等资源，否则 Windows 上 TempDir 无法清理
+		case <-time.After(time.Second):
+		}
+	})
 
 	data := make([]byte, 600*1024)
 	if _, err := rand.Read(data); err != nil {

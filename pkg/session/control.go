@@ -94,7 +94,16 @@ type streamReader interface {
 // ---------- 消息 API ----------
 
 // SendMessage 发送用户消息（传输级可靠：对端协议栈收到即回调 OnMessageSent）。
+// errGroupSessionNotForUser 群组会话上执行用户级操作（消息/文件）被拒绝。
+// 群组会话是免设备 KEY 的，只用于 swarm 块共享；用它承载用户消息等于绕过
+// 设备 KEY 鉴权（见 dispatchCtrl 的收端校验，这里是发端早失败）。
+var errGroupSessionNotForUser = errors.New(
+	"p2p: 群组会话只用于 swarm 块共享，发消息/传文件请用设备 KEY 建连")
+
 func (s *Session) SendMessage(data []byte) error {
+	if s.Group() != "" {
+		return errGroupSessionNotForUser
+	}
 	if len(data) > ctrlFrameMax-ctrlHdrSz {
 		return errors.New("p2p: message too large (max 4MB), use SendFile")
 	}
@@ -118,6 +127,9 @@ func (s *Session) SendMessage(data []byte) error {
 
 // SendMessageWithAck 发送并等待对端应用级回执（对端 OnMessage 返回后自动回执）。
 func (s *Session) SendMessageWithAck(data []byte, timeout time.Duration) error {
+	if s.Group() != "" {
+		return errGroupSessionNotForUser
+	}
 	if len(data) > ctrlFrameMax-ctrlHdrSz {
 		return errors.New("p2p: message too large (max 4MB), use SendFile")
 	}
@@ -175,6 +187,16 @@ func (s *Session) controlLoop() {
 func (s *Session) dispatchCtrl(f *FrameCtrl) {
 	switch f.Type {
 	case CtrlUser:
+		// 群组会话（Group != ""）是"免设备 KEY"的群组内连接，它的存在意义
+		// 只有一条：swarm 文件块共享。若允许它承载用户消息，就等于用群组密钥
+		// 绕过了设备 KEY 这层鉴权——而设备 KEY 正是用户标识身份、决定"允许谁
+		// 找我说话"的唯一凭据。
+		//
+		// 因此群组会话只接受 CtrlSwarm* 帧，其余一律丢弃（不回错误：对端可能
+		// 是错误实现，回错会形成放大器；静默丢弃让越权尝试无法确认成功）。
+		if s.Group() != "" {
+			return
+		}
 		// readCtrlFrame 每帧新分配 Payload，所有权可直接移交回调，
 		// 不必再整体拷贝一次（单条上限 4MB 的无谓放大）
 		msg := f.Payload

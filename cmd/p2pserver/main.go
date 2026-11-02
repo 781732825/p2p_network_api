@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"p2p/pkg/buildinfo"
 	"p2p/pkg/server"
 )
 
@@ -17,7 +18,14 @@ func main() {
 	config := flag.String("config", "config.json", "配置文件（不存在则自动创建默认配置）")
 	port := flag.Int("port", 0, "主 UDP 端口（0 = 使用 config.json；副端口 = port+1 用于 NAT 检测）")
 	ip2 := flag.String("ip2", "", "可选：第二公网 IPv4（启用后可区分全锥/地址受限锥）")
+	showVer := flag.Bool("version", false, "打印构建与协议版本后退出")
 	flag.Parse()
+
+	if *showVer {
+		fmt.Println(buildinfo.String())
+		fmt.Printf("protocol: %d\n", buildinfo.ProtocolVersion)
+		return
+	}
 
 	logf := func(f string, a ...any) {
 		fmt.Fprintf(os.Stderr, "[服务器] "+f+"\n", a...)

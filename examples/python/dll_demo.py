@@ -215,20 +215,30 @@ def main():
             elif line == "diag":
                 print(read_json(dll.p2p_diagnose, node))
             elif line.startswith("share "):
-                # 签名 p2p_share_file(node, url, groupKey, path)：path 在第 4 槽，
-                # url 可空（纯本地做种）。此前把 path 传进 url 槽导致必然失败。
-                path = line[6:].strip()
-                h = dll.p2p_share_file(node, b"", b"", path.encode())
-                print("已申报共享: %s（句柄 %d）" % (path, h) if h >= 0
-                      else "共享失败: " + last_error(dll))
+                # 签名 p2p_share_file(node, url, groupKey, path)：path 在第 4 槽。
+                # 群组密钥**必填**：swarm 会话用它派生握手密钥，空群组的共享
+                # 永远无法被其他节点拉取（会返回 -1）。
+                # 用法: share <路径> [群组]
+                arg = line[6:].strip().split()
+                path = arg[0] if arg else ""
+                group = arg[1] if len(arg) >= 2 else "demo-group"
+                if not path:
+                    print("用法: share <文件路径> [群组]（群组默认 demo-group）")
+                else:
+                    h = dll.p2p_share_file(node, b"", group.encode(), path.encode())
+                    print("已申报共享: %s（群组 %s，句柄 %d）" % (path, group, h) if h >= 0
+                          else "共享失败: " + last_error(dll))
             elif line.startswith("download "):
                 parts = line[9:].split()
                 if len(parts) >= 2:
-                    h = dll.p2p_download_file_sha(node, parts[0].encode(), b"", parts[1].encode(), b"")
+                    # 群组留空 = 纯 HTTP 下载（无 P2P 加速）。要与做种方 P2P 互通，
+                    # 三个参数都需匹配：URL、群组、SHA256。
+                    group = parts[2].encode() if len(parts) >= 3 else b""
+                    h = dll.p2p_download_file_sha(node, parts[0].encode(), group, parts[1].encode(), b"")
                     print("下载已开始（句柄 %d），进度见事件流" % h if h >= 0
                           else "下载启动失败: " + last_error(dll))
                 else:
-                    print("用法: download <URL> <保存路径>")
+                    print("用法: download <URL> <保存路径> [群组]")
             elif line.startswith("limit "):
                 try:
                     bps = int(line[6:].strip())

@@ -80,7 +80,24 @@ type Config struct {
 	ReconnectBackoff  time.Duration // 首次退避，逐次翻倍，默认 2s
 
 	PunchTimeout time.Duration // 打洞总时限，默认 15s
-	Logf         func(string, ...any)
+
+	// MaxRecvFileSize 单次文件接收的大小上限（字节），0 = 不限（默认）。
+	//
+	// 面向不可信环境的宿主应显式设置：接收路径默认自动接收，对端声明的
+	// 文件大小是外部输入，不设上限可被用来把接收方磁盘写满。
+	// 接收前还会做磁盘可用空间预检（按断点扣除已下载部分）。
+	MaxRecvFileSize int64
+
+	// AllowPrivateHTTPFallback 允许 swarm 的 HTTP 兜底访问私有/环回地址（默认 false）。
+	//
+	// 背景：下载任务未提供 URL 时，会采用 tracker 清单里**其他节点申报**的
+	// manifest.URL 作为兜底源。那是完全外部的输入，默认必须禁止它指向内网，
+	// 否则下载方会被当作 SSRF 代理（打自己的管理口、内网服务、云元数据）。
+	//
+	// 内网部署（HTTP 源在 10.x/192.168.x）且信任该网络时打开它。
+	AllowPrivateHTTPFallback bool
+
+	Logf func(string, ...any)
 }
 
 // PunchError 打洞失败（附完整诊断报告，含 TCP 回退结果）。
@@ -175,6 +192,14 @@ func StartNode(cfg Config) (*Node, error) {
 	}
 	if cfg.MTU <= 0 {
 		cfg.MTU = 1200
+	}
+	// HTTP 兜底的目标地址策略是**进程级**的：它约束所有下载任务，
+	// 而 swarm 包无法看到 Node 配置。这里在节点创建时同步一次，
+	// 保证 Config 是唯一事实来源（多节点场景下以最后创建者为准，
+	// 这是可接受的：同一进程内的安全策略不应互相冲突）。
+	swarm.SetAllowPrivateHTTP(cfg.AllowPrivateHTTPFallback)
+	if cfg.AllowPrivateHTTPFallback {
+		cfg.Logf("警告: 已允许 swarm HTTP 兜底访问私有/环回地址（manifest.URL 不再受 SSRF 策略保护）")
 	}
 	n := &Node{cfg: cfg, hub: session.NewHSHub(), punchers: make(map[*natdisco.Puncher]bool), punchReqs: make(map[string]struct{}), tcpPunchEps: make(map[*endpoint.StreamEndpoint]struct{}), sessSet: make(map[*session.Session]struct{}), swarmFiles: make(map[string]*swarmShare), swarmBad: make(map[uint32]swarmBadEntry), dlTasks: make(map[*swarm.DownloadTask]struct{}), closed: make(chan struct{}), logf: cfg.Logf}
 	n.watchPeerGen = make(map[uint32]uint64)
@@ -473,6 +498,11 @@ func (n *Node) BroadcastMessage(data []byte) (int, error) {
 	n.sessMu.Lock()
 	sessions := make([]*session.Session, 0, len(n.sessSet))
 	for s := range n.sessSet {
+		// 群组会话（免设备 KEY 的 swarm 通道）不参与群发：广播是用户级能力，
+		// 只能发给用设备 KEY 建连的对端（会话层也会拒收，这里是提前过滤）。
+		if s.Group() != "" {
+			continue
+		}
 		sessions = append(sessions, s)
 	}
 	n.sessMu.Unlock()
@@ -604,11 +634,29 @@ func getDefaultAPISecret() string {
 // trackerURL 返回 swarm tracker HTTP 地址（p2pserver Web 端口）。
 // 约定：Web 端口 = 服务器地址的 host + config.json 中 web_port（默认 9100）。
 // 调用方可通过 Config.TrackerURL 覆盖。
+// TrackerBase 返回管理/tracker 的 HTTP 基地址（无尾斜杠）。
+//
+// 对外导出：CLI 等集成方需要直接调用管理端点（群组登录、文件列表），
+// 自行拼 URL 会重复这里的 host:port 推导逻辑。
+func (n *Node) TrackerBase() string { return n.trackerURL() }
+
+// SetTrackerURL 运行期覆盖 tracker 地址。
+//
+// 存在的理由：服务器 web_port 不一定等于默认的 9100，而注册响应里没有
+// 该字段（协议 v1）。CLI 若无法指定，就只能靠约定猜端口——猜错时
+// 群组管理命令会连到一个不存在的地址。
+func (n *Node) SetTrackerURL(u string) {
+	if u = strings.TrimRight(strings.TrimSpace(u), "/"); u != "" {
+		n.cfg.TrackerURL = u
+	}
+}
+
 func (n *Node) trackerURL() string {
 	if n.cfg.TrackerURL != "" {
 		return n.cfg.TrackerURL
 	}
-	// 默认：host + 9100（web_port）
+	// 默认：host + 9100（web_port）。**这是约定，不是协议保证**：
+	// 部署方改了 web_port 就必须通过 Config.TrackerURL 显式指定。
 	host := n.cfg.Server
 	for i, c := range host {
 		if c == ':' {
@@ -629,11 +677,20 @@ func (n *Node) ExportIdentity() []byte {
 }
 
 func (n *Node) sessParams() session.Params {
+	return n.sessParamsForGroup("")
+}
+
+// sessParamsForGroup 构造会话参数，并记录建连所用群组（空 = 设备 KEY 会话）。
+// group 只在本端使用：随会话保存，供块供应器做"调用方是否有权取该共享"的判定；
+// 它不会出现在任何线上报文中（群组名不上网，避免泄漏群组标识）。
+func (n *Node) sessParamsForGroup(group string) session.Params {
 	return session.Params{
-		MTU:         n.cfg.MTU,
-		DownloadDir: n.cfg.DownloadDir,
-		LatencyMode: n.cfg.LatencyMode,
-		Logf:        n.logf,
+		MTU:             n.cfg.MTU,
+		DownloadDir:     n.cfg.DownloadDir,
+		LatencyMode:     n.cfg.LatencyMode,
+		Logf:            n.logf,
+		Group:           group,
+		MaxRecvFileSize: n.cfg.MaxRecvFileSize,
 		// 会话文件传输（SendFile/接收）统一走节点限速器：
 		// swarm 块服务/下载另有自己的 WaitUpload/WaitDownload，本钩子只覆盖此前无限速的文件传输路径
 		RateLimit: func(upload bool, bytes int) {
@@ -863,7 +920,7 @@ func (n *Node) trackSession(sess *session.Session) {
 	n.sessCount.Add(1) // 此前从未写入，SessionCount() 恒为 0
 	// swarm 块服务：所有会话统一接线到本机供应注册表（n.swarmFiles）。
 	// 此前只有"主动连接 peer"一侧接线，且供应注册表无人写入——P2P 拉块从未真正工作。
-	sess.SetSwarmProvider(n.serveSwarmChunk)
+	sess.SetSwarmProvider(n.serveSwarmChunkAuth)
 	sess.OnClosed(func(err error) {
 		n.sessMu.Lock()
 		delete(n.sessSet, sess)
@@ -904,12 +961,48 @@ func (n *Node) announcePresence(key string) {
 
 // serveSwarmChunk 按本机供应注册表读取一个块（swarm 做种）。
 // 上传限速与上传量公告在此统一生效（主动连接与入站两条 provider 路径共用）。
-func (n *Node) serveSwarmChunk(fileKey string, chunkIndex int) ([]byte, error) {
+// serveSwarmChunkAuth 是 swarm 块供应器的授权入口：先判定调用方是否有权
+// 拉取该共享，再转 serveSwarmChunk 读块。
+//
+// 授权规则（群组隔离）：
+//   - 共享登记了群组 G（SwarmShare.Group != ""）→ 调用方会话必须也是用 G 建连的；
+//   - 共享未登记群组（Group == ""）→ 允许任意会话（等价于公开共享）。
+//
+// 这条规则此前完全缺失：SetSwarmProvider 的无条件接线 + provider 回调里只有
+// fileKey，导致任何能用设备 KEY 建立普通会话的节点，只要知道 fileKey（= 整包
+// SHA-256，可从 tracker 枚举），就能拉走本机所有群组的共享内容——群组密钥
+// 只防住了"能不能连上"，没防住"连上后能取什么"。
+//
+// 错误信息刻意不区分"文件不存在"与"无权访问"：否则可用来探测本机共享了
+// 哪些 fileKey（枚举探测）。
+func (n *Node) serveSwarmChunkAuth(fileKey string, chunkIndex int, group string) ([]byte, error) {
+	n.swarmMu.Lock()
+	sh := n.swarmFiles[fileKey]
+	n.swarmMu.Unlock()
+	if sh == nil {
+		return nil, errSwarmChunkDenied
+	}
+	// 群组隔离：共享属于某个群组时，只接受同群组会话的请求。
+	if sh.Group != "" && sh.Group != group {
+		n.logf("swarm 拒绝越权取块: fileKey=%s 共享群组=%q 请求方群组=%q",
+			fileKey[:min(16, len(fileKey))], sh.Group, group)
+		return nil, errSwarmChunkDenied
+	}
+	return n.readSwarmChunk(fileKey, chunkIndex)
+}
+
+// errSwarmChunkDenied 统一的拒绝错误：不区分"未共享"与"无权访问"，
+// 避免被用来枚举本机共享了哪些 fileKey。
+var errSwarmChunkDenied = errors.New("file not shared")
+
+// readSwarmChunk 读取一个块并通过限速/上传公告。调用方必须已通过
+// serveSwarmChunkAuth 的授权判定（此函数不再重复校验）。
+func (n *Node) readSwarmChunk(fileKey string, chunkIndex int) ([]byte, error) {
 	n.swarmMu.Lock()
 	sh := n.swarmFiles[fileKey]
 	n.swarmMu.Unlock()
 	if sh == nil || sh.Path == "" {
-		return nil, fmt.Errorf("file not shared: %s", fileKey[:min(16, len(fileKey))])
+		return nil, errSwarmChunkDenied
 	}
 	f, err := os.Open(sh.Path)
 	if err != nil {
@@ -932,24 +1025,28 @@ func (n *Node) serveSwarmChunk(fileKey string, chunkIndex int) ([]byte, error) {
 	// 上传限速
 	n.getLimits().WaitUpload(rn)
 
-	// 上传量公告（节流：每累计 256KB 公告一次；群组取登记值）
-	if tc := swarm.NewTrackerClient(n.trackerURL(), sh.Group); tc != nil {
-		n.swarmMu.Lock()
-		sh.UploadedPending += uint64(rn)
-		announceIt := sh.UploadedPending >= uint64(chunkSize)
-		pending := sh.UploadedPending
-		if announceIt {
-			sh.UploadedPending = 0
-		}
-		totalUp := sh.TotalUploaded + pending
-		if announceIt {
-			sh.TotalUploaded = totalUp
-		}
-		n.swarmMu.Unlock()
-		if announceIt {
-			bm := fullBitmap(len(sh.Manifest.ChunkHashes))
-			go func() { _ = tc.AnnounceEx(fileKey, n.id.Load(), bm, totalUp, 0, 0, 0) }()
-		}
+	// 上传量公告（节流：每累计一个块大小公告一次；群组取登记值）。
+	// tracker 客户端来自共享对象复用：每次新建 *http.Client 会让高频供块
+	// 路径（每块一次公告）彻底失去连接复用。
+	n.swarmMu.Lock()
+	sh.UploadedPending += uint64(rn)
+	announceIt := sh.UploadedPending >= uint64(chunkSize)
+	pending := sh.UploadedPending
+	if announceIt {
+		sh.UploadedPending = 0
+	}
+	totalUp := sh.TotalUploaded + pending
+	if announceIt {
+		sh.TotalUploaded = totalUp
+	}
+	var tc *swarm.TrackerClient
+	if announceIt {
+		tc = n.shareTracker(sh)
+	}
+	n.swarmMu.Unlock()
+	if announceIt && tc != nil {
+		bm := fullBitmap(len(sh.Manifest.ChunkHashes))
+		go func() { _ = tc.AnnounceEx(fileKey, n.id.Load(), bm, totalUp, 0, 0, 0) }()
 	}
 	return data, nil
 }
@@ -1119,10 +1216,18 @@ func (n *Node) handlePunchReqWithNonce(ctrlID uint32, ctrlPublic *net.UDPAddr, c
 				var s *session.Session
 				var err error
 				for _, k := range authKeys {
+					// 群组隔离的关键点：swarm 连接下命中的群组密钥**就是**群组名，
+					// 必须随会话记录下来；否则供块时无法判断调用方属于哪个群组。
+					// 设备 KEY 连接（isSwarm=false）群组为空，只能取公开共享。
+					group := ""
+					if isSwarm {
+						group = k
+					}
+					p := n.sessParamsForGroup(group)
 					if len(challenge) > 0 {
-						s, err = session.RespondWithChallenge(n.hub, tr, ev.Body, ev.Addr, k, challenge, n.sessParams())
+						s, err = session.RespondWithChallenge(n.hub, tr, ev.Body, ev.Addr, k, challenge, p)
 					} else {
-						s, err = session.Respond(n.hub, tr, ev.Body, ev.Addr, k, n.sessParams())
+						s, err = session.Respond(n.hub, tr, ev.Body, ev.Addr, k, p)
 					}
 					if err == nil {
 						break

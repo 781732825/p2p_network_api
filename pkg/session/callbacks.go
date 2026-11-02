@@ -87,11 +87,24 @@ func (s *Session) OnClosed(fn func(err error)) {
 }
 
 // SwarmFileProvider swarm 块供应接口。
-type SwarmFileProvider func(fileKey string, chunkIndex int) ([]byte, error)
+//
+// group 是**本会话**建连时使用的群组密钥（空 = 设备 KEY 会话）。供应方必须用它
+// 做授权判定：只有群组匹配的共享才能回块。早期版本回调里没有这个参数，上层
+// 无法得知呼求方归属，导致任何设备会话都能拉走本机全部群的共享内容。
+type SwarmFileProvider func(fileKey string, chunkIndex int, group string) ([]byte, error)
 
 // SetSwarmProvider 注册 swarm 块供应器（本端作为 seeder 时被调用）。
 func (s *Session) SetSwarmProvider(fn SwarmFileProvider) {
 	s.setCallback(func() { s.swarmProvider = fn })
+}
+
+// Group 返回本会话建连时使用的群组密钥（空字符串 = 设备 KEY 会话）。
+// 会话握手完成后不再变化，可在任意协程并发调用。
+func (s *Session) Group() string {
+	if v, ok := s.group.Load().(string); ok {
+		return v
+	}
+	return ""
 }
 
 func (s *Session) getSwarmProvider() SwarmFileProvider {

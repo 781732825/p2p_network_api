@@ -22,15 +22,17 @@ func TestGroupPresenceImmediate(t *testing.T) {
 	webPort := udpPort + 2
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	b, _ := json.Marshal(map[string]any{
-		"port": udpPort, "web_port": webPort, "web_enabled": true,
+		"port": udpPort, "web_port": webPort, "web_enabled": true, "enforce_group_exist": false,
 		"swarm_group_keys": []string{"grpxyz"},
 	})
 	if err := os.WriteFile(cfgPath, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ready := make(chan int, 1)
+	inst := make(chan *server.Server, 1)
 	go func() {
 		_ = server.Run(server.Config{
+			Instance:   func(s *server.Server) { inst <- s },
 			Port:       udpPort,
 			ConfigPath: cfgPath,
 			Ready:      func(p int) { ready <- p },
@@ -42,6 +44,13 @@ func TestGroupPresenceImmediate(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("server start timeout")
 	}
+	t.Cleanup(func() {
+		select {
+		case s := <-inst:
+			s.Close() // 释放 SQLite 等资源，否则 Windows 上 TempDir 无法清理
+		case <-time.After(time.Second):
+		}
+	})
 
 	n, err := StartNode(Config{
 		Server:      fmt.Sprintf("127.0.0.1:%d", udpPort),
@@ -125,16 +134,18 @@ func TestGroupMembersAPI(t *testing.T) {
 	webPort := udpPort + 2
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	b, _ := json.Marshal(map[string]any{
-		"port": udpPort, "web_port": webPort, "web_enabled": true,
+		"port": udpPort, "web_port": webPort, "web_enabled": true, "enforce_group_exist": false,
 		"swarm_group_keys": []string{"grpxyz"},
 	})
 	if err := os.WriteFile(cfgPath, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ready := make(chan int, 1)
+	inst := make(chan *server.Server, 1)
 	go func() {
 		_ = server.Run(server.Config{
-			Port: udpPort, ConfigPath: cfgPath,
+			Instance: func(s *server.Server) { inst <- s },
+			Port:     udpPort, ConfigPath: cfgPath,
 			Ready: func(p int) { ready <- p },
 			Logf:  func(string, ...any) {},
 		})
@@ -144,6 +155,13 @@ func TestGroupMembersAPI(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("server start timeout")
 	}
+	t.Cleanup(func() {
+		select {
+		case s := <-inst:
+			s.Close() // 释放 SQLite 等资源，否则 Windows 上 TempDir 无法清理
+		case <-time.After(time.Second):
+		}
+	})
 
 	n, err := StartNode(Config{
 		Server:      fmt.Sprintf("127.0.0.1:%d", udpPort),
@@ -201,15 +219,17 @@ func TestGroupPresenceOpenMode(t *testing.T) {
 	webPort := udpPort + 2
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	b, _ := json.Marshal(map[string]any{
-		"port": udpPort, "web_port": webPort, "web_enabled": true, // 无 swarm_group_keys = 开放模式
+		"port": udpPort, "web_port": webPort, "web_enabled": true, "enforce_group_exist": false, // 无 swarm_group_keys = 开放模式
 	})
 	if err := os.WriteFile(cfgPath, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ready := make(chan int, 1)
+	inst := make(chan *server.Server, 1)
 	go func() {
 		_ = server.Run(server.Config{
-			Port: udpPort, ConfigPath: cfgPath,
+			Instance: func(s *server.Server) { inst <- s },
+			Port:     udpPort, ConfigPath: cfgPath,
 			Ready: func(p int) { ready <- p },
 			Logf:  func(string, ...any) {},
 		})
@@ -219,6 +239,13 @@ func TestGroupPresenceOpenMode(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("server start timeout")
 	}
+	t.Cleanup(func() {
+		select {
+		case s := <-inst:
+			s.Close() // 释放 SQLite 等资源，否则 Windows 上 TempDir 无法清理
+		case <-time.After(time.Second):
+		}
+	})
 
 	n, err := StartNode(Config{
 		Server:      fmt.Sprintf("127.0.0.1:%d", udpPort),

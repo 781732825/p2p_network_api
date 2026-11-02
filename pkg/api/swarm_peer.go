@@ -73,7 +73,7 @@ func (n *Node) ConnectSwarm(peerID uint32, groupKey string) (*session.Session, e
 		n.logf("UDP 打洞失败（对端 %d）: %s", peerID, rep.String())
 	}
 	if addr != nil {
-		sess, err := session.InitiateWithChallenge(n.hub, n.ep, addr, groupKey, challenge, n.sessParams())
+		sess, err := session.InitiateWithChallenge(n.hub, n.ep, addr, groupKey, challenge, n.sessParamsForGroup(groupKey))
 		if err != nil {
 			return nil, err
 		}
@@ -101,7 +101,7 @@ func (n *Node) ConnectSwarm(peerID uint32, groupKey string) (*session.Session, e
 	sep.SetHSHandler(func(typ byte, body []byte, addr net.Addr) {
 		n.hub.DispatchT(sep, typ, body, addr)
 	})
-	sess, err := session.InitiateWithChallenge(n.hub, sep, conn.RemoteAddr(), groupKey, challenge, n.sessParams())
+	sess, err := session.InitiateWithChallenge(n.hub, sep, conn.RemoteAddr(), groupKey, challenge, n.sessParamsForGroup(groupKey))
 	if err != nil {
 		_ = sep.Close()
 		return nil, err
@@ -219,8 +219,8 @@ func (m *swarmPeerManager) EnsureSession(peerID uint32) (*session.Session, error
 	m.mu.Unlock()
 
 	// 注册块供应器
-	sess.SetSwarmProvider(func(fileKey string, chunkIndex int) ([]byte, error) {
-		return m.node.serveSwarmChunk(fileKey, chunkIndex)
+	sess.SetSwarmProvider(func(fileKey string, chunkIndex int, group string) ([]byte, error) {
+		return m.node.serveSwarmChunkAuth(fileKey, chunkIndex, group)
 	})
 
 	// 会话关闭时清理映射（仅当映射仍指向本会话，防止迟到的关闭事件误删新会话）

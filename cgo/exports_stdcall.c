@@ -85,6 +85,10 @@ P2PEX int p2p_set_swarm_keys(long long h, char *keysJSON) {
 	return p2p_set_swarm_keys_impl(h, keysJSON);
 }
 
+P2PEX int p2p_ensure_group(long long h, char *groupKey, char *errBuf, int cap0) {
+	return p2p_ensure_group_impl(h, groupKey, errBuf, cap0);
+}
+
 P2PEX int p2p_group_members(long long h, char *group, int page, int size, char *buf, int cap0) {
 	return p2p_group_members_impl(h, group, page, size, buf, cap0);
 }
