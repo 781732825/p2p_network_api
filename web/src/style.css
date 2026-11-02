@@ -1,0 +1,34 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html { -webkit-text-size-adjust: 100%; }
+  body { @apply bg-slate-50 text-slate-800 antialiased dark:bg-slate-950 dark:text-slate-200; }
+}
+
+@layer components {
+  /* 卡片：移动端减少内边距，桌面端舒展 */
+  .card { @apply rounded-xl border border-slate-200 bg-white shadow-sm
+          dark:border-slate-800 dark:bg-slate-900; }
+  .card-pad { @apply p-3 sm:p-4; }
+  .btn { @apply inline-flex items-center justify-center gap-1.5 rounded-lg
+         px-3 py-1.5 text-sm font-medium transition
+         disabled:cursor-not-allowed disabled:opacity-50; }
+  .btn-primary { @apply btn bg-brand-600 text-white hover:bg-brand-700; }
+  .btn-ghost { @apply btn border border-slate-300 text-slate-700
+               hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800; }
+  .btn-danger { @apply btn border border-red-300 text-red-600
+                hover:bg-red-50 dark:border-red-800 dark:text-red-400 dark:hover:bg-red-950; }
+  .input { @apply w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm
+           outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20
+           dark:border-slate-700 dark:bg-slate-900; }
+  .label { @apply mb-1 block text-xs font-medium text-slate-500 dark:text-slate-400; }
+  .badge { @apply inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium; }
+  .dot { @apply inline-block h-2 w-2 rounded-full; }
+  /* 表格在窄屏改成卡片列表（见 MobileList 组件），这里只保证横向可滚 */
+  .tbl { @apply w-full text-sm; }
+  .tbl th { @apply whitespace-nowrap px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-slate-500; }
+  .tbl td { @apply px-3 py-2; }
+  .tbl tbody tr { @apply border-t border-slate-100 dark:border-slate-800; }
+}

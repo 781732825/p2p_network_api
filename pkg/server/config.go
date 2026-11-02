@@ -35,6 +35,22 @@ type FileConfig struct {
 	APISecret            string   `json:"api_secret"`             // 信令 HMAC 密钥（留空时开启安全开关自动生成；客户端自动获取，无需手工配置）
 	MemoryCleanupEnabled bool     `json:"memory_cleanup_enabled"` // 定时清理内存开关
 	MemoryCleanupHours   int      `json:"memory_cleanup_hours"`   // 自动清理间隔（小时，1~720，默认 24）
+	GroupDB              string   `json:"group_db"`               // 群组数据库路径（SQLite，留空 = config.json 同目录 groups.db）
+	EnforceGroupExist    bool     `json:"enforce_group_exist"`    // 加入群组前校验群组是否存在（关闭 = 兼容旧行为：任意群组名可用）
+	TLSCert              string   `json:"tls_cert"`               // TLS 证书路径（与 tls_key 同时非空才启用 HTTPS）
+	TLSKey               string   `json:"tls_key"`                // TLS 私钥路径
+	// 群组创建密钥：非空时 /api/group/create 要求请求携带匹配的 create_key。
+	// 留空 = 任何人可创建群组（存在"抢注你想用的群组名"的风险）。
+	GroupCreateKey string `json:"group_create_key"`
+
+	// swarm 容量上限（0 = 用默认值）。开放模式下可无鉴权登记，必须设上限防内存耗尽；
+	// 但合理的规模随部署而变（几台机器的内网 vs 上千节点的公网），所以做成可配。
+	SwarmMaxFiles  int `json:"swarm_max_files"`  // 可登记的文件清单总数（默认 5000）
+	SwarmMaxChunks int `json:"swarm_max_chunks"` // 单个清单的块数上限（默认 100000）
+	// EnforceGroupExistExplicit 记录 config.json 里是否**显式**写过
+	// enforce_group_exist。用于区分"用户选定的 true"与"默认值 true"：
+	// 准入安全网只在后者降级，绝不覆盖用户的明确选择。
+	EnforceGroupExistExplicit bool `json:"-"`
 }
 
 // defaultConfig 默认配置。
@@ -52,12 +68,20 @@ func defaultConfig() *FileConfig {
 		MetricsInterval:      1,
 		MetricsMax:           1440,
 		SwarmGroupKeys:       nil,
+		SwarmMaxFiles:        defaultMaxSwarmEntries,
+		SwarmMaxChunks:       defaultMaxManifestHashes,
 		MinAPIVer:            1,
 		MinVerMsg:            "版本号过低，请升级到最新版本。",
 		UploadResetDays:      1,
 		SigReplayMin:         1440,
 		MemoryCleanupEnabled: false,
 		MemoryCleanupHours:   24,
+		GroupDB:              "",
+		// 默认开启：群组必须先经"创建"才存在，否则任何人可凭任意字符串
+		// 加入不存在的群组，管理台的群组视图也就失去意义。
+		EnforceGroupExist: true,
+		TLSCert:           "",
+		TLSKey:            "",
 	}
 }
 
@@ -110,6 +134,20 @@ func (fc *FileConfig) normalize() {
 	}
 	if fc.MaxDevices < 0 {
 		fc.MaxDevices = 0
+	}
+	// swarm 容量：0/负数 → 默认值（不能留 0，否则一个文件都登记不了）；
+	// 正数封顶防误配把内存吃光（清单块哈希按条目常驻）。
+	if fc.SwarmMaxFiles <= 0 {
+		fc.SwarmMaxFiles = defaultMaxSwarmEntries
+	}
+	if fc.SwarmMaxFiles > 100000 {
+		fc.SwarmMaxFiles = 100000
+	}
+	if fc.SwarmMaxChunks <= 0 {
+		fc.SwarmMaxChunks = defaultMaxManifestHashes
+	}
+	if fc.SwarmMaxChunks > 1000000 {
+		fc.SwarmMaxChunks = 1000000
 	}
 }
 
@@ -169,6 +207,12 @@ func LoadConfigFile(path string) (*FileConfig, bool, error) {
 		fc, created = defaultConfig(), true
 	} else {
 		fc = defaultConfig()
+		// 先探测哪些字段被显式配置：默认值填充后无法区分"未设置"与"设为默认值"。
+		var probe map[string]json.RawMessage
+		if err := json.Unmarshal(data, &probe); err != nil {
+			return nil, false, fmt.Errorf("parse %s: %w", path, err)
+		}
+		_, fc.EnforceGroupExistExplicit = probe["enforce_group_exist"]
 		if err := json.Unmarshal(data, fc); err != nil {
 			return nil, false, fmt.Errorf("parse %s: %w", path, err)
 		}

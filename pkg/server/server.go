@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"p2p/pkg/groupstore"
 	"p2p/pkg/secure"
 	"p2p/pkg/signaling"
 	"p2p/pkg/wire"
@@ -168,6 +170,8 @@ type Server struct {
 	tcpLn         net.Listener // TCP 观测端口（重启/关闭需一并释放）
 	closeOnce     sync.Once    // Close 幂等（双重启/关闭并发不得双重 close）
 	loginGuard    *loginGuard
+	captcha       *captchaStore // 公开创建群组端点的人机校验（惰性初始化）
+	captchaMu     sync.Mutex
 	metrics       *metricsLog
 	swarmRegistry *swarmRegistry
 	connTotal     atomic.Uint64
@@ -176,10 +180,33 @@ type Server struct {
 	lifetime      *lifetimeStats
 	restart       atomic.Bool
 
+	// 后台协程计数：Close 时要等在途处理退出，而不是“关完就返回”。
+	// 只登记**常驻循环**（gc/metrics/cleanup/tcpObserve/serveAux/WS hub），
+	// 不登记每包一次性的 handler：那些是短命的，等它们反而拖长关闭时间。
+	bgWG    sync.WaitGroup
+	closing atomic.Bool // 阻止关闭开始后再启动新循环（避免 Add/Wait 竞争）
+
 	// 缓存的内存统计（由 sample() 更新，避免每次 API 请求触发 runtime.GC）
 	memMu     sync.Mutex
 	cachedMem cachedMemStats
 	saveMu    sync.Mutex // 配置保存互斥：写盘+生效段串行化，防并发保存交错
+
+	// 群组管理存储（SQLite）：群组实体 + 群组管理员凭据/会话。
+	// 为 nil 表示不可用（数据库打不开），此时群组管理端点返回 503，
+	// 但信令/tracker 必须照常工作。
+	groupStoreMu sync.RWMutex
+	groupDB      *groupstore.Store
+
+	// 管理会话（系统管理员 + 群组管理员）。带作用域，持久化到同一 SQLite。
+	sessMu    sync.RWMutex
+	sessInit  bool
+	sessions_ *sessionStore
+
+	// WebSocket 实时通道（惰性初始化）。票据一次性、用后即焚。
+	wsMu           sync.Mutex
+	wsTicketStore  *wsTicketStore
+	wsAdminHubInst *wsHub
+	wsGroupHubInst *wsHub
 }
 
 type cachedMemStats struct {
@@ -253,7 +280,7 @@ func Run(cfg Config) error {
 			loginGuard:  newLoginGuard(),
 
 			metrics:       newMetricsLog(fc.MetricsMax),
-			swarmRegistry: newSwarmRegistry(),
+			swarmRegistry: newSwarmRegistryWithCaps(fc.SwarmMaxFiles, fc.SwarmMaxChunks),
 			startedAt:     lifetime.startedAt,
 			runID:         lifetime.runID,
 
@@ -271,18 +298,74 @@ func Run(cfg Config) error {
 		}
 
 		restart, err := s.serve(fc)
+		s.closeGroupStore()
 		if err != nil {
 			return err
 		}
 		if !restart {
 			return nil
 		}
-		// 重启后旧管理 token 一并失效：新实例是新 runID/新事件流，
+		// 重启后旧管理会话一并失效：新实例是新 runID/新事件流，
 		// 保留旧登录态会与管理台重启语义冲突（跨实例的幽灵会话）
-		tokensMu.Lock()
-		tokens = make(map[string]time.Time)
-		tokensMu.Unlock()
+		if ss := s.sessionsIfReady(); ss != nil {
+			_ = ss.RevokeAll()
+		}
 		s.logf("正在按新配置重启 ...")
+	}
+}
+
+// openGroupStore 惰性打开群组数据库（首次使用群组功能时才创建文件）。
+//
+// 为什么惰性而不是启动即打开：
+//   - 不使用群组功能的部署不该凭空多出一个数据库文件与文件句柄；
+//   - 服务器未正常 Close 时（如测试里 Run 在 goroutine 中），句柄会一直
+//     占着文件，Windows 下导致目录无法清理。
+//
+// 路径优先级：配置 group_db > config.json 同目录 groups.db。
+// 打开失败只告警不阻断：群组管理不可用是可接受的降级，信令必须照常工作。
+func (s *Server) openGroupStore() *groupstore.Store {
+	s.groupStoreMu.Lock()
+	defer s.groupStoreMu.Unlock()
+	if s.groupDB != nil {
+		return s.groupDB
+	}
+	fc := s.conf()
+	path := strings.TrimSpace(fc.GroupDB)
+	if path == "" {
+		dir := filepath.Dir(s.cfg.ConfigPath)
+		if dir == "" || dir == "." {
+			path = "groups.db"
+		} else {
+			path = filepath.Join(dir, "groups.db")
+		}
+	}
+	st, err := groupstore.Open(path)
+	if err != nil {
+		s.logf("警告：群组数据库 %s 打开失败（降级为内存模式，群组管理数据不持久）: %v", path, err)
+	}
+	if st != nil && st.Memory() {
+		s.logf("警告：群组存储运行在内存模式（%s），服务器重启后群组与管理员凭据全部丢失", path)
+	}
+	s.groupDB = st
+	return st
+}
+
+// closeGroupStore 关闭群组数据库句柄。
+//
+// **只关句柄，不删文件**：库文件是长期运营数据（群组、双密码哈希、管理会话），
+// 删掉它等于把全部群组与登录态清空。早期版本兼做"删除文件以便测试清理
+// t.TempDir()"，结果是任何一次正常停止（SIGTERM、管理台重启、Run 返回）
+// 都会永久丢失群组——把测试清理需求写进生产路径是不可接受的取舍。
+//
+// 测试侧要清理临时目录，自己 `os.RemoveAll(t.TempDir())`；t.TempDir 本身
+// 就在 t.Cleanup 里删除，只需保证本函数在 Cleanup 里先跑（已按此顺序注册）。
+func (s *Server) closeGroupStore() {
+	s.groupStoreMu.Lock()
+	st := s.groupDB
+	s.groupDB = nil
+	s.groupStoreMu.Unlock()
+	if st != nil {
+		_ = st.Close()
 	}
 }
 
@@ -319,6 +402,17 @@ func (s *Server) serve(fc *FileConfig) (restart bool, err error) {
 	}
 	port := main.LocalAddr().(*net.UDPAddr).Port
 	s.logf("信令服务器监听 UDP :%d（双栈 IPv4+IPv6，副端口 :%d 用于 NAT 检测）", port, port+1)
+
+	// 存量群组迁移与准入安全网：必须在 Ready 之前完成，
+	// 否则客户端可能在迁移写库前就来敲门。
+	if n := s.migrateLegacyGroups(); n > 0 {
+		s.addEvent(Event{
+			Kind: "manage", Text: fmt.Sprintf("迁移 %d 个存量群组（来自 swarm_group_keys）", n),
+			Status: "completed", Result: "groups_migrated", ActorAddr: "server",
+		})
+	}
+	s.checkAdmissionSafety()
+
 	s.addEvent(Event{
 		Kind: "system", Text: fmt.Sprintf("服务器启动，端口 %d", port),
 		Status: "ready", Result: "started", ActorAddr: "server",
@@ -346,10 +440,10 @@ func (s *Server) serve(fc *FileConfig) (restart bool, err error) {
 			s.logf("警告：第二IP %s 不是合法 IPv4", fc.IP2)
 		}
 	}
-	go s.gcLoop()
+	s.goBG(s.gcLoop)
 	// Lifetime sampling is independent of the legacy metrics endpoint.
-	go s.metricsLoop()
-	go s.cleanupLoop()
+	s.goBG(s.metricsLoop)
+	s.goBG(s.cleanupLoop)
 
 	// Web 管理台
 	if fc.WebEnabled && !s.cfg.WebDisabled {
@@ -369,17 +463,17 @@ func (s *Server) serve(fc *FileConfig) (restart bool, err error) {
 	if fc.TCPObserve {
 		if tcpLn, err := net.Listen("tcp", fmt.Sprintf(":%d", port)); err == nil {
 			s.tcpLn = tcpLn
-			go s.tcpObserveLoop(tcpLn)
+			s.goBG(func() { s.tcpObserveLoop(tcpLn) })
 		} else {
 			s.logf("警告：TCP 观测端口 :%d 绑定失败（%v）", port, err)
 		}
 	}
 
 	if s.alt != nil {
-		go s.serveAuxUDP(s.alt)
+		s.goBG(func() { s.serveAuxUDP(s.alt) })
 	}
 	if s.altIP != nil {
-		go s.serveAuxUDP(s.altIP)
+		s.goBG(func() { s.serveAuxUDP(s.altIP) })
 	}
 
 	buf := make([]byte, 65535)
@@ -470,6 +564,20 @@ func (s *Server) replayOK(ts int64, nonce []byte) (ok, stale bool) {
 
 // maxReplaySeen 防重放 nonce 表硬上限（超限拒收，防内存耗尽）。
 const maxReplaySeen = 65536
+
+// 连接挑战 / 授权表的硬上限（超限拒发新挑战，fail-closed）。
+//
+// 为什么需要：两者都有 3 分钟 TTL 与 30 秒 GC，看似"自然回收"，但 TTL 是**时间**上限
+// 而非**容量**上限——多源 IP 泛洪（每 IP 120/min）可在清理周期内堆出任意多条，
+// 每条约 200B，十万条就是 20MB，且 GC 前堆得越多、单次 GC 越久（持 s.mu）。
+// 与 replaySeen / uploadStats / rateLimiter 保持同一策略：有界 + 满则拒绝。
+//
+// 取值依据：正常同时在建的连接是"活跃设备数"量级（max_devices 默认 1000），
+// 65536 给了 60 倍余量，同时把最坏内存钉在 ~13MB。
+const (
+	maxChallenges   = 65536
+	maxConnectAuths = 65536
+)
 
 // metricsLoop 按配置的采样间隔采集在线/注册/连接指标与 P2P 统计样本。
 // 间隔与开关动态生效（无需重启）：关闭指标采样或采样间隔修改即时生效。
@@ -621,8 +729,14 @@ func readFull(c net.Conn, buf []byte) error {
 }
 
 // cleanup 内部清理（重启前调用）。
+//
+// 所有字段都做 nil 检查：本方法在“只构造了部分字段的实例”上也会被调用
+// （测试的最小 Server、以及 serve 在绑定端口前失败就 Close 的路径）。
+// 之前 s.main 直接解引用，后者会 panic 在关闭路径上——最不该崩的地方。
 func (s *Server) cleanup() {
-	_ = s.main.Close()
+	if s.main != nil {
+		_ = s.main.Close()
+	}
 	if s.alt != nil {
 		_ = s.alt.Close()
 	}
@@ -645,11 +759,59 @@ func (s *Server) cleanup() {
 }
 
 // Close 停止服务器（关闭全部监听与管理台）。
+// goBG 启动一个需要被 Close 等待的常驻循环。
+//
+// 已经进入关闭流程时直接不启动：否则 WaitGroup 可能在 Wait 已返回后
+// 收到 Add，产生"关闭完成但协程还在跑"的漏网。
+func (s *Server) goBG(fn func()) {
+	if s.closing.Load() {
+		return
+	}
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		fn()
+	}()
+}
+
 func (s *Server) Close() {
 	s.closeOnce.Do(func() {
+		s.closing.Store(true)
 		close(s.closed)
+		// 先断开 WS（它们阻塞在 ReadMessage 上，不主动关会被遗留到进程退出）
+		s.closeWSHubs()
+		// 物理关停所有监听：UDP/TCP 的读循环靠这句退出（它们阻塞在
+		// ReadFromUDP/Accept 上，仅靠 closed 通道叫不醒）。
 		s.cleanup()
+		// 等常驻循环真正退出，而不是"关完就返回"。
+		//
+		// 为什么需要：Close 返回后调用方可能立刻释放端口/删临时目录/退出进程。
+		// 不等的话，gcLoop 可能还在往已关闭的 groupDB 写（关库后查询报
+		// ErrClosed），或者 tcpObserveLoop 还在 Accept 已关闭的 listener 上。
+		// 超时兜底：某个循环若卡在慢 I/O 上，不能把整个关闭流程无限拖住。
+		s.waitBackground(closeWaitTimeout)
+		s.closeGroupStore()
 	})
+}
+
+// closeWaitTimeout 等后台循环退出的上限。
+//
+// 取 3s：远小于任何合理的进程退出预算（systemd 默认 90s、容器的 10s），
+// 又足够让一次在途的 SQLite 写入落盘。超时只是兜底，正常路径是立即返回。
+const closeWaitTimeout = 3 * time.Second
+
+// waitBackground 等后台循环退出，最多等 d。
+func (s *Server) waitBackground(d time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		s.bgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
+		s.logf("警告：关闭超时（%s），仍有后台循环未退出", d)
+	}
 }
 
 // ---------- 存取 ----------
@@ -1202,6 +1364,14 @@ func (s *Server) onConnectChal(sf *wire.SignFrame, addr *net.UDPAddr, from *net.
 	if reporter := s.lookupByAddrLocked(addr); reporter != nil {
 		reporterID = reporter.rec.ID
 	}
+	// 容量上限：先判满再插入（顺序不可颠倒——先插入后判限会让清理永不可达）。
+	// 满时返回明确错误而不是静默丢弃，否则客户端只会看到"连接超时"。
+	if len(s.chalsByKey) >= maxChallenges {
+		s.mu.Unlock()
+		s.respond(from, sf, wire.SigConnectChalRsp,
+			wire.NewBuf(8).U8(0).Raw(make([]byte, 32)).Str("server busy: too many pending challenges").Bytes(), addr)
+		return
+	}
 	ch := &challenge{reporterID: reporterID, targetID: targetID, expire: time.Now().Add(chalTTL)}
 
 	s.chalsByKey[string(nonce)] = ch
@@ -1337,7 +1507,14 @@ func (s *Server) onConnectReq(sf *wire.SignFrame, addr *net.UDPAddr, from *net.U
 	if reporterID == 0 {
 		reporterID = ctrlID
 	}
+	// 容量上限（与 chalsByKey 同一策略）：满时拒绝授权，不插入。
+	// 这条路径每次 CONNECT_REQ 都会写一条，且 3 分钟内不回收——不限容即内存放大器。
 	s.connectAuthMu.Lock()
+	if _, exists := s.connectAuth[string(challenge)]; !exists && len(s.connectAuth) >= maxConnectAuths {
+		s.connectAuthMu.Unlock()
+		s.respond(from, sf, wire.SigConnectRsp, errPayload("server busy: too many pending authorizations"), addr)
+		return
+	}
 	s.connectAuth[string(challenge)] = &connectAuth{
 		reporterID: reporterID, targetID: targetID, targetAddr: devAddr.String(),
 		group: func() string {
@@ -1664,6 +1841,9 @@ func (s *Server) gcLoop() {
 			if s.swarmRegistry != nil {
 				s.swarmRegistry.sweepCreditSeen(now)
 			}
+			// WS 推送复用 gcLoop 的 30s 节拍：管理台是人工观察场景，
+			// 30s 足够；高频推送对电池与流量都不友好。
+			s.broadcastSnapshots()
 		case <-s.closed:
 			return
 		}

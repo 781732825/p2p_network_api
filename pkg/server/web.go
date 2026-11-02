@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -20,14 +21,22 @@ import (
 	"p2p/pkg/wire"
 )
 
-//go:embed web/index.html
-//go:embed web/assets
+// 前端产物由 web/ 下的 Vite 工程构建而来，构建结果提交进仓库。
+//
+// 为什么要提交产物：`go build` 必须能在没有 Node 的环境完成（CI 矩阵、
+// 交叉编译、离线打包）。产物与源码的一致性由 CI 检查（scripts/build-ui.sh
+// 后 `git diff --exit-code`），因此不会悄悄失同步。
+//
+//go:embed web/dist
 var webFS embed.FS
 
 // mountWebRoutes 注册管理台全部路由（鉴权包装集中可见，供 startWeb 与
 // 鉴权覆盖测试共用——新增端点时此处与测试清单同步）。
 func (s *Server) mountWebRoutes(mux *http.ServeMux) {
+	// 健康检查（无鉴权，供 LB / k8s probe / 外部监控；不泄漏业务数据）
+	mux.HandleFunc("/healthz", s.healthzHandler)
 	mux.HandleFunc("/api/login", s.publicLimit(s.apiLogin))
+	mux.HandleFunc("/api/logout", s.auth(postOnly(s.apiLogout)))
 	mux.HandleFunc("/api/overview", s.auth(s.apiOverview))
 	mux.HandleFunc("/api/devices", s.auth(s.apiDevices))
 	mux.HandleFunc("/api/device/delete", s.auth(postOnly(s.apiDeviceDelete)))
@@ -46,43 +55,91 @@ func (s *Server) mountWebRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/config/save", s.auth(postOnly(s.apiConfigSave)))
 	mux.HandleFunc("/api/cleanup", s.auth(s.apiCleanup))
 	mux.HandleFunc("/api/restart", s.auth(postOnly(s.apiRestart)))
+	// 群组管理员端点（独立凭据体系：X-Group-Token，与超级管理员互不越权）
+	s.mountGroupAdminRoutes(mux)
+	// 系统管理员群组管理（全群组视角，作用域 system）
+	s.mountAdminGroupRoutes(mux)
+	// WebSocket 实时通道（轮询仍是主路径，WS 仅为加速）
+	s.mountWSEndpoints(mux)
+}
+
+// mountUI 挂载前端静态资源与 SPA 回退。
+//
+// 抽成独立函数是为了可测：SPA 深链接回退是"刷新页面会不会 404"的唯一保障，
+// 内联在 startWeb 里只能靠起真实端口才测得到。
+//
+// 路由优先级由 http.ServeMux 保证：更长的精确模式优先于 "/"，
+// 因此 /api/* 与 /healthz 不会被回退逻辑吞掉。
+func mountUI(mux *http.ServeMux) {
+	distSub, _ := fs.Sub(webFS, "web/dist")
+	assetsSub, _ := fs.Sub(webFS, "web/dist/assets")
+	mux.Handle("/assets/", http.StripPrefix("/assets/", http.FileServer(http.FS(assetsSub))))
+	fileServer := http.FileServer(http.FS(distSub))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		// API 与健康检查不参与 SPA 回退（它们由别的模式处理；
+		// 走到这里说明路径未注册，应当 404 而不是返回 index.html）
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		// 存在的静态文件直出（favicon、assets 之外的杂项），否则回退到 index.html
+		if p := strings.TrimPrefix(r.URL.Path, "/"); p != "" {
+			if f, err := distSub.Open(p); err == nil {
+				_ = f.Close()
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+		}
+		data, err := webFS.ReadFile("web/dist/index.html")
+		if err != nil {
+			http.Error(w, "前端未构建：请运行 scripts/build-ui.sh", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// index.html 不缓存：它引用带哈希的资源名，缓存旧版会导致
+		// 前端与后端 API 不匹配（改了后端却还在跑老前端）。
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(data)
+	})
 }
 
 // startWeb 启动管理台 HTTP 服务。
 func (s *Server) startWeb() error {
 	mux := http.NewServeMux()
-	assetsSub, _ := fs.Sub(webFS, "web/assets")
-	mux.Handle("/assets/", http.StripPrefix("/assets/", http.FileServer(http.FS(assetsSub))))
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		data, _ := webFS.ReadFile("web/index.html")
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(data)
-	})
+	mountUI(mux)
 	s.mountWebRoutes(mux)
+
+	// TLS 在创建 server 前校验：配置有误时不应该已经占住端口
+	tlsCfg, err := loadTLSConfig(s.conf().TLSCert, s.conf().TLSKey)
+	if err != nil {
+		return err
+	}
 
 	// 超时加固：登录/群组查询等公开端点可被慢速连接（slowloris）长期占用
 	s.webSrv = &http.Server{
-		Addr:              fmt.Sprintf(":%d", s.conf().WebPort),
-		Handler:           mux,
+		TLSConfig: tlsCfg,
+		Addr:      fmt.Sprintf(":%d", s.conf().WebPort),
+		// 请求级耗时观测（慢请求与 5xx 才记录，不改变响应行为）
+		Handler:           s.instrument(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	if s.webSrv.TLSConfig == nil {
+		if s.conf().AdminPassword == HashPassword("admin123") {
+			s.logf("Web 管理台: http://0.0.0.0:%d  （默认密码 admin123，请尽快在管理台修改）", s.conf().WebPort)
+		} else {
+			s.logf("Web 管理台: http://0.0.0.0:%d  （使用 config.json 中配置的管理密码）", s.conf().WebPort)
+		}
+	} else {
+		s.logf("Web 管理台: https://0.0.0.0:%d  （TLS 已启用）", s.conf().WebPort)
+	}
 	ln, err := net.Listen("tcp", s.webSrv.Addr)
 	if err != nil {
 		return err
 	}
-	if s.conf().AdminPassword == HashPassword("admin123") {
-		s.logf("Web 管理台: http://0.0.0.0:%d  （默认密码 admin123，请尽快在管理台修改）", s.conf().WebPort)
-	} else {
-		s.logf("Web 管理台: http://0.0.0.0:%d  （使用 config.json 中配置的管理密码）", s.conf().WebPort)
-	}
-	go func() { _ = s.webSrv.Serve(ln) }()
+	go func() { _ = serveHTTP(s.webSrv, ln, s.webSrv.TLSConfig) }()
 	return nil
 }
 
@@ -92,11 +149,24 @@ func (s *Server) startWeb() error {
 // cleanup 互斥，且"重启早于赋值"的泄漏窗口随同步化一并消除。
 func (s *Server) startTrackerOnly() error {
 	mux := http.NewServeMux()
+	// 健康检查在高频 tracker 端口上同样可用（关闭管理台时更需要外部探活）
+	mux.HandleFunc("/healthz", s.healthzHandler)
 	mux.HandleFunc("/api/security", s.publicLimit(s.apiSecurity)) // 公开端点：客户端自动适配信令安全（无管理台时也要可用）
+	// 存在性查询同样需要在 tracker-only 模式下可用：客户端加入群组前
+	// 只依赖 tracker 端口，拿不到答案就只能靠服务端 403 兜底。
+	mux.HandleFunc("/api/group/exists", s.publicLimit(s.apiGroupExists))
 	s.mountSwarmEndpoints(mux)
+	// tracker 同样支持 TLS：客户端下载时用的 trackerURL 是自己配的，
+	// 若只有管理台加密而 tracker 明文，块来源信息仍会裸奔。
+	tlsCfg, err := loadTLSConfig(s.conf().TLSCert, s.conf().TLSKey)
+	if err != nil {
+		return err
+	}
 	srv := &http.Server{
-		Addr:              fmt.Sprintf(":%d", s.conf().WebPort),
-		Handler:           mux,
+		TLSConfig: tlsCfg,
+		Addr:      fmt.Sprintf(":%d", s.conf().WebPort),
+		// tracker 端点同样需要耗时观测（高频轮询 + O(清单) 计算）
+		Handler:           s.instrument(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -109,9 +179,9 @@ func (s *Server) startTrackerOnly() error {
 	s.trackerMu.Lock()
 	s.trackerSrv = srv // 记录引用：重启/关闭时释放
 	s.trackerMu.Unlock()
-	s.logf("swarm tracker: http://0.0.0.0:%d（tracker-only 模式）", s.conf().WebPort)
+	s.logf("swarm tracker: %s://0.0.0.0:%d（tracker-only 模式）", scheme(tlsCfg), s.conf().WebPort)
 	go func() {
-		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		if err := serveHTTP(srv, ln, tlsCfg); err != nil && err != http.ErrServerClosed {
 			s.logf("警告：tracker 启动失败: %v", err)
 		}
 	}()
@@ -141,35 +211,6 @@ func workdir() string {
 	return wd
 }
 
-var (
-	tokensMu sync.Mutex
-	tokens   = map[string]time.Time{}
-)
-
-func newToken() string {
-	t := fmt.Sprintf("%x", time.Now().UnixNano()) + randHex(16)
-	tokensMu.Lock()
-	tokens[t] = time.Now().Add(24 * time.Hour)
-	// 顺手清理过期 token（此前 map 只进不出，长期运行缓慢泄漏）
-	if len(tokens) > 512 {
-		now := time.Now()
-		for k, exp := range tokens {
-			if exp.Before(now) && k != t {
-				delete(tokens, k)
-			}
-		}
-	}
-	tokensMu.Unlock()
-	return t
-}
-
-func tokenValid(t string) bool {
-	tokensMu.Lock()
-	defer tokensMu.Unlock()
-	exp, ok := tokens[t]
-	return ok && time.Now().Before(exp)
-}
-
 func randHex(n int) string {
 	// 每 hex 字符须消耗 4 位随机：此前 v&0xf 只取低 4 位（n 字节 → n 字符，
 	// 实际熵 4n 而非 8n）。hex.EncodeToString 用满全部随机位。
@@ -185,7 +226,7 @@ func (s *Server) publicLimit(next http.HandlerFunc) http.HandlerFunc {
 		if err != nil {
 			host = r.RemoteAddr
 		}
-		if host != "" && !s.webRL.allow("http|"+host, 60, time.Minute) {
+		if host != "" && s.webRL != nil && !s.webRL.allow("http|"+host, 60, time.Minute) {
 			http.Error(w, `{"error":"too many requests"}`, http.StatusTooManyRequests)
 			return
 		}
@@ -193,9 +234,65 @@ func (s *Server) publicLimit(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// trackerLimit swarm tracker 端点按 IP 限流。
+//
+// 与管理面 publicLimit 分表（独立键前缀 tracker|），理由与 webRL/rl 分离一致：
+// 单面泛洪不应跨面拒绝服务。
+//
+// 阈值按端点区分：
+//   - 读端点（peers/manifest）：高频合理（每个下载任务都会查），300/min
+//   - 写端点（register/announce/presence/credit）：做种方按块节流上报，
+//     60/min 足够；此前完全无限流，可被脚本刷爆内存与 CPU
+//
+// tracker 在开放模式（未配置群组白名单）下无任何鉴权，限流是唯一的第一道防线。
+func (s *Server) trackerLimit(write bool, next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		limit := 300
+		kind := "read"
+		if write {
+			limit, kind = 60, "write"
+		}
+		// webRL 在极简构造的测试 Server 上可能为 nil：此时跳过限流而不是 panic
+		// （限流是加固，不能成为可用性前提）。
+		if host != "" && s.webRL != nil && !s.webRL.allow("tracker|"+kind+"|"+host, limit, time.Minute) {
+			http.Error(w, `{"error":"too many requests"}`, http.StatusTooManyRequests)
+			return
+		}
+		s.swarmAuth(next)(w, r)
+	}
+}
+
+// apiLogout 吊销当前系统管理员会话。
+//
+// 前端"退出"必须调用它：只清 localStorage 会让 token 在服务端继续有效
+// 直到 24h 过期，共享电脑上退出后历史记录里的 token 仍可操作。
+// 与 /api/group/logout 对称。
+func (s *Server) apiLogout(w http.ResponseWriter, r *http.Request) {
+	token := sessionTokenFrom(r)
+	if token != "" {
+		_ = s.sessions().Revoke(token)
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+// sessionTokenFrom 从请求中取出会话 token（三个入口顺序与 sessionOK 一致）。
+func sessionTokenFrom(r *http.Request) string {
+	if v := r.Header.Get("X-Auth-Token"); v != "" {
+		return v
+	}
+	if v := r.Header.Get("X-Group-Token"); v != "" {
+		return v
+	}
+	return r.URL.Query().Get("token")
+}
+
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !tokenValid(r.Header.Get("X-Auth-Token")) {
+		if !s.sessionOK(r, ScopeSystem) {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
@@ -326,7 +423,19 @@ func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.loginGuard.success(ip)
-	writeJSON(w, map[string]string{"token": newToken()})
+	sess, err := s.sessions().Issue(ScopeSystem, ip, SystemSessionTTL)
+	if err != nil {
+		http.Error(w, `{"error":"会话签发失败"}`, http.StatusInternalServerError)
+		return
+	}
+	s.addEvent(Event{
+		Kind: "manage", Text: "系统管理员登录", Status: "completed",
+		Result: "admin_login", ActorAddr: ip,
+	})
+	writeJSON(w, map[string]any{
+		"token": sess.Token, "scope": sess.Scope,
+		"expires_at": sess.ExpiresAt.Unix(),
+	})
 }
 
 func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
@@ -397,8 +506,11 @@ type deviceView struct {
 	Key      string   `json:"key"`
 	Groups   []string `json:"groups"`
 	Uploaded uint64   `json:"uploaded"`
-	LastSeen string   `json:"last_seen"`
-	Created  string   `json:"created"`
+	// last_seen 为便于人读的本地格式化字符串（保留以兼容既有调用方）；
+	// last_seen_ts 是同一时刻的绝对 Unix 秒，机器可读、可比较、可排序。
+	LastSeen   string `json:"last_seen"`
+	LastSeenTS int64  `json:"last_seen_ts"`
+	Created    string `json:"created"`
 }
 
 func (s *Server) apiDevices(w http.ResponseWriter, r *http.Request) {
@@ -421,9 +533,10 @@ func (s *Server) apiDevices(w http.ResponseWriter, r *http.Request) {
 			Online: online, Banned: d.banned, Addr: addr, TCPPub: tcpPub,
 			OS: d.rec.OS, Arch: d.rec.Arch, Version: d.rec.Version,
 			// KEY 全量展示：管理台需要复制 KEY 去连接其他设备（连接验证仍走 KeyHash）
-			Key:      d.rec.Key,
-			LastSeen: d.lastSeen.Format("2006-01-02 15:04:05"),
-			Created:  d.rec.Created.Format("2006-01-02 15:04"),
+			Key:        d.rec.Key,
+			LastSeen:   d.lastSeen.Format("2006-01-02 15:04:05"),
+			LastSeenTS: d.lastSeen.Unix(),
+			Created:    d.rec.Created.Format("2006-01-02 15:04"),
 		})
 		ids = append(ids, d.rec.ID)
 	}
@@ -822,12 +935,38 @@ func (s *Server) apiConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiConfigSave(w http.ResponseWriter, r *http.Request) {
+	// 先读全量再探测字段存在性：`EnforceGroupExistExplicit` 是 `json:"-"`，
+	// 解码到结构体永远是 false。若直接保存，就会把"用户明确勾选过
+	// enforce_group_exist"降级成"用户没说过"，下一次 `checkAdmissionSafety`
+	// 在空库时就会自动关掉它并写盘——正是 docs/08 禁止的"静默覆盖明确选择"。
+	//
+	// 语义：本请求体里带了该字段 ⇒ 视为显式配置；没带 ⇒ 沿用请求前的
+	// 状态（不能新请求没提到就推翻历史决定）。
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, `{"error":"bad request"}`, 400)
+		return
+	}
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		http.Error(w, `{"error":"bad request"}`, 400)
+		return
+	}
 	var fc FileConfig
-	if err := json.NewDecoder(r.Body).Decode(&fc); err != nil {
+	if err := json.Unmarshal(raw, &fc); err != nil {
 		http.Error(w, `{"error":"bad request"}`, 400)
 		return
 	}
 	s.mu.Lock()
+	if _, ok := probe["enforce_group_exist"]; ok {
+		fc.EnforceGroupExistExplicit = true
+	} else {
+		// 请求体没提这个字段：既不能当成显式配置，也不能把它当成 false。
+		// 解码到结构体时缺席字段是零值 false，直接存下去就等于关闭了准入——
+		// 一个安全相关的开关不能因为"字段缺失"而改变。保持现值。
+		fc.EnforceGroupExistExplicit = s.conf().EnforceGroupExistExplicit
+		fc.EnforceGroupExist = s.conf().EnforceGroupExist
+	}
 	if fc.AdminPassword == "" {
 		fc.AdminPassword = s.conf().AdminPassword // 留空 = 保持现有密码哈希
 	} else {
@@ -868,8 +1007,8 @@ func (s *Server) apiConfigSave(w http.ResponseWriter, r *http.Request) {
 	// 成内存与磁盘来自不同请求。归一化仍在 s.mu 内，串行化只覆盖本段。
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
-	err := SaveConfigFile(s.cfg.ConfigPath, &fc)
-	if err != nil {
+	saveErr := SaveConfigFile(s.cfg.ConfigPath, &fc)
+	if saveErr != nil {
 		http.Error(w, `{"error":"save failed"}`, 500)
 		return
 	}

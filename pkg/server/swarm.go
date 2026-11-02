@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -54,6 +55,10 @@ type swarmRegistry struct {
 	presence    map[uint32]map[string]struct{} // 节点主动申报的群组归属（设置群组密钥即上报，无需等共享文件）
 	creditSeen  map[string]creditRecord
 	groupCredit map[string]groupCreditTotals
+
+	// 容量上限（来自配置，构造时固定；运行期不变所以无需加锁读）
+	maxFiles  int // 可登记的文件清单总数
+	maxChunks int // 单个清单的块数上限
 }
 
 type creditRecord struct {
@@ -68,32 +73,61 @@ type groupCreditTotals struct {
 }
 
 func newSwarmRegistry() *swarmRegistry {
+	return newSwarmRegistryWithCaps(defaultMaxSwarmEntries, defaultMaxManifestHashes)
+}
+
+// newSwarmRegistryWithCaps 按配置的上限创建注册表。
+// 非正值回退默认，避免配置失误把上限设成 0 导致"一个文件都登记不了"。
+func newSwarmRegistryWithCaps(maxFiles, maxChunks int) *swarmRegistry {
+	if maxFiles <= 0 {
+		maxFiles = defaultMaxSwarmEntries
+	}
+	if maxChunks <= 0 {
+		maxChunks = defaultMaxManifestHashes
+	}
 	return &swarmRegistry{
 		files: make(map[string]*swarmFile), presence: make(map[uint32]map[string]struct{}),
 		creditSeen: make(map[string]creditRecord), groupCredit: make(map[string]groupCreditTotals),
+		maxFiles: maxFiles, maxChunks: maxChunks,
 	}
 }
 
-// swarm/清单的容量上限（开放模式可无鉴权登记，防内存耗尽）
+// swarm/清单的容量上限（开放模式可无鉴权登记，防内存耗尽）。
+//
+// maxSwarmEntries / maxManifestHashes 是**默认值**，可由配置
+// `swarm_max_files` / `swarm_max_chunks` 覆盖（见 FileConfig）。
+// 其余几项仍为常量：它们保护的是单条记录/单节点的滥用，
+// 不属于"部署规模"范畴，可调的空间很小。
 const (
-	maxSwarmEntries   = 5000
-	maxManifestHashes = 100000
-	maxCreditBytes    = 64 << 20
-	maxCreditSeen     = 100000
-	creditTimeWindow  = 10 * time.Minute
-	maxGroupNameLen   = 128 // presence 群组名长度上限
-	maxGroupsPerNode  = 64  // 每节点可申报的群组数上限
+	defaultMaxSwarmEntries   = 5000
+	defaultMaxManifestHashes = 100000
+	maxCreditBytes           = 64 << 20
+	maxCreditSeen            = 100000
+	creditTimeWindow         = 10 * time.Minute
+	maxManifestURLLen        = 2048 // 清单源 URL 长度上限（与浏览器/常见反代一致）
+	maxGroupNameLen          = 128  // presence 群组名长度上限
+	maxGroupsPerNode         = 64   // 每节点可申报的群组数上限
 )
 
 // registerManifestErr 带容量校验的登记；超限返回错误文本。
 func (r *swarmRegistry) registerManifestErr(m swarmManifestJSON, group string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.files[m.FileKey]; !ok && len(r.files) >= maxSwarmEntries {
+	if _, ok := r.files[m.FileKey]; !ok && len(r.files) >= r.maxFiles {
 		return "swarm registry full"
 	}
-	if len(m.ChunkHashes) > maxManifestHashes {
+	if len(m.ChunkHashes) > r.maxChunks {
 		return "too many chunks"
+	}
+	// manifest.URL 会被**其他节点**拿去当 HTTP 兜底源直连（swarm/task.go
+	// 在任务未提供 URL 时采用 manifest.URL）。它是完全外部的输入，若不在
+	// 登记处做形态校验，就会变成"任意节点都能给别的节点派发一个请求目标"。
+	//
+	// 这里只做**形态**校验（scheme + 主机存在 + 可解析），不做内网判定：
+	// 服务器无法知道每个下载方的网络位置（内网部署也可能登记内网源），
+	// 内网拦截必须由下载方在拨号前做（swarm/urlguard.go）。
+	if errMsg := validateManifestURL(m.URL); errMsg != "" {
+		return errMsg
 	}
 	sf, ok := r.files[m.FileKey]
 	if !ok {
@@ -102,13 +136,66 @@ func (r *swarmRegistry) registerManifestErr(m swarmManifestJSON, group string) s
 	} else if sf.Group != group || !manifestEquivalent(sf.Manifest, m) {
 		return "manifest conflict"
 	}
-	sf.Manifest = m
+	// URL / Name 合并策略：**以先登记的为准**，后来者只能补空缺。
+	// 理由：同一个内容可以有多个源，但清单只存一个字段；若允许后来者覆盖，
+	// 任何节点只要下载过该文件，就能把全网的兜底源指向自己控制的地址
+	//（等于篡改全网的兜底源）。内容字段已由 manifestEquivalent 严格比对，
+	// 到这里只需决定这两个"非身份字段"取谁的值。
+	merged := m
+	if sf.Manifest.URL != "" {
+		merged.URL = sf.Manifest.URL
+	}
+	if sf.Manifest.Name != "" {
+		merged.Name = sf.Manifest.Name
+	}
+	sf.Manifest = merged
 	sf.Group = group
 	return ""
 }
 
+// validateManifestURL 校验清单里的源 URL 形态。
+//
+// 允许为空（纯 P2P 共享，不提供 HTTP 兜底）。非空时必须是绝对的 http/https
+// URL 且带主机名——这能挡掉 "file:///etc/passwd"、"gopher://…" 以及
+// 一眼可见的畸形输入，同时把"该不该访问这个地址"的判断留给下载方。
+func validateManifestURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "" // 空 = 纯 P2P，合法
+	}
+	if len(s) > maxManifestURLLen {
+		return "manifest url too long"
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "manifest url unparsable"
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "manifest url must be http/https"
+	}
+	if u.Hostname() == "" {
+		return "manifest url missing host"
+	}
+	return ""
+}
+
+// manifestEquivalent 判断两份清单是否描述**同一个内容**。
+//
+// URL 刻意不参与比较：FileKey 就是内容 SHA256，"内容即身份"（见
+// swarm.FileKey 注释）意味着同一个文件可以有零个或多个 HTTP 源。
+// 早期把 URL 也算进等价性，导致：
+//  1. A 用 URL_X 共享，B 下载完成后想以自己的名义做种（无 URL 或不同 URL），
+//     被判 "manifest conflict"，B 静默不做种——内容明明已经完整；
+//  2. 同一个文件的不同镜像源无法共存，只能有一个 URL 被记住。
+//
+// 现在 URL 是"建议性的源"，不参与身份判定：先登记者的 URL 保留，
+// 后续登记只在没有 URL 时补位（见 registerManifestErr）。
+// 内容相关字段（FileKey/Size/ChunkSize/SHA256/ChunkHashes）仍然严格比对——
+// 它们不一致就是真的冲突，必须拒绝。
 func manifestEquivalent(a, b swarmManifestJSON) bool {
-	if a.FileKey != b.FileKey || a.URL != b.URL || a.Size != b.Size || a.ChunkSize != b.ChunkSize || a.SHA256 != b.SHA256 || !equalStrings(a.ChunkHashes, b.ChunkHashes) {
+	if a.FileKey != b.FileKey || a.Size != b.Size || a.ChunkSize != b.ChunkSize ||
+		a.SHA256 != b.SHA256 || !equalStrings(a.ChunkHashes, b.ChunkHashes) {
 		return false
 	}
 	return true
@@ -585,12 +672,14 @@ func (s *Server) swarmAuth(next func(http.ResponseWriter, *http.Request, string)
 }
 
 func (s *Server) mountSwarmEndpoints(mux *http.ServeMux) {
-	mux.HandleFunc("/swarm/register", s.swarmAuth(s.swarmRegister))
-	mux.HandleFunc("/swarm/announce", s.swarmAuth(s.swarmAnnounce))
-	mux.HandleFunc("/swarm/presence", s.swarmAuth(s.swarmPresence))
-	mux.HandleFunc("/swarm/peers", s.swarmAuth(s.swarmPeers))
-	mux.HandleFunc("/swarm/manifest", s.swarmAuth(s.swarmManifest))
-	mux.HandleFunc("/swarm/credit", s.swarmAuth(s.swarmCredit))
+	// 写端点 60/min、读端点 300/min（按 IP 分表，与信令/公开管理端点互不干扰）。
+	// 开放模式下这些端点无鉴权，限流是唯一的第一道防线。
+	mux.HandleFunc("/swarm/register", s.trackerLimit(true, s.swarmRegister))
+	mux.HandleFunc("/swarm/announce", s.trackerLimit(true, s.swarmAnnounce))
+	mux.HandleFunc("/swarm/presence", s.trackerLimit(true, s.swarmPresence))
+	mux.HandleFunc("/swarm/credit", s.trackerLimit(true, s.swarmCredit))
+	mux.HandleFunc("/swarm/peers", s.trackerLimit(false, s.swarmPeers))
+	mux.HandleFunc("/swarm/manifest", s.trackerLimit(false, s.swarmManifest))
 }
 
 func (s *Server) swarmRegister(w http.ResponseWriter, r *http.Request, group string) {
@@ -603,6 +692,12 @@ func (s *Server) swarmRegister(w http.ResponseWriter, r *http.Request, group str
 	// 元数据，实际访问控制由客户端间完成；白名单模式以 HMAC 命中的密钥为准
 	if group == "" && m.Group != "" {
 		group = m.Group
+	}
+	// 准入：登记共享前群组必须已创建。否则任何人都能凭一个虚构群组名
+	// 往 tracker 灌入登记，且管理台无法把它归到任何真实群组名下。
+	if group != "" && !s.groupAllowed(group) {
+		http.Error(w, `{"error":"group not registered"}`, http.StatusForbidden)
+		return
 	}
 	if errMsg := s.swarmRegistry.registerManifestErr(m, group); errMsg != "" {
 		http.Error(w, `{"error":"`+errMsg+`"}`, http.StatusTooManyRequests)
@@ -625,7 +720,7 @@ func (s *Server) swarmAnnounce(w http.ResponseWriter, r *http.Request, group str
 		P2PChunks  int    `json:"p2p_chunks"`
 		HTTPChunks int    `json:"http_chunks"`
 	}
-	if err := decodeStrictJSON(r, &req); err != nil || req.NodeID == 0 || req.P2PChunks < 0 || req.HTTPChunks < 0 || req.P2PChunks > maxManifestHashes || req.HTTPChunks > maxManifestHashes {
+	if err := decodeStrictJSON(r, &req); err != nil || req.NodeID == 0 || req.P2PChunks < 0 || req.HTTPChunks < 0 || req.P2PChunks > s.swarmRegistry.maxChunks || req.HTTPChunks > s.swarmRegistry.maxChunks {
 		http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
 		return
 	}
@@ -850,6 +945,12 @@ func (s *Server) swarmPresence(w http.ResponseWriter, r *http.Request, group str
 	}
 	if len(group) > maxGroupNameLen {
 		http.Error(w, `{"error":"group name too long"}`, http.StatusBadRequest)
+		return
+	}
+	// 准入：群组必须已创建（或由运维在白名单里显式信任），
+	// 否则任意字符串都能成为"群组"，管理台的成员视图失去意义。
+	if !s.groupAllowed(group) {
+		http.Error(w, `{"error":"group not registered"}`, http.StatusForbidden)
 		return
 	}
 	s.mu.Lock()
