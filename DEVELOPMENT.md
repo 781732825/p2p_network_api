@@ -2,6 +2,9 @@
 
 > 面向项目维护者/贡献者：代码结构、架构分层、构建产物、测试与发布流程。
 > 二次开发者请看 [API.md](API.md)；协议字节级定义见 [PROTOCOL.md](PROTOCOL.md)；设计评审见 [DESIGN.md](DESIGN.md)。
+>
+> **全景文档层（必读）**：[docs/](docs/README.md) —— 系统架构、模块手册、协议实现对照、
+> 功能台账（`F-xx`）、接口全清单、构建测试发布、部署运维、隐性约束与陷阱、文档维护契约。
 
 ---
 
@@ -15,6 +18,7 @@
 - [6. 测试](#6-测试)
 - [7. 发布流程](#7-发布流程)
 - [8. 开发注意事项](#8-开发注意事项)
+- [9. 文档同步要求](#9-文档同步要求)
 
 ---
 
@@ -49,11 +53,15 @@ pkg/
   endpoint/             # 单 socket 复用与分发
   wire/                 # 线上包格式（严格解析器）
   lossy/                # 弱网模拟（丢包/延迟）
-  swarm/                # P2P 加速下载：manifest/任务/限速/tracker 客户端
+  swarm/                # P2P 加速下载：manifest/任务/限速/tracker 客户端/swarm 下载断点续传
+  groupstore/           # 群组存储（SQLite）：群组实体 + 双密码凭据 + schema 迁移
+  buildinfo/            # 构建版本信息（-ldflags 注入）
   tcpunch/              # TCP 打洞（复用地址）
+web/                    # 管理台前端源码（Vite + Vue 3 + TS + Tailwind + ECharts）
 cgo/                    # DLL/so 导出层（cgo.go + exports_stdcall.c + p2p.h）
-scripts/                # 构建/ABI 检查脚本
-examples/               # C / C# / Python 调用示例
+scripts/                # 构建 / ABI 检查 / 文档对账脚本
+examples/               # C / C++ / C# / Python / Java / Go 调用示例
+docs/                   # 全景文档层（架构/模块/协议/功能台账/接口/构建/运维/陷阱/管理台）
 ```
 
 **分层关系**：
@@ -65,6 +73,8 @@ api ──→ session ──→ rudp ──→ endpoint ──→ UDP socket
   ├─→ signaling ──→ wire（信令字节）
   ├─→ swarm ──→ session / http
   └─→ natdisco ──→ endpoint
+
+server ──→ wire · secure · signaling · groupstore（不依赖 api/session）
 ```
 
 ---
@@ -100,7 +110,8 @@ Device A                         Server                          Device B
 
 1. **字节序**：信令/会话体/RUDP/控制帧多字节整数为小端（LE）；TCP 流的 2 字节帧长前缀为大端（BE，历史兼容）；HS3/HS4 明文内 `sessID` 为历史兼容大端字段。
 2. **严格解析**：`pkg/wire` 的 `*Strict` 系列拒绝尾随字节、超长、未知枚举；生产路径已接入严格解析，正常 v1 格式不受影响。
-3. **身份全内存**：客户端一次性身份（进程退出失效）；`DeviceKey` 确定性派生可恢复。服务器零落盘（仅 config.json）。
+3. **身份全内存**：客户端一次性身份（进程退出失效）；`DeviceKey` 确定性派生可恢复。
+   服务器**协议状态**零落盘（设备/事件/指标/swarm 重启即清），仅落 `config.json` 与 `groups.db`（群组/管理员凭据）。
 4. **无中继**：打洞失败不做中继回退，返回详细诊断报告（`natdisco.PunchReport`）。
 5. **多通道**：通道 0 控制/消息，文件通道发起方偶数、应答方奇数，大文件不阻塞消息。
 6. **回调分发**：用户回调在独立分发协程串行执行，回调内发包不死锁。
@@ -176,8 +187,44 @@ git tag v0.1.0 && git push origin v0.1.0
 
 ## 8. 开发注意事项
 
-- **前端改动**：管理台前端内嵌于 `pkg/server/web/index.html`（go:embed），改动后**必须重新构建 p2pserver.exe** 才生效。
+- **前端改动**：源码在 `web/`（Vite + Vue 3 + TS），构建产物在 `pkg/server/web/dist/`（go:embed）。
+  流程：`scripts/build-ui.sh` → **提交 `dist/`** → `go build ./cmd/p2pserver`。
+  只改 `web/` 不重建 dist，跑的是旧页面；只重建不提交，CI 的 `ui` 步骤会因 `git diff` 非空而失败。
+  详见 [docs/11 §8](docs/11-admin-console.md)。
 - **DLL ABI 改动**：新增/修改导出时，需要同时改 `cgo/cgo.go`（`//export xxx_impl`）、`cgo/exports_stdcall.c`（`P2PEX` 包装）、`cgo/p2p.h`（声明）三处，并运行 `check-abi.py`。
 - **协议改动**：涉及字节格式时同步 `PROTOCOL.md`；保持严格解析器拒绝新格式以外的输入。
 - **map 并发**：所有跨协程访问的 map 必须有锁；新增长期存活 map 时考虑 TTL 清理。
 - **错误处理**：UDP 写入、`SetReadBuffer` 等错误不应静默丢弃。
+- **改代码前先读 [docs/08-invariants-and-traps.md](docs/08-invariants-and-traps.md)**：其中 30 条是"看起来能改、改了会坏"的隐性约束（字节序例外、SACK 回绕守卫、回调分发协程、TIME_WAIT、断点协商等）。
+
+---
+
+## 9. 文档同步要求
+
+> **功能变更 / 功能调整必须同步更新文档；纯 BUG 修复不计入。**
+
+机械校验（CI 已接入，本地也应跑）：
+
+```bash
+python scripts/check-docs.py        # 导出符号 / HTTP 路由 / CLI 命令 / 配置字段 / 相对链接
+```
+
+人工检查与完整映射表见 [docs/09-doc-maintenance.md](docs/09-doc-maintenance.md)。速查：
+
+```
+改了导出符号      → docs/02, docs/05          (+API.md)
+改了 HTTP 路由    → docs/02, docs/05          (+API.md)
+改了 CLI          → docs/05                  (+API.md, README)
+改了配置字段      → docs/05, docs/07         (+API.md, config.example.json)
+改了协议字节      → docs/03, docs/08         (+PROTOCOL.md)
+加了功能          → docs/04 (必须) + 对应层文档
+改了默认值/上限   → docs/01 §10, docs/05, docs/07
+加了常驻协程/锁   → docs/01 §6/§7
+发现隐性约束      → docs/08
+改了构建/CI/发布  → docs/06                 (+本文 §5–§7)
+改了部署/容量     → docs/07
+新增远程回调      → 必须带调用方身份（docs/08 §30）
+新增长期 map      → 必须 TTL + 容量上限（docs/08 §39）
+```
+
+提交前自检：`python scripts/check-docs.py && go vet ./... && gofmt -l .`（最后一条须无输出）。

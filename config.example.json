@@ -20,5 +20,12 @@
   "sig_replay_min": 1440,
   "api_secret": "",
   "memory_cleanup_enabled": false,
-  "memory_cleanup_hours": 24
+  "memory_cleanup_hours": 24,
+  "group_db": "",
+  "enforce_group_exist": true,
+  "tls_cert": "",
+  "tls_key": "",
+  "group_create_key": "",
+  "swarm_max_files": 5000,
+  "swarm_max_chunks": 100000
 }

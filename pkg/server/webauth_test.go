@@ -22,6 +22,9 @@ func TestWebRoutesRequireAuth(t *testing.T) {
 		"/api/device/unban", "/api/events", "/api/metrics", "/api/p2p-stats",
 		"/api/swarm/files", "/api/swarm/delete", "/api/swarm/clear",
 		"/api/config", "/api/config/save", "/api/cleanup", "/api/restart",
+		// 系统管理员群组端点
+		"/api/admin/groups", "/api/admin/group/disable", "/api/admin/group/enable",
+		"/api/admin/group/delete", "/api/admin/group/reset-password", "/api/admin/group/note",
 	}
 	// 覆盖 /api/swarm/* 的 tracker 端点（GET 侧需登录态接口；这里验证
 	// 需要注册设备身份的写路径与查询路径在无凭据时的表现由 swarm 层把关，

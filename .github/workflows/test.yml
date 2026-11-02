@@ -37,6 +37,28 @@ jobs:
         id: vet
         run: go vet ./...
 
+      # 文档与代码对账：导出符号 / HTTP 路由 / CLI 命令 / 配置字段 必须在 docs/ 中登记。
+      # 功能变更漏更新文档时在此失败（BUG 修复不触发，因为不新增符号）。
+      - name: 文档一致性（docs ↔ 代码）
+        id: docs
+        run: python3 scripts/check-docs.py
+
+      # 前端产物一致性：web/ 源码改动必须重新构建并提交 pkg/server/web/dist。
+      # 若不检查，仓库里的 dist 会悄悄落后于源码，线上跑的是旧界面。
+      - name: 前端产物一致性（web/ ↔ dist/）
+        id: ui
+        run: |
+          cd web
+          npm ci --no-audit --no-fund
+          npm run build
+          cd ..
+          if ! git diff --quiet -- pkg/server/web/dist; then
+            echo "pkg/server/web/dist 与 web/ 源码不同步：" >&2
+            git diff --stat -- pkg/server/web/dist >&2
+            echo "请在本地运行 scripts/build-ui.sh 并提交产物。" >&2
+            exit 1
+          fi
+
       - name: 单元测试（-race）
         id: unittest
         run: |
@@ -61,11 +83,12 @@ jobs:
         env:
           OUT_GOFMT: ${{ steps.gofmt.outcome }}
           OUT_VET: ${{ steps.vet.outcome }}
+          OUT_DOCS: ${{ steps.docs.outcome }}
           OUT_TEST: ${{ steps.unittest.outcome }}
           OUT_BUILD: ${{ steps.buildchk.outcome }}
         run: |
           {
-            echo "步骤结果: gofmt=$OUT_GOFMT vet=$OUT_VET unittest=$OUT_TEST build=$OUT_BUILD"
+            echo "步骤结果: gofmt=$OUT_GOFMT vet=$OUT_VET docs=$OUT_DOCS unittest=$OUT_TEST build=$OUT_BUILD"
             go version
             git log --oneline -3
             ss -tan 2>/dev/null | head -40
@@ -177,8 +200,13 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           label="${GOOS}-${GOARCH}"
-          go build -trimpath -ldflags "-s -w" -o "dist/p2pserver-$label${{ matrix.ext }}" ./cmd/p2pserver
-          go build -trimpath -ldflags "-s -w" -o "dist/p2pnode-$label${{ matrix.ext }}" ./cmd/p2pnode
+          # 注入版本信息，使 `-version` 与 /healthz 能报告真实发行版本
+          VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+          COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo '')"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X p2p/pkg/buildinfo.Version=$VERSION -X p2p/pkg/buildinfo.Commit=$COMMIT -X p2p/pkg/buildinfo.BuildTime=$BUILD_TIME"
+          go build -trimpath -ldflags "$LDFLAGS" -o "dist/p2pserver-$label${{ matrix.ext }}" ./cmd/p2pserver
+          go build -trimpath -ldflags "$LDFLAGS" -o "dist/p2pnode-$label${{ matrix.ext }}" ./cmd/p2pnode
 
       - uses: actions/upload-artifact@v7
         with:

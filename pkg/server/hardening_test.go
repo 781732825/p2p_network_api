@@ -39,13 +39,27 @@ func TestManifestConflictRejected(t *testing.T) {
 	if err := r.registerManifestErr(base, "g"); err != "" {
 		t.Fatalf("initial manifest: %s", err)
 	}
+	// URL 不参与内容等价性（FileKey 就是内容 SHA256，"内容即身份"）：
+	// 同内容不同 URL 是合法的（多个镜像源），但**先登记的 URL 不被覆盖**。
+	// 早期版本把 URL 算进等价性直接拒绝，导致下载方无法以自己的名义做种
+	//（内容明明完整），且同一内容只能记住一个源。
 	changed := base
 	changed.URL = "http://x/changed"
-	if err := r.registerManifestErr(changed, "g"); err == "" {
-		t.Fatal("changed manifest should be rejected")
+	if err := r.registerManifestErr(changed, "g"); err != "" {
+		t.Fatalf("same content with different URL should be accepted: %s", err)
+	}
+	if got := r.files[key].Manifest.URL; got != base.URL {
+		t.Fatalf("first registered URL must win: want %q, got %q", base.URL, got)
 	}
 	if err := r.registerManifestErr(base, "g"); err != "" {
 		t.Fatalf("equivalent manifest should remain allowed: %s", err)
+	}
+
+	// 内容字段变化仍必须拒绝（真冲突）
+	realChange := base
+	realChange.Size = 999
+	if err := r.registerManifestErr(realChange, "g"); err == "" {
+		t.Fatal("content change should be rejected")
 	}
 }
 

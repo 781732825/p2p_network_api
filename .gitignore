@@ -10,11 +10,27 @@ p2pnode.exe
 *.test
 
 # Output directories
-dist/
 bin/
+
+# 前端构建产物必须提交（go build 不依赖 Node），因此不忽略。
+# 只忽略依赖目录与构建中间产物。
+/web/node_modules/
+/web/dist/
+/node_modules/
 
 # Runtime config (contains password hash; copy from config.example.json)
 config.json
+
+# Group database (SQLite, contains admin credential hashes + sessions).
+# Default path is the config.json directory; ignore it wherever it lands.
+groups.db
+groups.db-wal
+groups.db-shm
+groups.db-journal
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
 
 # Local test data / scratch
 dlA/
@@ -28,6 +44,15 @@ tmptest/
 *.out
 *.generated.h
 p2p-server.log
+
+# 本地构建产物目录（scripts/build-dll.sh / build-all.sh 输出）
+# 注意：pkg/server/web/dist/ 必须提交，不要在这里拦它，
+# 因此用前导斜杠限定为仓库根目录。
+/dist/
+
+# 本地调试时随手产生的运行时文件（c.json 是临时配置、s.log 是日志）
+/c.json
+/s.log
 
 # IDE
 .vscode/

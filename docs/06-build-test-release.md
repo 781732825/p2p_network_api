@@ -1,0 +1,296 @@
+# 06 · 构建 · 测试 · 发布
+
+---
+
+## 1. 工具链要求
+
+| 项 | 要求 | 备注 |
+|---|---|---|
+| Go | **1.23+**（`go.mod` 声明 `go 1.23`） | CI 固定 `1.23`；本地实测可用更高版本 |
+| 模块名 | `p2p` | `import "p2p/pkg/api"` |
+| 第三方依赖 | `golang.org/x/crypto`（协议栈）· `modernc.org/sqlite`（群组库，纯 Go）· `gorilla/websocket`（管理台推送）· 间接 `x/sys` | 协议核心零依赖；新增依赖前看 [01 §1](01-architecture.md) 的理由表 |
+| C 工具链（仅 DLL/so） | MinGW-w64（Windows）、GCC（Linux）、clang（macOS） | 纯 Go 二进制不需要 |
+
+---
+
+## 2. 本地构建
+
+### 2.1 程序
+
+```bash
+go build -o bin/p2pserver.exe ./cmd/p2pserver
+go build -o bin/p2pnode.exe   ./cmd/p2pnode
+```
+
+跨平台（无 cgo）：
+
+```bash
+GOOS=linux  GOARCH=amd64 CGO_ENABLED=0 go build -o dist/p2pserver-linux-amd64 ./cmd/p2pserver
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o dist/p2pserver-windows-amd64.exe ./cmd/p2pserver
+```
+
+> **必须显式 `CGO_ENABLED=0`**：默认开启时标准库 `net` 会拉起 `runtime/cgo`，
+> 交叉编译需要目标平台的 C 编译器，缺失即失败。
+
+### 2.2 动态库
+
+```bash
+# Windows DLL（需 MinGW-w64 在 PATH）
+go build -buildmode=c-shared -o p2p.dll ./cgo
+
+# Linux so
+go build -buildmode=c-shared -o libp2p.so ./cgo
+
+# macOS dylib
+go build -buildmode=c-shared -o libp2p.dylib ./cgo
+```
+
+32 位 Windows 交叉编译（`__stdcall` 去装饰）：
+
+```bash
+CC=i686-w64-mingw32-gcc GOOS=windows GOARCH=386 \
+  go build -buildmode=c-shared -ldflags "-Wl,--kill-at" -o p2p-windows-386.dll ./cgo
+```
+
+### 2.3 一键全平台
+
+```bash
+bash scripts/build-all.sh       # 输出到 dist/
+```
+
+`build-all.sh` 会用 `git describe --tags --always --dirty` / `git rev-parse --short HEAD`
+/ 当前 UTC 时间注入 `p2p/pkg/buildinfo.{Version,Commit,BuildTime}`，因此产物的
+`-version` 与 `/healthz` 能报告真实发行版本。手动构建时如需相同效果：
+
+```bash
+go build -ldflags "-X p2p/pkg/buildinfo.Version=1.2.3   -X p2p/pkg/buildinfo.Commit=$(git rev-parse --short HEAD)" ./cmd/p2pserver
+```
+
+未注入时 `Version` 为 `dev`。
+
+脚本做的事（顺序）：
+
+1. 运行 `python scripts/check-abi.py`（无 Python 则跳过并警告）。
+2. Windows/Linux 全架构 `p2pserver` / `p2pnode`（`-trimpath -ldflags "-s -w"`）。
+3. Linux `libp2p-<label>.so`——**仅在探测到对应 C 交叉工具链时**产出。
+4. 把人工维护的 `cgo/p2p.h` 复制为 `dist/p2p-windows-amd64.h` / `dist/p2p-windows-386.h`；
+   go 自动生成头另存为 `*.generated.h`（仅供核对，不作为 ABI）。
+
+---
+
+## 3. 测试
+
+### 3.1 命令
+
+```bash
+# 全量（cgo 包需要 MSYS2 的 CC，见下）
+go test ./pkg/... ./cmd/... -count=1 -timeout 600s
+
+# CI 同款：竞态检测
+PATH="/c/msys64/mingw64/bin:$PATH" CC=/c/msys64/mingw64/bin/gcc.exe \
+  go test -race ./pkg/... ./cmd/...
+
+# 静态检查与格式
+go vet ./pkg/... ./cmd/...
+gofmt -l .            # 有输出即不合格
+
+# 基准 / 模糊（CI 的 bench / fuzz 作业同款）
+go test -bench=. -benchtime=1x -run='^$' ./pkg/rudp/ ./pkg/swarm/
+go test -run='$^' -fuzz=FuzzXxx -fuzztime=30s ./pkg/wire/
+```
+
+### 3.2 测试资产现状
+
+| 包 | 测试文件 | 测试函数 | 覆盖重点 |
+|---|---|---|---|
+| `api` | 20 | 52 | 端到端（建连/消息/确认/文件/续传/重连/轮换/群发）、身份、限速隔离、信令安全、swarm 端到端与隔离、群组存在性/准入、坏 peer、credit、更新场景 |
+| `server` | 22 | 110 | 注册签名、登录守卫、challenge 幂等与容量、manifest 冲突与 URL 校验、bitmap、credit 并发、lifetime 快照、swarmSeen 清理、事件环、指标、限流（公开/tracker 分表）、Web 鉴权全覆盖、群组后台/系统群组运维、WS、TLS、迁移与准入安全网、SPA 回退、清理内存 |
+| `swarm` | 8 | 42 | Range 解析与校验、peer 刷新/剔除、慢/死 peer、manifest URL 兜底、SSRF 拦截、HTTP 退避门、任务生命周期与取消、断点续传/位图/原子 meta |
+| `rudp` | 7 | 18 | 丢包 20%/40%、乱序、重复、大消息、拥塞、停滞逃生、严格解析、fuzz、bench |
+| `session` | 4 | 18 | 加固（握手/通道上限/跨会话同名）、流测试、文件大小上限与磁盘预检、群组会话隔离 |
+| `signaling` | 3 | 6 | 应答解析、拒绝映射、NAT 子类型校验；fuzz 注册载荷 |
+| `natdisco` | 2 | 5 | NAT 决策表、打洞结论文案 |
+| `tcpunch` | 2 | 4 | 端口复用边界、报告 |
+| `wire` | 2 | 3 | 严格解析 + fuzz（短包/尾随/未知枚举/溢出） |
+| `endpoint` | 1 | 3 | punch 精确长度、短写处理、超长拒绝 |
+| `secure` | 1 | 2 | 重放窗口、注册签名 |
+| `groupstore` | 2 | 13 | 群组 CRUD、双密码分离（安全密码不能登录）、恢复/重置、schema 迁移、内存模式 |
+| `lossy` | 1 | 3 | 透传/丢包/延迟 |
+| `buildinfo` | 1 | 6 | 默认值/`String()` 各分支/`ProtocolVersion` 稳定性/`Compat()` |
+| `cmd/p2pnode` | 1 | 5 | `-exec` 解析、命令来源、flag 校验（此前 `cmd/` 零测试） |
+
+合计 **77 个测试文件、290 个 `Test` 函数、7 个 fuzz 目标、2 个 benchmark**
+（可复现：`go test ./pkg/... -list '.*' | grep -c '^Test'`）。
+
+### 3.3 端到端冒烟（真实产物）
+
+```bash
+bash scripts/smoke.sh              # 自动编译缺失产物
+KEEP_WORK=1 bash scripts/smoke.sh  # 保留日志目录
+UDP_PORT=19731 WEB_PORT=9100 bash scripts/smoke.sh
+```
+
+流程：起服务器 → 双节点注册上线 → 群组共享 → 建会话 → 消息互发 → P2P 加速下载（tracker 发现 + 打洞 + 分块）→ 内容校验。
+
+### 3.3b 安全与数据完整性回归（一次性补齐）
+
+| 测试 | 守护的不变量 |
+|---|---|
+| `api.TestSwarmChunkGroupIsolation` | 跨群组取块被拒；同群组仍可用；设备会话只能取公开共享 |
+| `api.TestSwarmChunkDeniedMessageOpaque` | 拒绝错误不泄漏判定原因（防共享清单枚举） |
+| `swarm.TestPartFileResume` | 位图落盘/恢复；内容参数不匹配时拒绝续传 |
+| `swarm.TestPartFileCommit` | 成功后改名、清理 `.p2ppart`/meta/`.tmp` |
+| `swarm.TestPartFileHashMismatchDiscards` | 哈希不符必须丢弃残片 |
+| `swarm.TestPartBusy` | 同一输出路径并发下载被拒 |
+| `swarm.TestPreparePartFileDiscardsStaleMeta` | 文件长度与 meta 不符时放弃续传 |
+| `swarm.TestPartMetaAtomic` | 元数据写入原子（无半截 JSON） |
+| `session.TestFreeSpace` | 本平台磁盘检查可用（不可用则 skip） |
+| `session.TestRecvSizeLimitDecision` | 上限边界语义（含端点） |
+| `session.TestDiskNeedAfterResume` | 续传时扣除已有部分；断点超目标返回 0 |
+| `session.TestMaxRecvFileSizeZeroIsUnlimited` | 0 = 不限的兼容契约 |
+| `server.TestHealthz` | 无需鉴权、不泄漏业务数据、HEAD 无 body、非 GET/HEAD 405 |
+| `server.TestTrackerRateLimit` | 写端点 60/min 生效、读写分表、按 IP 隔离 |
+| `server.TestTrackerLimitNilWebRL` | `webRL` 为 nil 时不 panic |
+| `swarm.TestDownloadFailureThenResume` | **失败→续传集成**：3/8 块后失败，续传只请求剩余 5 块，内容哈希一致 |
+| `swarm.TestDownloadResumeParamMismatchRestarts` | 内容变化时不用旧断点（请求全部块） |
+| `swarm.TestDownloadCancelKeepsResume` | 用户取消也保留断点 |
+| `server.TestChallengeTableCapacity` / `TestConnectAuthTableCapacity` | 两张表达到上限即拒绝，不越界 |
+| `server.TestCapacityConstantsReasonable` | 上限不小于默认设备数（避免正常并发误伤） |
+| `server.TestGCLoopDropsExpiredChallenges` | 过期挑战被回收、未过期不被误删 |
+| `server.TestInstrumentSkipsFastRequests` | 快速成功请求不写日志（防刷屏） |
+| `server.TestInstrumentLogsServerError` / `TestInstrumentLogsSlowRequest` | 5xx 与慢请求必须记录 |
+| `server.TestInstrumentDoesNotLeakQuery` | 日志不含查询串（file_key/token） |
+| `server.TestStatusRecorderPreservesResponse` | instrument 不改写状态码/响应体/响应头 |
+| `swarm.TestCheckURLTargetRejectsInternal` | 14 类内网/保留地址全部被拒（含云元数据 169.254.169.254） |
+| `swarm.TestCheckURLTargetRejectsBadScheme` | `file:`/`gopher:`/`dict:` 等 scheme 被拒 |
+| `swarm.TestCheckURLTargetAllowsPublic` | 公网地址放行（否则兜底不可用） |
+| `swarm.TestCheckURLTargetAllowPrivateSwitch` | 开关生效，但 scheme 校验不放松 |
+| `swarm.TestIsPublicIP` | 地址分类边界（CGNAT/基准测试/保留段的上下界） |
+| `swarm.TestSafeDoBlocksInternalTarget` | 校验发生在 `Do` 之前（目标收不到任何请求） |
+| `swarm.TestErrURLNotAllowedRedactsURL` | 错误不含 userinfo 与 query |
+| `swarm.TestFetchRangeRejectsInternalURL` | 真实入口 `fetchRange` 拒绝内网 |
+| `swarm.TestManifestURLFallbackBlockedWhenInternal` | **漏洞场景回归**：`manifest.URL` 指向内网时下载方不发请求 |
+| `swarm.TestHTTPFallbackGateIsSharedAcrossWorkers` | 退避状态是 worker 共享的（32 并发验证） |
+| `swarm.TestHTTPFallbackSuccessUnlimited` | HTTP 唯一源 8 块 < 10s（修复前需 40s+） |
+| `swarm.TestHTTPFallbackBackoffOnDeadSource` | 死源 3s 内只被请求个位数次 |
+| `server.TestValidateManifestURL` / `TestRegisterManifestRejectsBadURL` | 坏 URL 不进 registry |
+| `server.TestManifestURLCannotBeOverwritten` | 已登记源不被后来者篡改；空 URL 不清除已有值 |
+| `server.TestManifestContentConflictRejected` | 内容字段不一致仍判冲突 |
+| `api.TestShareTrackerReused` | 供块路径复用 tracker 客户端（不再每块新建连接池） |
+| `api.TestAutoSeedDoesNotPropagateForeignURL` | **回归**：下载方做种成功且不改写他人已登记的源 |
+| `session.TestGroupSessionRejectsSendMessage` 等 3 条 | 群组会话禁止发消息/带确认/传文件 |
+| `session.TestGroupSessionDropsInboundCtrlUser` | **安全回归**：对端强行发 CtrlUser 时静默丢弃 |
+| `session.TestUserSessionStillAllowsMessaging` | 设备 KEY 会话的消息能力未被误伤 |
+| `api.TestSwarmSessionNotExposedAsUserSession` | **安全回归**：群组会话不出现在 `Sessions()` |
+| `api.TestUpdateScenarioP2PSeedAndPull` | **场景回归**：自动更新 B 从 A 拉到 ≥80% 的块（修复前仅 8%） |
+| `api.TestGroupMembersReturnsFiles` | 群组查询一次返回成员 + 文件清单（含 sha256/size/peers） |
+
+### 3.3c 测试自身对全局状态的假设
+
+`pkg/server` 的 `tokens` 是包级共享状态。`TestTokenExpiryCleanup` 曾断言
+"全局 token 总数 ≤ 16"，而同包其它测试会写入 24h 有效的 token——`-count>1`
+或测试顺序变化时误报（CI 用 `-count=1` 所以未暴露）。
+
+现已改为**只断言本测试插入的过期条目被删除**。写涉及包级可变状态的测试时，
+断言应针对"自己造成的副作用"，而不是"全局快照"。
+
+### 3.4 测试端口约定
+
+E2E 测试使用**确定性端口段**（而非随机临时端口），避免与同机其他进程撞号导致
+TCP 回退监听 `EADDRINUSE`。新增 E2E 测试请沿用同一约定，见 `pkg/api/e2e_test.go` 顶部。
+
+---
+
+## 4. CI 作业（`.github/workflows/test.yml`）
+
+触发：`push` / `pull_request`；`release` 仅 `v*` 标签。
+
+```
+test ──┬── build（12 平台矩阵）
+       ├── dll（Windows 386/amd64，MinGW 交叉）
+       ├── lib（Linux 386/amd64/armv7/arm64 + macOS amd64/arm64）
+       └── release（v* 标签，汇总全部 artifact + SHA256SUMS）
+
+ci-debug（test 失败时）：把诊断日志推到独立 ci-debug 分支
+bench / fuzz（独立作业）
+```
+
+### 4.1 `test` 作业步骤
+
+1. `gofmt -l .` —— 有未格式化文件即失败。
+2. `go vet ./...`。
+3. `go test -race -count=1 ./pkg/...`。
+4. 构建抽查：`GOOS=linux/windows` + `CGO_ENABLED=0`。
+5. 失败时打包 `ci-test.log` / `ci-build.log` / 端口占用快照为 artifact。
+
+### 4.2 产物命名
+
+| 产物 | 命名 |
+|---|---|
+| 程序 | `p2pserver-<goos>-<goarch>[.exe]`、`p2pnode-…` |
+| Windows DLL | `p2p-windows-<arch>.dll` + `p2p-windows-<arch>.h` |
+| 其他库 | `libp2p-<os>-<arch>.<ext>` |
+
+### 4.3 已知矩阵缺口
+
+Windows ARM64 DLL **不构建**（Ubuntu 官方源无 `gcc-mingw-w64-x86-64-arm64`）。
+Windows ARM64 宿主可运行 amd64 DLL（模拟）。如未来需要，须自建交叉工具链或改用 Windows runner。
+
+---
+
+## 5. 发布流程
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+- CI 触发 `release` 作业：下载全部 artifact → `sha256sum` 生成 `SHA256SUMS` → 创建 GitHub Release。
+- 带连字符的标签（`v0.1.0-rc1`）自动标记 **pre-release**。
+- `dist` 为空时 release 作业**显式失败**（避免发布"空串哈希"）。
+
+手动出包（等价于 CI）：
+
+```bash
+bash scripts/build-all.sh         # 含 ABI 检查 → dist/
+```
+
+**发布前检查清单**
+
+- [ ] `gofmt -l .` 干净
+- [ ] `go vet ./pkg/... ./cmd/...` 干净
+- [ ] `go test -race ./pkg/...` 全绿
+- [ ] `python scripts/check-abi.py` 通过
+- [ ] `python scripts/check-docs.py` 通过
+- [ ] 若改动了前端：已重新构建 `p2pserver.exe`（前端 `go:embed`）
+- [ ] 若改动了协议：`PROTOCOL.md` + `docs/03-protocol.md` 已同步
+- [ ] 若改动了功能：`docs/04-features.md` 已同步（见 [09-doc-maintenance.md](09-doc-maintenance.md)）
+- [ ] 若新增/修改了 C 导出：`cgo/cgo.go` + `cgo/p2p.h` + `cgo/exports_stdcall.c` 三处一致，示例已更新
+- [ ] 若新增了 `/api/*` 路由：`mountWebRoutes` + 鉴权覆盖测试 + 文档
+
+---
+
+## 6. 开发环境注意事项（Windows 本机）
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `go test ./cgo` 失败 | 需要 C 编译器 | 用 MSYS2：`CC=/c/msys64/mingw64/bin/gcc.exe` |
+| 测试报 `EADDRINUSE`（TCP 监听） | 上一次运行的 `TIME_WAIT` 占住端口 | 用确定性但**不同段**的端口；或等待 60s |
+| 无法运行 `-race` | Windows 本机不支持 TSan | 交给 CI（Linux） |
+| `go build` 交叉编译报缺 C 编译器 | `CGO_ENABLED` 默认 1 | 加 `CGO_ENABLED=0` |
+| 管理台改动不生效 | 前端是 `go:embed` | 重新构建二进制 |
+
+## 管理台前端构建
+前端源码在 `web/`（Vite + Vue 3 + TypeScript + Tailwind + ECharts 按需引入）。
+
+```bash
+scripts/build-ui.sh      # = cd web && npm ci && npm run build
+```
+
+**产物 `pkg/server/web/dist/` 必须提交进仓库**：`go build` 不能依赖 Node，
+否则交叉编译矩阵、离线打包、CI 的纯 Go job 全部要装前端工具链。
+
+一致性由 CI 的「前端产物一致性」作业保证：它重新构建并比对 `git diff`，
+不一致即失败——防止仓库里的 dist 悄悄落后于源码（线上跑旧界面）。
+
+只改后端时无需安装 Node：dist 已在仓库中。`.gitignore` 忽略的是
+`web/node_modules/`、`web/dist/`（构建中间产物），**不忽略** `pkg/server/web/dist/`。

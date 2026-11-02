@@ -273,7 +273,7 @@ err := node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/
 
 ## 3. C ABI 动态库（DLL / so）
 
-### 3.1 导出函数清单（32 个）
+### 3.1 导出函数清单（33 个）
 
 稳定头文件：`cgo/p2p.h`（发布时复制为 `dist/p2p-windows-amd64.h` / `dist/p2p-windows-386.h`）。
 
@@ -296,10 +296,11 @@ err := node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/
 | `p2p_download_file` | `int64_t p2p_download_file(node, url, groupKey, outputPath)` | P2P 加速下载（异步）；返回任务句柄 |
 | `p2p_download_file_sha` | `int64_t p2p_download_file_sha(node, url, groupKey, outputPath, sha256Hex)` | 同上 + SHA256 锚定 |
 | `p2p_download_cancel` | `void p2p_download_cancel(int64_t taskH)` | 取消下载 |
-| `p2p_share_file` | `int64_t p2p_share_file(node, url, groupKey, path)` | 做种；0 成功 |
+| `p2p_share_file` | `int64_t p2p_share_file(node, url, groupKey, path)` | 做种；0 成功，−1 失败。**groupKey 不可为空** |
 | `p2p_set_upload_limit` | `void p2p_set_upload_limit(int64_t node, int64_t bps)` | 上传限速 |
 | `p2p_set_download_limit` | `void p2p_set_download_limit(int64_t node, int64_t bps)` | 下载限速 |
 | `p2p_set_swarm_keys` | `int p2p_set_swarm_keys(int64_t node, const char* keys_json)` | 设置群组密钥（JSON 数组） |
+| `p2p_ensure_group` | `int p2p_ensure_group(int64_t node, const char* groupKey, char* errBuf, int cap)` | 加入群组前的前置存在性校验；`0`=可加入，`<0`=错误码。服务端未提供该端点时放行（最终判定仍在服务端） |
 | `p2p_group_members` | `int p2p_group_members(node, group, page, size, buf, cap)` | 群组成员（JSON） |
 | `p2p_set_download_workers` | `void p2p_set_download_workers(int workers)` | 下载并发块数 |
 | `p2p_close_session` | `void p2p_close_session(int64_t session)` | 关闭会话 |
@@ -465,7 +466,7 @@ P2P 加速下载/做种使用的 tracker 接口（客户端自动调用；Web �
 | `broadcast <文本>` | **群发**给所有已建立会话 |
 | `sendfile <路径>` | 发送文件 |
 | `download <URL> [群组] [SHA256]` | P2P 加速下载 |
-| `share <文件> [URL] [群组]` | 做种共享 |
+| `share <文件> [URL] <群组>` | 做种共享（**群组必填**：swarm 会话靠群组密钥派生握手密钥） |
 | `shared` / `downloads` | 列做种 / 下载任务 |
 | `cancel <任务号>` | 取消下载 |
 | `sessions` / `use <序号>` | 会话列表 / 切换当前会话 |
@@ -474,10 +475,22 @@ P2P 加速下载/做种使用的 tracker 接口（客户端自动调用；Web �
 | `disconnect-all` | **主动断开**全部会话（节点保持在线） |
 | `rotatekey` | **在线换 KEY**：ID 不变、旧 KEY 立即失效 |
 | `stats` / `diag` | 会话统计 / 网络诊断 |
+| `wait` | 保持进程存活直到 SIGINT/SIGTERM（`-exec` 下做种或等下载完成用） |
 | `quit` | 退出 |
 
-启动参数：`-server host:port`、`-name`、`-keylen 4~8`、`-latency`、`-auto-reconnect`、
-`-loss-in/-loss-out`、`-delay`（弱网模拟）、`-dl 目录`。
+启动参数：`-server host:port`、`-name`、`-keylen 4~8`（默认 8）、`-latency`、
+`-auto-reconnect`、`-loss-in/-loss-out`、`-delay`（弱网模拟）、`-dl 目录`、
+`-version`（打印构建与协议版本）、`-exec "cmd; cmd"`（**非交互模式**，执行完退出）。
+
+非交互示例（脚本 / CI）：
+
+```bash
+# 常驻做种节点（后台）
+p2pnode -server 127.0.0.1:9000 -dl ./seed -exec "share ./f.bin http://example/f.bin grp; wait" &
+
+# 一次性下载并退出
+p2pnode -server 127.0.0.1:9000 -dl ./out -exec "download http://example/f.bin grp; quit"
+```
 
 ---
 
@@ -485,6 +498,14 @@ P2P 加速下载/做种使用的 tracker 接口（客户端自动调用；Web �
 
 **Q：连接失败如何排查？**
 `node.Connect` 返回的 `*natdisco.Report` 包含详细诊断（双方 NAT、候选逐对探测、结论）。C ABI 用 `p2p_diagnose` 获取自检报告，`p2p_last_error` 获取最近错误。
+
+**Q：群组隔离是怎么生效的？**
+共享登记了群组时，只有用同一群组密钥建连的会话能拉块；设备 KEY 会话只能取未登记群组的
+（公开）共享。被拒时返回 `session.ErrSwarmChunkRejected`。详见 `docs/04-features.md` F-59。
+
+**Q：下载中断会从头开始吗？**
+不会。swarm 下载与文件接收都写 `.p2ppart` + meta，中断后自动从断点续传；想强制重下
+请删除 `<输出>.p2ppart*`。详见 `docs/08-invariants-and-traps.md` §32。
 
 **Q：对称 NAT 打洞失败怎么办？**
 UDP 打洞失败会自动尝试 TCP 直连回退；若 TCP 也被过滤则返回诊断报告。框架不做中继兜底。

@@ -2,7 +2,14 @@
 
 Go 编写的跨平台 P2P 通信框架：类向日葵的身份 ID + KEY 验证模型，验证通过后**完全脱离服务器**点对点通信。数据优先承载于 UDP（UDP 打洞失败自动回退 TCP 直连），信令使用 UDP；内置自研可靠传输层（对标 TCP 语义）、端到端加密、大文件断点续传、内置 Web 管理台、swarm 群组 P2P 加速下载。
 
-> 设计文档：[DESIGN.md](DESIGN.md)。二次开发接口：[API.md](API.md)。开发维护：[DEVELOPMENT.md](DEVELOPMENT.md)。协议字节级：[PROTOCOL.md](PROTOCOL.md)。平台重点：**Windows / Linux**（Android 延后）。
+> 设计文档：[DESIGN.md](DESIGN.md)。二次开发接口：[API.md](API.md)。开发维护：[DEVELOPMENT.md](DEVELOPMENT.md)。协议字节级：[PROTOCOL.md](PROTOCOL.md)。
+> **全景文档层：[docs/](docs/README.md)**（[架构](docs/01-architecture.md) / [模块](docs/02-modules.md) / [协议实现对照](docs/03-protocol.md) / [功能台账](docs/04-features.md) / [接口全清单](docs/05-api-surface.md) / [构建发布](docs/06-build-test-release.md) / [部署运维](docs/07-operations.md) / [隐性约束](docs/08-invariants-and-traps.md) / [文档契约](docs/09-doc-maintenance.md) / [升级迁移](docs/10-upgrade-migration.md) / [管理台](docs/11-admin-console.md)）。
+> **管理台前端：[web/](web/README.md)**（Vite + Vue 3 + TypeScript + Tailwind + ECharts；构建产物 `pkg/server/web/dist/` 已提交，`go build` 无需 Node）。
+> 平台重点：**Windows / Linux**（Android 延后）。
+> 贡献须同步文档：`python scripts/check-docs.py`（功能变更必须；BUG 修复不计）。
+>
+> **文档何时必须改**：功能新增/调整/下线 → 必改（`docs/04` 台账 + 对应层）；纯 BUG 修复 → 不改。
+> 完整映射表见 [docs/09-doc-maintenance.md](docs/09-doc-maintenance.md)，机械校验已内置 CI（导出符号 / HTTP 路由 / CLI 命令 / 配置字段 / 相对链接）。
 
 ## 交付物（只有两个程序）
 
@@ -42,8 +49,12 @@ sendfile D:\video\big.iso        # 大文件：流式、进度、SHA-256 校验�
 客户端命令：`connect <ID> <KEY>` / `send <文本>` / `ack <文本>` / `sendfile <路径>` /
 `download <URL> [群组] [SHA256]`（P2P 加速下载；进度实时显示 P2P/HTTP 块数；
 SHA256 可选——提供则内容锚定并整包校验，留空跟随服务器上最新同 URL 文件）/
-`share <文件路径> [源URL] [群组]`（做种共享；源URL 登记进清单，供下载方做 HTTP 兜底，留空=纯 P2P）/
-`shared`（列出本机做种文件）/ `downloads`（任务列表+进度）/ `cancel <任务号>` / `sessions` / `use <序号>` / `close` / `quit`。
+`share <文件路径> [源URL] <群组>`（做种共享；**群组密钥必填**——它是 swarm 会话的共享密钥，空群组无法建立 P2P 连接；源URL 可选，登记进清单供下载方做 HTTP 兜底）/
+`shared`（列出本机做种文件）/ `downloads`（任务列表+进度）/ `cancel <任务号>` / `sessions` / `use <序号>` / `close` / `wait` / `quit`。
+
+**非交互模式**（脚本 / CI）：`-exec "cmd; cmd"` 按序执行后退出，配合 `wait` 可常驻做种。
+`p2pserver -version` / `p2pnode -version` 打印构建与协议版本；服务器另提供无鉴权的
+`GET /healthz`（供 LB / k8s probe，不返回业务数据）。
 下载完成的文件自动成为做种源：第二个节点下载同一 URL 时自动从第一个节点 P2P 拉块。
 P2P 拉不到的块（对端离线/未持有/缺块）由**下载方自己**从 HTTP 源兜底补齐：优先任务提供的 URL，
 否则自动采用清单里共享方登记的源 URL。
@@ -62,12 +73,30 @@ P2P 拉不到的块（对端离线/未持有/缺块）由**下载方自己**从 
 
 > `admin_password` 支持明文（首次加载自动迁移为 SHA-256 哈希）；示例中的 `CHANGE_ME` 请替换为自己的密码。config.json 含密码哈希，已加入 .gitignore，不入库。
 
-浏览器打开 `http://服务器IP:9100`（Vue3 + Bootstrap 内嵌于二进制，离线可用）：设备列表（在线状态/NAT/地址）、
-历史事件（注册/上线/连接/管理操作）、swarm 文件共享与流量详情、配置编辑、设备下线/解封/删除、一键重启。
-默认密码 `admin123`，请尽快在管理台修改。
+浏览器打开 `http://服务器IP:9100`（Vue 3 SPA 内嵌于二进制，离线可用），支持**两类角色登录**：
+
+| 角色 | 登录凭据 | 能做什么 |
+|---|---|---|
+| 系统管理员 | `admin_password`（默认 `admin123`） | 全部设备、全部群组、swarm 全局视图、配置编辑、重启、清理 |
+| 群组管理员 | 群组管理密码（创建群组时返回） | **仅本群组**的节点/文件/P2P 流量、改本群组密码 |
+
+系统管理员页面：总览、群组、设备（在线状态/NAT/地址，下线/解封/删除）、文件共享与流量详情、
+历史事件（注册/上线/连接/管理操作）、性能指标、配置编辑、一键重启；另有 `/ws/*` 实时推送
+（断则自动回退轮询）。群组管理员页面：概览与安全设置。
+详见 [docs/11-admin-console.md](docs/11-admin-console.md)。
+
+**群组是实体**：需先创建才存在（`enforce_group_exist` 默认 true）。
+可在管理台「群组 → ＋新建群组」直接建，**无需客户端调 API**：填群组名、管理密码、
+安全密码（含确认）与验证码即可；也可选择由服务器生成两个 32 位随机密码（强度最高，
+创建后一次性展示）。服务器只存哈希。
+
+公开的创建端点自带**算术验证码**（一次性、绑 IP、3 分钟过期），并在配置了
+`group_create_key` 时要求匹配——两者是叠加的两道闸，防"密钥泄漏后批量抢注群组名"。
+配置 `tls_cert` + `tls_key` 即启用 HTTPS/WSS（只配一项拒绝启动）。
 其他客户端参数：`-latency`（低延迟模式）、`-auto-reconnect`（断线自动重连续传）、
 `-keylen 4~8`（本次注册身份的 KEY 长度，默认 6）。
-除 config.json 外服务器零落盘：设备/事件/指标/swarm 全内存，重启即重置。
+**协议状态**零落盘：设备/事件/指标/swarm 全内存，重启即重置。
+服务器只落两个文件：`config.json`（0600）与 `groups.db`（群组与管理员凭据，SQLite，`group_db` 可改路径）。
 > Windows 首次运行 `p2pnode` 会弹出防火墙授权提示，请选择"允许访问"，否则无法被连入。
 
 ## 工作原理
@@ -152,7 +181,7 @@ go build -buildmode=c-shared -o libp2p.so ./cgo      # Linux
 # 或直接运行 scripts/build-dll.cmd
 ```
 
-导出函数（32 个公开 `p2p_*` 符号）：`p2p_version / p2p_version_string / p2p_node_start / p2p_set_api_secret / p2p_node_start_id / p2p_node_stop / p2p_node_id / p2p_node_key / p2p_node_nat / p2p_connect / p2p_send / p2p_send_with_ack / p2p_broadcast_message / p2p_send_file / p2p_download_file / p2p_download_file_sha / p2p_download_cancel / p2p_share_file / p2p_set_upload_limit / p2p_set_download_limit / p2p_set_swarm_keys / p2p_group_members / p2p_set_download_workers / p2p_close_session / p2p_close_peer / p2p_disconnect_all / p2p_rotate_key / p2p_poll_event / p2p_set_callbacks / p2p_get_stats / p2p_diagnose / p2p_last_error`。
+导出函数（33 个公开 `p2p_*` 符号）：`p2p_version / p2p_version_string / p2p_node_start / p2p_set_api_secret / p2p_node_start_id / p2p_node_stop / p2p_node_id / p2p_node_key / p2p_node_nat / p2p_connect / p2p_send / p2p_send_with_ack / p2p_broadcast_message / p2p_send_file / p2p_download_file / p2p_download_file_sha / p2p_download_cancel / p2p_share_file / p2p_set_upload_limit / p2p_set_download_limit / p2p_set_swarm_keys / p2p_ensure_group / p2p_group_members / p2p_set_download_workers / p2p_close_session / p2p_close_peer / p2p_disconnect_all / p2p_rotate_key / p2p_poll_event / p2p_set_callbacks / p2p_get_stats / p2p_diagnose / p2p_last_error`。
 
 `p2p_*_impl` 仅是 cgo 内部实现符号，不属于发布 ABI。`cgo/p2p.h` 是稳定 public header；`scripts/build-all.sh` 生成 DLL 后把它复制为 `dist/p2p-windows-amd64.h` 和 `dist/p2p-windows-386.h`，自动生成头另存为对应的 `.generated.h`。
 
@@ -176,14 +205,21 @@ pkg/session          会话：握手/心跳/多通道/消息/文件
 pkg/rudp             可靠 UDP 传输层（seq/ack/sack/重传/窗口/拥塞）
 pkg/natdisco         NAT 检测 / 打洞 / 诊断报告
 pkg/signaling        信令客户端
-pkg/server           信令服务器实现
+pkg/server           信令服务器实现 + Web 管理台 + swarm tracker
 pkg/secure           加密：Argon2id/X25519/HMAC/AES-GCM
-pkg/endpoint         单 socket 复用与分发
-pkg/wire             线上包格式
+pkg/endpoint         单 socket 复用与分发（UDP + TCP 流适配）
+pkg/wire             线上包格式（严格解析器）
+pkg/swarm            P2P 群组下载（清单/调度/限速/HTTP 兜底）
+pkg/tcpunch          TCP 直连回退
 pkg/lossy            弱网模拟
-cgo/                 DLL/so 导出层
+cgo/                 DLL/so 导出层（cgo.go + exports_stdcall.c + p2p.h）
 examples/            C / C++ / C# / Python / Java / Go 调用示例 + Linux so 指南
+scripts/             构建 / ABI 检查 / 文档校验 / 冒烟
+易语言示例/           易语言调用示例源码
+docs/                全景文档层（架构/模块/协议/功能台账/接口/运维/陷阱/维护契约）
 ```
+
+各包的职责、不变量与改动影响面见 [docs/02-modules.md](docs/02-modules.md)。
 
 ## 测试
 
@@ -203,7 +239,9 @@ node, _ := api.StartNode(api.Config{Server: "x:9000"})   // 值类型，非指�
 save := node.ExportIdentity()   // 当前身份 blob（含 ID/KEY/密钥对），仅返回内存，框架不落盘
 ```
 
-服务器侧同样零落盘：除 `config.json` 外一切状态（设备、事件、指标、swarm）都在内存，重启即重置。
+服务器侧：**协议状态零落盘**——设备、事件、指标、swarm 登记都在内存，重启即重置。
+但群组实体与管理员凭据（含管理会话）持久化在 `groups.db`（SQLite，`group_db` 可改路径），
+否则服务器一重启群组就得重建、管理员就得全体重新登录。见 [docs/11-admin-console.md](docs/11-admin-console.md#2-后端文件划分)。
 
 ## 身份 ID 与 KEY
 
@@ -226,6 +264,6 @@ save := node.ExportIdentity()   // 当前身份 blob（含 ID/KEY/密钥对）�
 - 双方均为对称 NAT（部分 4G/5G）时打洞会失败（按需求不做中继兜底，返回诊断报告）。
 - 服务器集群暂不支持；对称 NAT + TCP 也被过滤的网络无法直连（诊断报告会指明）。
 - **信令安全（可选，两个开关独立）**：config.json 的 `sig_secure`（防篡改：信令 HMAC 信封）与 `sig_replay`（防重放：时间窗 + nonce 去重，窗口 `sig_replay_min` 分钟）可单独开启或全部关闭。密钥全自动协商：开启任一开关自动生成 `api_secret`（管理台可查看/轮换），客户端启动时从 /api/security 自动获取密钥与服务器时间，密钥不符/包不合法/时间戳过期时由错误应答（`SEC:密钥|窗口|服务器时间`）自动下发并重试，本机时钟偏差也自动校正——对用户与开发者无感，无需调用任何设密钥接口（防篡改强度限于防盲改，防重放完全有效）。
-- **设备累计上传**：下载方向做种方上报贡献；同 IP 互传默认排除（`credit_same_ip: true` 可改为计入）；定期清零以天为单位可配置（`upload_reset_days`，0=不清零，N=每 N 天的 0 点清零），管理台设备页与游客群组页显示下次清零时间。便于按贡献发放奖励。
+- **设备累计上传**：下载方向做种方上报贡献；同 IP 互传默认排除（`credit_same_ip: true` 可改为计入）；定期清零以天为单位可配置（`upload_reset_days`，0=不清零，N=每 N 天的 0 点清零），管理台设备页显示下次清零时间（`/api/group` 也返回 `upload_next_reset`，供自建页面使用）。便于按贡献发放奖励。
 - **客户端版本门槛**：`min_api_version`（低于则拒绝注册）+ `min_ver_msg`（拒绝时下发给最终用户的提示文本），管理台可配置。
-- Web 管理台静态资源（Vue/Bootstrap）已内嵌二进制，离线可用；管理密码以 SHA-256 哈希存于 config.json（0600 权限），请及时修改。
+- 管理台前端（Vue 3 SPA）已内嵌二进制，离线可用；管理密码以 SHA-256 哈希存于 config.json（0600 权限），请及时修改。

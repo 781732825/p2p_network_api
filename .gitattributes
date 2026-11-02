@@ -1,0 +1,32 @@
+# 行尾策略：显式声明，避免依赖各机器的 core.autocrlf。
+#
+# 为什么需要这个文件：CI 的 `ui` 作业会重建前端并把 pkg/server/web/dist/
+# 与仓库里的产物逐字节比对（git diff --quiet）。若产物被 Git 在检出时做
+# LF → CRLF 转换，本地构建出的 LF 文件与仓库里的 CRLF 版本永远不一致，
+# 这个作业就会永久失败且原因极难定位。
+#
+# 规则：
+#   1. 文本源文件统一 LF（Go/前端/脚本/文档），与 Linux CI 一致。
+#   2. 构建产物（dist）**必须按字节保真**，因此标 -text 禁止任何转换。
+#   3. Windows 批处理必须 CRLF，否则 cmd.exe 解析多行标签会出错。
+
+* text=auto eol=lf
+
+# 构建产物：禁止任何行尾转换与文本差异处理
+pkg/server/web/dist/** -text
+
+# Windows 批处理需要 CRLF
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# 二进制
+*.png binary
+*.jpg binary
+*.ico binary
+*.gif binary
+*.webp binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.exe binary
+*.db binary

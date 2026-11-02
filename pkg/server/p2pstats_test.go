@@ -133,7 +133,7 @@ func TestP2PStatsRequiresManagedToken(t *testing.T) {
 		t.Fatalf("unauthorized status=%d, want %d", unauthorized.Code, http.StatusUnauthorized)
 	}
 
-	token := newToken()
+	token := systemToken(t, s)
 	req := httptest.NewRequest(http.MethodGet, "/api/p2p-stats", bytes.NewReader(nil))
 	req.Header.Set("X-Auth-Token", token)
 	authorized := httptest.NewRecorder()

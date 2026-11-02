@@ -27,11 +27,25 @@ func startSigTestServer(t *testing.T) *net.UDPAddr {
 		t.Fatal(err)
 	}
 	ready := make(chan int, 1)
+	inst := make(chan *Server, 1)
 	go func() {
-		_ = Run(Config{Port: udpPort, ConfigPath: cfgPath, Ready: func(p int) { ready <- p }, Logf: func(string, ...any) {}})
+		_ = Run(Config{
+			Port: udpPort, ConfigPath: cfgPath,
+			Ready:    func(p int) { ready <- p },
+			Instance: func(s *Server) { inst <- s },
+			Logf:     func(string, ...any) {},
+		})
 	}()
 	select {
 	case p := <-ready:
+		// 必须关闭：群组库句柄不释放时 Windows 上 TempDir 清理失败
+		t.Cleanup(func() {
+			select {
+			case s := <-inst:
+				s.Close()
+			case <-time.After(time.Second):
+			}
+		})
 		return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: p}
 	case <-time.After(5 * time.Second):
 		t.Fatal("server start timeout")

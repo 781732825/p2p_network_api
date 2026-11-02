@@ -7,7 +7,11 @@ cd "$(dirname "$0")/.."
 OUT=dist
 rm -rf "$OUT"
 mkdir -p "$OUT"
-LDFLAGS="-s -w"
+# 版本信息注入（`-version` 与 /healthz 展示）。优先用 git 描述，无 git 时退化为日期。
+VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}"
+COMMIT="${COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo '')}"
+BUILD_TIME="${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+LDFLAGS="-s -w -X p2p/pkg/buildinfo.Version=$VERSION -X p2p/pkg/buildinfo.Commit=$COMMIT -X p2p/pkg/buildinfo.BuildTime=$BUILD_TIME"
 
 # ABI contract check: wrapper names are public p2p_* names; *_impl names are
 # internal cgo entry points and must never appear in the maintained header.

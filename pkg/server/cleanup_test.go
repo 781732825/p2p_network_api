@@ -3,7 +3,9 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -152,7 +154,7 @@ func TestApiCleanupRequiresAuth(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/api/cleanup", nil)
-	req.Header.Set("X-Auth-Token", newToken())
+	req.Header.Set("X-Auth-Token", systemToken(t, s))
 	ok := httptest.NewRecorder()
 	mux.ServeHTTP(ok, req)
 	if ok.Code != http.StatusOK {
@@ -163,10 +165,87 @@ func TestApiCleanupRequiresAuth(t *testing.T) {
 	}
 
 	getReq := httptest.NewRequest(http.MethodGet, "/api/cleanup", nil)
-	getReq.Header.Set("X-Auth-Token", newToken())
+	getReq.Header.Set("X-Auth-Token", systemToken(t, s))
 	get := httptest.NewRecorder()
 	mux.ServeHTTP(get, getReq)
 	if get.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET 状态=%d，应 405", get.Code)
+	}
+}
+
+// Close 必须等到后台常驻循环退出，而不是"关完就返回"。
+//
+// 为什么重要：Close 返回后调用方会立刻释放端口、删临时目录、退出进程。
+// 若 gcLoop 还在跑，它可能往已关闭的 groupDB 查询（ErrClosed），
+// 或者 tcpObserveLoop 还在 Accept 已关闭的 listener 上——在测试里这表现为
+// 偶发的 "use of closed network connection" 噪声，在生产里是退出时的竞态。
+func TestCloseWaitsForBackgroundLoops(t *testing.T) {
+	fc := defaultConfig()
+	fc.GroupDB = filepath.Join(t.TempDir(), "groups.db")
+	s := newOpsTestServer(fc)
+
+	var ran atomic.Int32
+	blocked := make(chan struct{})
+	s.goBG(func() {
+		ran.Add(1)
+		<-blocked // 模拟一个慢循环
+	})
+
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.Close()
+	}()
+	select {
+	case <-done:
+		t.Fatal("Close 不应在后台循环退出前返回")
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(blocked)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("循环退出后 Close 应尽快完成")
+	}
+	if ran.Load() != 1 {
+		t.Fatalf("循环应执行 1 次，实际 %d", ran.Load())
+	}
+	if el := time.Since(start); el > 2*time.Second {
+		t.Errorf("关闭耗时过长: %v", el)
+	}
+}
+
+// 超时必须兜底：某个循环卡死不return，Close 也要在 closeWaitTimeout 后返回。
+func TestCloseTimeoutOnStuckLoop(t *testing.T) {
+	s := newOpsTestServer(defaultConfig())
+	never := make(chan struct{})
+	defer close(never)
+	s.goBG(func() { <-never }) // 永不退出
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.closing.Store(true)
+		s.waitBackground(100 * time.Millisecond)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitBackground 超时后应返回，不得无限等待")
+	}
+}
+
+// 进入关闭流程后不得再启动新循环（避免 Add/Wait 竞争）。
+func TestGoBGRefusesAfterClosing(t *testing.T) {
+	s := newOpsTestServer(defaultConfig())
+	s.closing.Store(true)
+
+	var ran atomic.Bool
+	s.goBG(func() { ran.Store(true) })
+	time.Sleep(50 * time.Millisecond)
+	if ran.Load() {
+		t.Error("已进入关闭流程时不应再启动后台循环")
 	}
 }
