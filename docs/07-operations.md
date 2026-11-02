@@ -80,8 +80,14 @@ WorkingDirectory=/opt/p2p
 ExecStart=/opt/p2p/p2pserver -config /opt/p2p/config.json
 Restart=on-failure
 RestartSec=3
-# 仅写 config.json，其余全内存
+# 落盘清单：config.json（含密码哈希）+ groups.db（群组与管理会话，SQLite 会另建
+# -wal/-shm）。协议状态（设备/事件/指标/swarm）全内存，重启即清，无需落盘。
+# 因此本目录必须是可写的；挂只读卷会导致群组库降级到内存模式（重启丢群组）。
 ReadWritePaths=/opt/p2p
+# 优雅关闭：程序收到 SIGTERM 后关监听、等后台循环退出（上限 3s），
+# 默认 90s 的 TimeoutStopSec 足够；不要设成比 3s 更小的值，
+# 否则 systemd 会先 SIGKILL，在途的 SQLite 写入可能被截断。
+TimeoutStopSec=15
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -91,6 +97,37 @@ WantedBy=multi-user.target
 ```
 
 > `ProtectSystem=strict` 下必须显式 `ReadWritePaths`，否则配置保存与自动密钥生成会失败。
+
+### 3.2.1 健康检查（liveness / readiness）
+
+```bash
+curl -fsS http://127.0.0.1:9100/healthz            # liveness
+curl -fsS http://127.0.0.1:9100/healthz?ready=1    # readiness
+```
+
+两者**刻意不同**，不要混用：
+
+| 端点 | 群组库降级时 | 为什么 |
+|---|---|---|
+| `/healthz` | 200 + `group_storage:"degraded"` | 进程仍在正常服务信令。返回 5xx 会让 k8s 反复重启一个"其实还能干活"的实例，而重启治不好坏掉的库文件，只会让内存里的群组数据也消失 |
+| `/healthz?ready=1` | **503** | "不该让新请求进来"的正确表达，把实例摘出流量 |
+
+`group_storage` 的三个取值：
+
+| 值 | 含义 | 要做什么 |
+|---|---|---|
+| `ok` | 磁盘库正常 | 无 |
+| `degraded` | 磁盘库打不开，跑在内存库 | **群组重启即丢、准入临时 fail-open**。查 `groups.db` 的权限/损坏/磁盘满，修好后重启 |
+| `unused` | 群组功能未启用（无存储实例） | 无 |
+
+k8s 配置示例：
+
+```yaml
+livenessProbe:
+  httpGet: { path: /healthz, port: 9100 }
+readinessProbe:
+  httpGet: { path: /healthz?ready=1, port: 9100 }
+```
 
 ### 3.3 反向代理（可选，为管理台加 TLS）
 
@@ -111,9 +148,32 @@ server {
 }
 ```
 
-> **注意**：`clientIP` / `publicLimit` 用的是连接的 `RemoteAddr`，不读 `X-Forwarded-For`。
-> 走反代后所有请求来源 IP 相同，登录防爆破与公开端点限流会作用于反代本身——
-> 要么只对管理台（`/api/*`）走反代、tracker 直连暴露，要么接受限流粒度变粗。
+> **必须同时配置 `trusted_proxies`**，否则上面那行 `X-Real-IP` 是白写的：
+> `clientIP` 默认只读连接的 `RemoteAddr`，走反代后所有请求的来源 IP 都是反代地址，
+> 于是三件事同时退化：
+>
+> | 退化 | 后果 |
+> |---|---|
+> | 登录防爆破 | 一个人的连续错误密码会锁死**全部**用户 10 分钟 |
+> | 公开端点限流 | 全站共享 60 次/分，第 61 个请求的人被拒 |
+> | 验证码配额 | 单 IP 上限 32 → 全站只有 32 个并发建群名额 |
+> | 事件日志 `actor_addr` | 全是反代地址，事后无法定位来源 |
+>
+> 配法（`config.json`，CIDR 或单 IP，多个用逗号分隔在数组里）：
+>
+> ```json
+> { "trusted_proxies": ["127.0.0.1/32", "::1/128", "10.0.0.0/8"] }
+> ```
+>
+> **安全前提**：只有在 `RemoteAddr` 命中本列表时才采信 `X-Forwarded-For`。
+> 只写你自己的反代地址，绝不要写 `0.0.0.0/0` —— 那等于让任何人伪造 IP
+> 绕过限流与封禁。留空（默认）= 完全不信任该头，行为与旧版一致。
+>
+> 解析顺序从右往左（跳过命中列表的跳，取第一个非信任地址）：
+> 客户端自带的左侧伪造段不会被采信。
+> 非法 XFF 段会退回 `RemoteAddr`，不会让一段垃圾字符串独占限流配额。
+>
+> 管理台「配置」页也可编辑该项（逗号分隔），无需手改 config.json。
 
 客户端需要访问 tracker（默认 `http://<server host>:9100`）。若改走反代，必须显式设置
 `Config.TrackerURL` / CLI `-tracker` / DLL 侧对应参数。

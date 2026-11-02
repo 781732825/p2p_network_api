@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, defineAsyncComponent, ref } from 'vue'
 import StatCard from '../../components/StatCard.vue'
-import Chart from '../../components/Chart.vue'
+// 异步加载：echarts 约 537KB，是首屏 JS 的最大头。
+// 静态 import 会把它拉进路由组件的依赖图，即使只打开登录页也要下完。
+// 图表只在「性能指标」页可见，延后到真正渲染时才拉。
+const Chart = defineAsyncComponent(() => import('../../components/Chart.vue'))
 import { ok, fmtBytes, fmtTime } from '../../lib/api'
 import { usePolling } from '../../lib/usePolling'
 

@@ -36,6 +36,11 @@ const numFields = [
   ['upload_reset_days', '上传清零周期（天）'],
   ['sig_replay_min', '防重放窗口（分钟）'],
   ['memory_cleanup_hours', '清理间隔（小时）'],
+  // swarm 容量上限：开放模式下可无鉴权登记，必须设上限防内存耗尽；
+  // 但合理规模随部署而变（几台机器的内网 vs 上千节点公网）。
+  // 此前只能手改 config.json（文档声称"已可配置"，UI 却没有入口）。
+  ['swarm_max_files', 'swarm 文件清单上限（0=默认 5000）'],
+  ['swarm_max_chunks', '单清单块数上限（0=默认 100000）'],
 ] as const
 
 const strFields = [
@@ -47,10 +52,15 @@ const strFields = [
   ['min_ver_msg', '低版本拒绝信息'],
 ] as const
 
+// trusted_proxies 是字符串数组，输入框只能编辑字符串：
+// 载入时 join，保存时按逗号拆回数组。
+const trustedProxiesText = ref('')
+
 async function load() {
   loading.value = true
   try {
     const j = await ok<Cfg>('system', '/api/config')
+    trustedProxiesText.value = Array.isArray(j.trusted_proxies) ? j.trusted_proxies.join(', ') : ''
     // admin_password 后端脱敏返回空串；不回填以免误覆盖
     j.admin_password = ''
     cfg.value = j
@@ -77,6 +87,10 @@ async function save() {
   try {
     const body = { ...cfg.value }
     body.swarm_group_keys = swarmKeys.value
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    body.trusted_proxies = trustedProxiesText.value
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean)
@@ -171,6 +185,18 @@ async function restart() {
           <label class="label">{{ label }}</label>
           <input v-model="cfg[k]" class="input" />
         </div>
+      </div>
+
+      <!-- 反向代理信任来源（数组）。用逗号分隔编辑，保存时拆成数组。 -->
+      <div class="mt-3">
+        <label class="label">信任的反向代理（IP 或 CIDR，逗号分隔）</label>
+        <input v-model="trustedProxiesText" class="input font-mono text-sm"
+               placeholder="留空 = 不信任 X-Forwarded-For；例：127.0.0.1/32, 10.0.0.0/8" />
+        <p class="mt-1 text-xs text-slate-400">
+          只在来源 IP 命中本列表时才采信 <code class="font-mono">X-Forwarded-For</code>。
+          填 <code class="font-mono">0.0.0.0/0</code> 等于让任何人伪造 IP 绕过限流与封禁。
+          不配置时反代部署下所有客户端共用一个限流桶（登录锁定会误伤全员）。
+        </p>
       </div>
       <div class="mt-3 grid gap-1 sm:grid-cols-2">
         <label v-for="[k, label] in boolFields" :key="k" class="flex items-center gap-2 text-sm">

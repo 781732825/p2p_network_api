@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed, defineAsyncComponent, watch } from 'vue'
 import StatCard from '../../components/StatCard.vue'
-import Chart from '../../components/Chart.vue'
+// 异步加载：总览页的图表是次要信息（数字卡片才是主体）。
+// 让 echarts 延迟到首个图表渲染时才加载，登录后首屏更快。
+const Chart = defineAsyncComponent(() => import('../../components/Chart.vue'))
 import { ok, fmtBytes, type Overview, type AdminGroupsResp } from '../../lib/api'
 import { usePolling } from '../../lib/usePolling'
 import { adminSnapshot } from '../../lib/store'

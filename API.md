@@ -368,7 +368,9 @@ python scripts/check-abi.py   # 比较 exports_stdcall.c 与 p2p.h，拒绝 *_im
 
 - `POST /api/login` 携带 `{"password":"admin123"}` → 返回 `{"token":"..."}`。
 - 后续请求头携带 `X-Auth-Token: <token>`。
-- Token 24 小时有效；`/api/group` 与 `/api/security` 免认证。
+- Token 24 小时有效。群组管理员用另一套：`X-Group-Token`（见 4.4.1）。
+- 免认证端点：`/api/group?qz=`、`/api/group/exists`、`/api/group/captcha`、
+  `/api/group/create`、`/api/group/login`、`/api/group/recover`、`/api/security`、`/healthz`。
 
 ### 4.2 管理接口清单
 
@@ -402,7 +404,78 @@ GET /api/group?qz=<群组名>&size=100&page=1[&sort=uploaded_desc]
 - 免认证，只返回**当前群组**内的数据（成员、文件、群组汇总），不含全局统计与 KEY。
 - `sort=uploaded_desc`：成员按当前群组 P2P 上传降序。
 
-### 4.4 信令安全协商接口
+### 4.4 群组管理接口（需先创建群组）
+
+群组的完整生命周期。**注意与 4.3 的区别**：`/api/group?qz=` 是只读的公开查询，
+本节是群组管理员自己的后台（需要群组会话 token）。
+
+#### 4.4.1 群组会话认证
+
+| 端点 | 方法 | 认证 | 说明 |
+|---|---|---|---|
+| `/api/group/captcha` | GET | 无 | 取人机校验题 → `{challenge, question, expires_in}` |
+| `/api/group/create` | POST | 无 | 创建群组（详见下） |
+| `/api/group/login` | POST | 无 | `{group, password}` → `{token, group, note, expires_at}` |
+| `/api/group/logout` | POST | 群组 | 吊销当前群组会话 |
+| `/api/group/recover` | POST | 无 | `{group, security_password}` → `{admin_password}`（重置管理密码） |
+
+群组会话用 `X-Group-Token` 头（与系统管理员的 `X-Auth-Token` 不同），
+作用域为 `group:<群组名>`，24 小时有效。
+
+#### 4.4.2 群组后台数据
+
+| 端点 | 方法 | 认证 | 说明 |
+|---|---|---|---|
+| `/api/group/overview` | GET | 群组 | 本群组概览（节点/文件/流量/存储） |
+| `/api/group/nodes` | GET | 群组 | 本群组节点列表（含在线状态、NAT、地址） |
+| `/api/group/files` | GET | 群组 | 本群组共享文件列表 |
+| `/api/group/file/delete` | POST | 群组 | 删除本群组的一个文件登记 `{file_key}` |
+| `/api/group/password` | POST | 群组 | 改管理密码 `{old_password, new_password}` |
+| `/api/group/security` | POST | 群组 | 改安全密码 `{old_password, new_password}`（≥8 字符） |
+
+#### 4.4.3 系统管理员的群组管理
+
+| 端点 | 方法 | 认证 | 说明 |
+|---|---|---|---|
+| `/api/admin/groups` | GET | 系统 | 全部群组列表（`?q=` 关键词过滤） |
+| `/api/admin/group/disable` | POST | 系统 | 禁用群组 `{group}`（**同时吊销该群组全部会话**） |
+| `/api/admin/group/enable` | POST | 系统 | 启用群组 `{group}` |
+| `/api/admin/group/delete` | POST | 系统 | 删除群组 `{group}`（不可逆，连带清除文件登记） |
+| `/api/admin/group/reset-password` | POST | 系统 | 强制重置管理密码 `{group}`（不需要安全密码） |
+| `/api/admin/group/note` | POST | 系统 | 改备注 `{group, note}` |
+
+#### 4.4.4 创建群组
+
+```
+GET  /api/group/captcha  →  {"challenge":"...","question":"37 + 58 = ?","expires_in":180}
+
+POST /api/group/create
+{
+  "name": "mygroup",
+  "note": "可选备注",
+  "create_key": "服务器配置了 group_create_key 时必填",
+  "captcha_id": "<上一步的 challenge>",
+  "captcha_answer": 95,
+  "admin_password": "至少8位",      // 可选：留空则由服务器生成
+  "security_password": "至少8位"    // 可选：必须与 admin_password 同时给或同时不给
+}
+→ {"ok":true,"group":"mygroup","generated":false}
+```
+
+**双密码模型**：管理密码用于登录群组后台；安全密码**只能用于重置管理密码，不能登录**。
+两者分离的意义是：只有一个密码时，泄漏即等于永久失控（攻击者改完密码原主无法恢复）。
+
+| 场景 | 响应 | 说明 |
+|---|---|---|
+| 自选密码（`generated:false`） | **不回显密码** | 用户自己知道，没必要在响应里多留一份明文 |
+| 服务器生成（`generated:true`） | 回显 `admin_password` + `security_password` | 只出现这一次，服务器只存哈希 |
+
+**校验顺序**（失败码）：验证码(400) → 创建密钥(403) → 密码约束(400) → 名称合法性(400) → 重名(409)。
+
+**验证码**：一次性（验证后立即销毁，无论对错）、绑定提交 IP、3 分钟过期、单 IP 最多同时持 32 个。
+它是公开端点的第二道闸——`group_create_key` 一旦泄漏就没了，验证码让脚本每次都要付代价。
+
+### 4.5 信令安全协商接口
 
 ```
 GET /api/security  →  {"enabled":bool,"secure":bool,"replay":bool,"window_min":int,"secret":"...","server_now":unix}   # 客户端按 enabled/secure/replay/window_min/secret/server_now 解码
@@ -410,7 +483,7 @@ GET /api/security  →  {"enabled":bool,"secure":bool,"replay":bool,"window_min"
 
 客户端启动时自动获取；密钥不符时由服务器错误应答（`SEC:密钥|窗口|服务器时间`）自动下发并重试，全程对开发者无感。
 
-### 4.5 swarm tracker HTTP 端点
+### 4.6 swarm tracker HTTP 端点
 
 P2P 加速下载/做种使用的 tracker 接口（客户端自动调用；Web 关闭时随 tracker-only 模式仍可用，端口同 `web_port`）。
 

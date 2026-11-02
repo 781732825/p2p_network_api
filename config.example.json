@@ -26,6 +26,7 @@
   "tls_cert": "",
   "tls_key": "",
   "group_create_key": "",
+  "trusted_proxies": [],
   "swarm_max_files": 5000,
   "swarm_max_chunks": 100000
 }

@@ -47,6 +47,20 @@ type FileConfig struct {
 	// 但合理的规模随部署而变（几台机器的内网 vs 上千节点的公网），所以做成可配。
 	SwarmMaxFiles  int `json:"swarm_max_files"`  // 可登记的文件清单总数（默认 5000）
 	SwarmMaxChunks int `json:"swarm_max_chunks"` // 单个清单的块数上限（默认 100000）
+	// TrustedProxies 反向代理的信任来源（CIDR 列表）。
+	//
+	// 为什么需要：clientIP 默认只读连接的 RemoteAddr。走反代后所有请求的
+	// RemoteAddr 都是反代地址，于是"按 IP"的所有机制退化为全局单桶：
+	// 登录防爆破会因一个人的错误密码锁死全部用户，公开端点限流也会互相挤占。
+	//
+	// 安全约束（必须理解才能安全配置）：只有在 RemoteAddr **命中**本列表时才
+	// 采信 X-Forwarded-For。否则任何人都能伪造该头绕过限流与封禁。
+	// 留空（默认）= 完全不信任该头，行为与旧版一致。
+	//
+	// 取值：解析顺序从右往左，跳过命中本列表的跳数，取第一个非信任地址
+	// （标准做法：右侧才是最近的代理追加的）。
+	TrustedProxies []string `json:"trusted_proxies"`
+
 	// EnforceGroupExistExplicit 记录 config.json 里是否**显式**写过
 	// enforce_group_exist。用于区分"用户选定的 true"与"默认值 true"：
 	// 准入安全网只在后者降级，绝不覆盖用户的明确选择。

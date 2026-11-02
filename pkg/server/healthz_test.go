@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -82,5 +84,112 @@ func TestHealthz(t *testing.T) {
 	webMux.ServeHTTP(rec, req)
 	if rec.Code == http.StatusUnauthorized {
 		t.Error("/healthz 被误加了鉴权包装，探活会失效")
+	}
+}
+
+// healthz 必须反映群组库降级，且 liveness 与 readiness 语义分离。
+//
+// 库损坏时进程仍能处理信令，但群组数据不持久、准入临时 fail-open。
+// 若这里只返回 200，监控系统永远发现不了；
+// 若一律返回 5xx，k8s 会反复重启一个"其实还能干活"的实例，
+// 而重启治不好坏掉的库文件，只会让内存里的群组数据也消失。
+func TestHealthzGroupStorageDegraded(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "groups.db")
+	if err := os.WriteFile(dbPath, []byte("not a sqlite file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fc := defaultConfig()
+	fc.GroupDB = dbPath
+	s := newOpsTestServer(fc)
+	if !s.groupStore().Memory() {
+		t.Skip("此环境未能触发降级")
+	}
+
+	mux := http.NewServeMux()
+	s.mountWebRoutes(mux)
+
+	get := func(url string) (int, map[string]any) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
+		var m map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &m)
+		return rec.Code, m
+	}
+
+	// liveness：仍 200（进程在服务），但明确标出降级
+	code, body := get("/healthz")
+	if code != http.StatusOK {
+		t.Errorf("liveness 应 200（避免重启循环），实际 %d", code)
+	}
+	if body["group_storage"] != "degraded" {
+		t.Errorf("group_storage 应为 degraded，实际 %v", body["group_storage"])
+	}
+	if body["degraded"] != true {
+		t.Errorf("应标 degraded:true，实际 %v", body["degraded"])
+	}
+
+	// readiness：503（摘出流量）
+	code, body = get("/healthz?ready=1")
+	if code != http.StatusServiceUnavailable {
+		t.Errorf("readiness 应 503，实际 %d", code)
+	}
+	if body["ok"] != false {
+		t.Errorf("readiness 失败时 ok 应为 false，实际 %v", body["ok"])
+	}
+}
+
+// 正常库：两种情况都 200，且 group_storage 为 ok。
+func TestHealthzGroupStorageOK(t *testing.T) {
+	fc := defaultConfig()
+	fc.GroupDB = filepath.Join(t.TempDir(), "groups.db")
+	s := newOpsTestServer(fc)
+	// Windows 上不关句柄会让 t.TempDir 清理失败
+	t.Cleanup(func() { s.closeGroupStore() })
+	if _, err := s.groupStore().Create("g", "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	s.mountWebRoutes(mux)
+	for _, url := range []string{"/healthz", "/healthz?ready=1"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s 应 200，实际 %d", url, rec.Code)
+		}
+		var m map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &m)
+		if m["group_storage"] != "ok" {
+			t.Errorf("%s: group_storage 应为 ok，实际 %v", url, m["group_storage"])
+		}
+		if _, has := m["degraded"]; has {
+			t.Errorf("%s: 正常状态不应带 degraded 字段", url)
+		}
+	}
+}
+
+// healthz 不得触发群组库惰性打开（那会在探活路径上做磁盘 I/O）。
+func TestHealthzDoesNotOpenStore(t *testing.T) {
+	fc := defaultConfig()
+	fc.GroupDB = filepath.Join(t.TempDir(), "groups.db")
+	s := newOpsTestServer(fc)
+	// 不调用 groupStore()，先确认未打开
+	s.groupStoreMu.RLock()
+	before := s.groupDB
+	s.groupStoreMu.RUnlock()
+	if before != nil {
+		t.Skip("该构造已打开库")
+	}
+
+	mux := http.NewServeMux()
+	s.mountWebRoutes(mux)
+	mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
+
+	s.groupStoreMu.RLock()
+	after := s.groupDB
+	s.groupStoreMu.RUnlock()
+	if after != nil {
+		t.Error("healthz 不应触发群组库打开（探活路径不能做磁盘 I/O）")
 	}
 }

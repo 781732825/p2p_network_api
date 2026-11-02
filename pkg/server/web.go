@@ -222,10 +222,10 @@ func randHex(n int) string {
 // 这些端点有 O(设备数/清单数) 计算，无限速时可被脚本批量拉取拖慢信令。
 func (s *Server) publicLimit(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			host = r.RemoteAddr
-		}
+		// 用 s.clientIP 而非 RemoteAddr：反代部署下 RemoteAddr 是反代地址，
+		// 用它当限流键会让全部客户端共用一个 60/min 的桶
+		// （第 61 个请求的人被拒，即使他自己一个请求都没发）。
+		host := s.clientIP(r)
 		if host != "" && s.webRL != nil && !s.webRL.allow("http|"+host, 60, time.Minute) {
 			http.Error(w, `{"error":"too many requests"}`, http.StatusTooManyRequests)
 			return
@@ -247,10 +247,7 @@ func (s *Server) publicLimit(next http.HandlerFunc) http.HandlerFunc {
 // tracker 在开放模式（未配置群组白名单）下无任何鉴权，限流是唯一的第一道防线。
 func (s *Server) trackerLimit(write bool, next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			host = r.RemoteAddr
-		}
+		host := s.clientIP(r)
 		limit := 300
 		kind := "read"
 		if write {
@@ -391,16 +388,8 @@ func (g *loginGuard) cleanup() {
 	}
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
-
 func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	if s.loginGuard.locked(ip) {
 		// 锁定态不逐请求记事件：单 IP 洪泛此前可无限刷事件环、
 		// 挤掉真实事件（限流由外层 publicLimit 兜底，此处只做静默拒绝）

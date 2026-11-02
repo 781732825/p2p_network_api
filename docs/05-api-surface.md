@@ -302,7 +302,8 @@ python scripts/check-abi.py    # 比对 exports_stdcall.c 公开 wrapper 与 p2p
 
 | 路由 | 方法 | 说明 |
 |---|---|---|
-| `/healthz` | GET / HEAD | 健康检查：`{ok,status,run_id,uptime_sec,go_version,version[,commit]}`。**无需鉴权**；不返回设备数/KEY/地址/端口/配置；`Cache-Control: no-store`；HEAD 无 body；其他方法 405。管理台与 tracker-only 模式**都**挂载 |
+| `/healthz` | GET / HEAD | 健康检查：`{ok,status,run_id,uptime_sec,go_version,version[,commit],group_storage[,degraded]}`。**无需鉴权**；不返回设备数/KEY/地址/端口/配置；`Cache-Control: no-store`；HEAD 无 body；其他方法 405。管理台与 tracker-only 模式**都**挂载 |
+| `/healthz?ready=1` | GET / HEAD | **readiness**（与 liveness 分离）。群组库降级时返回 **503** 并把 `ok` 置 false、`status` 置 `degraded`；正常时与 `/healthz` 一致 |
 | `/api/group/exists` | GET | `?qz=<群组名>` → `{allowed, registered, enforce}`。**只返回布尔值**，供客户端加入前校验；`allowed` 已包含开放模式/白名单放行 |
 | `/api/group/captcha` | GET | → `{challenge, question, expires_in}`。算术题，如 `37 + 58 = ?`。**一次性、绑 IP、3 分钟过期**；单 IP 最多同时持 32 个 |
 | `/api/group/create` | POST | `{name, note, create_key, captcha_id, captcha_answer, admin_password?, security_password?}` → `{group, generated, admin_password?, security_password?}` |
@@ -478,6 +479,7 @@ python scripts/check-abi.py    # 比对 exports_stdcall.c 公开 wrapper 与 p2p
 | `tls_cert` | string | `""` | TLS 证书路径。与 `tls_key` **同时非空**才启用 HTTPS，只配一项则拒绝启动 |
 | `tls_key` | string | `""` | TLS 私钥路径 |
 | `group_create_key` | string | `""` | 创建群组所需密钥。**留空 = 任何人可创建**（存在群组名抢注风险）；非空时 `/api/group/create` 必须携带匹配的 `create_key` |
+| `trusted_proxies` | string[] | `[]` | 反向代理信任来源（IP 或 CIDR）。**留空 = 完全不信任 `X-Forwarded-For`**。配置后仅当 `RemoteAddr` 命中本列表才采信该头，从右往左跳过信任跳取真实客户端 IP。影响限流粒度、登录防爆破、验证码配额与事件里的 `actor_addr` |
 | `swarm_max_files` | int | 5000 | ≤0 回退默认；上限 100000 | 可登记的文件清单总数上限。开放模式下登记无鉴权，必须设上限防内存耗尽 |
 | `swarm_max_chunks` | int | 100000 | ≤0 回退默认；上限 1000000 | 单个清单的块数上限（清单块哈希按条目常驻内存） |
 

@@ -105,6 +105,11 @@
 | F-92 | 准入 fail-open 真实生效（故障降级） | ✅ | 靠 `gs.Memory()` 而非不可达的 `gs == nil`；`group_db:":memory:"` 不算故障 | `webgroup.go` `groupAllowed` | `TestAdmissionFailOpenOnStorageFailure` |
 | F-93 | 优雅关闭（等后台循环） | ✅ | `goBG` + `WaitGroup` + 3s 超时；关闭后拒绝新循环 | `server.go` `Close`/`goBG`/`waitBackground` | `TestCloseWaitsForBackgroundLoops` |
 | F-94 | 会话失效全局回落登录页 | ✅ | 401 时清凭据并跳登录（带"会话已失效"提示）；登录页自身的 401 不跳转 | `lib/api.ts` `setUnauthorizedHandler` + `router.ts` | 手工验证（前端） |
+| F-95 | 反向代理来源 IP（`trusted_proxies`） | ✅ | 仅当 `RemoteAddr` 命中列表才采信 `X-Forwarded-For`，从右往左跳过信任跳。留空=完全不信任 | `server/clientip.go` | `clientip_test.go`（12 个） |
+| F-96 | 健康检查区分 liveness/readiness | ✅ | `/healthz` 恒 200 + `group_storage` 字段；`/healthz?ready=1` 降级时 503 | `server/healthz.go` | `TestHealthzGroupStorage*` |
+| F-97 | 覆盖率门槛（CI） | ✅ | 6 个安全/协议核心包不低于基线（容差 1.5pp） | `scripts/check-coverage.py` | CI `coverage` 步骤 |
+| F-98 | 管理台可配 swarm 容量与反代 | ✅ | 配置页新增 `swarm_max_files`/`swarm_max_chunks`/`trusted_proxies` 输入 | `views/admin/ConfigView.vue` | lint/类型检查 |
+| F-99 | 前端首屏按需加载图表 | ✅ | `Chart` 改 `defineAsyncComponent`；echarts 524KB 移出首屏（700KB→140KB） | `views/admin/*View.vue` | 产物核对 |
 | F-87 | JSON 时间字段统一约定 | ✅ | 时间端点同时给 `*_ts`(绝对 Unix 秒) 与相对秒；`file_key`/`sha256` 同一值的命名区分已文档化 | `webgroup.go`、`web.go` | `TestTimeFieldsConvention` |
 
 ---

@@ -55,6 +55,7 @@ HTTP 的字段级契约见 [05-api-surface.md §3](05-api-surface.md#3-http-接�
 |---|---|
 | 路径 | 配置 `group_db`；留空 = `config.json` 同目录 `groups.db`；`":memory:"` = 不落盘 |
 | 打开时机 | **惰性**：首次用到群组功能才建文件。不用群组的部署不该凭空多一个库文件 |
+| 健康检查 | `/healthz` 恒 200（含 `group_storage` 字段）；`/healthz?ready=1` 降级时 503 |
 | 失败语义 | 只告警不阻断：磁盘库打不开 → 降级到内存库（`Memory()==true`），信令/打洞/tracker 全部不受影响；准入临时 fail-open |
 | 降级可见性 | 三处出口：`/api/admin/groups` 的 `memory_mode`、`/api/group/exists` 的 `storage_degraded`+`allow_reason`、管理台群组页顶部横幅 |
 | 生命周期 | **惰性打开**（首次用到群组功能才建文件）；**关服只关句柄，不删库** |
