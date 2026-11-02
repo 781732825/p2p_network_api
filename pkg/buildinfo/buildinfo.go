@@ -14,6 +14,8 @@ package buildinfo
 import (
 	"fmt"
 	"runtime"
+
+	"p2p/pkg/wire"
 )
 
 var (
@@ -40,7 +42,9 @@ func String() string {
 
 // ProtocolVersion 是线上协议版本，与 buildinfo.Version（发行版本号）无关。
 // 两者不要混用：协议版本变化才意味着不兼容。
-const ProtocolVersion = 1
+//
+// 唯一真源在 pkg/wire.ProtocolVersion——这里只是别名，不要在这里重新定义数值。
+const ProtocolVersion = wire.ProtocolVersion
 
 // Compat 返回 "<发行版本> proto=<协议版本>"，供管理台与日志展示。
 func Compat() string {

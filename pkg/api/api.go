@@ -13,11 +13,13 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"p2p/pkg/buildinfo"
 	"p2p/pkg/endpoint"
 	"p2p/pkg/lossy"
 	"p2p/pkg/natdisco"
@@ -65,6 +67,17 @@ type Config struct {
 	TCPPunchTimeout time.Duration // 默认 10s
 	// 测试/专用网络用：跳过 UDP 打洞阶段，直接走 TCP（UDP 已知被封时可省去等待）
 	DisableUDPPunch bool
+	// MinServerProto 要求服务器/对端的最低协议版本（0 = 不校验，默认）。
+	//
+	// 与服务器的 min_api_version 对称：默认宽松，收紧是显式决策。
+	// 覆盖两处反向校验：
+	//   - HTTP：/api/security 返回的 proto 低于此值时 StartNode 报错
+	//   - P2P 握手：HS1/HS2 里对端声明的 proto 低于此值时握手失败
+	//
+	// 为什么需要：新客户端连上只讲旧协议的服务器后，行为可能诡异
+	// ——比如服务器不返回新字段、不认新端点。明确报错好过静默降级。
+	MinServerProto uint32
+
 	// swarm tracker HTTP 地址（默认从 Server 地址推导 host + :9100）
 	TrackerURL string
 
@@ -137,6 +150,11 @@ type Node struct {
 	swarmBadMu sync.Mutex
 	swarmBad   map[uint32]swarmBadEntry // nodeID → 坏块记录
 	sessCount  atomic.Int32
+	// 服务器协议版本（从 /api/security 读取，0 = 未声明/未获取）。
+	serverProto uint32
+	// serverProtoErr 反向版本校验失败的原因（非 nil 时 StartNode 必须失败）。
+	serverProtoErr error
+	protoMismatch  bool
 	// sessPeer 记录 session.Session → 对端设备 ID。
 	//
 	// 为什么需要：session.Session.ID() 是**随机会话 ID**（握手时生成，
@@ -287,9 +305,15 @@ func StartNode(cfg Config) (*Node, error) {
 	}
 	n.sigc.SetAPISecret(cfg.APISecret)
 	n.refreshSecurity()
+	// 反向版本校验失败：在注册之前就失败，避免"连上了但处处不对劲"。
+	// 放在此处而非注册后，是为了让错误尽早暴露且不留下半初始化状态。
+	if n.serverProtoErr != nil {
+		_ = n.ep.Close()
+		return nil, fmt.Errorf("p2p: 服务器版本不满足要求: %w", n.serverProtoErr)
+	}
 
 	// 注册（同公钥重复注册幂等沿用原 ID；服务器重启后重新注册即恢复身份）
-	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, st.Key, runtime.GOOS, runtime.GOARCH, "1",
+	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, st.Key, runtime.GOOS, runtime.GOARCH, buildinfo.Version,
 		secure.RegisterSig(n.priv, n.pub, salt, proofHash, st.Name, st.Key))
 	if err != nil {
 		_ = n.ep.Close()
@@ -336,7 +360,27 @@ func StartNode(cfg Config) (*Node, error) {
 
 // apiHTTP 管理/公开 HTTP 接口统一客户端（带超时：此前裸 http.Get 无超时，
 // 服务器 Web 端口挂起会拖死 StartNode 与重连循环）。
-var apiHTTP = &http.Client{Timeout: 10 * time.Second}
+// protoRoundTripper 给所有出站 HTTP 请求补 X-Protocol-Version 头。
+//
+// 为什么用 RoundTripper 而不是逐处 Header.Set：apiHTTP 与 swarm 的
+// TrackerClient 分散在多个包里，逐处手写必然漏。集中注入后，
+// 新增调用点自动带上版本。
+type protoRoundTripper struct{ base http.RoundTripper }
+
+func (t protoRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	// 已显式设置的不覆盖（测试可注入任意值）
+	if r.Header.Get("X-Protocol-Version") == "" {
+		r.Header.Set("X-Protocol-Version", strconv.FormatUint(uint64(wire.ProtocolVersion), 10))
+	}
+	return t.base.RoundTrip(r)
+}
+
+// apiHTTP 管理/公开 HTTP 接口统一客户端（带超时：此前裸 http.Get 无超时，
+// 服务器无响应会把调用方永久挂住）。
+var apiHTTP = &http.Client{
+	Timeout:   10 * time.Second,
+	Transport: protoRoundTripper{base: http.DefaultTransport},
+}
 
 // refreshSecurity 从服务器获取信令安全配置并自动应用（失败保持现状，
 // 后续可由信令 SEC 错误应答兜底自适应）：
@@ -354,10 +398,24 @@ func (n *Node) refreshSecurity() {
 		WindowMin int    `json:"window_min"`
 		Secret    string `json:"secret"`
 		ServerNow int64  `json:"server_now"`
+		Proto     uint32 `json:"proto"`
+		MinProto  uint32 `json:"min_proto"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&sec); err != nil {
 		return
 	}
+	// 反向版本校验：服务器讲的协议版本低于本端要求时明确失败，
+	// 而不是继续跑下去等某个新字段缺失导致的诡异行为。
+	// 老服务器不返回 proto 字段 → 解出 0，视为"未声明"，一律通过
+	// （否则升级客户端会让所有老部署立刻不可用）。
+	if sec.Proto != 0 && n.cfg.MinServerProto != 0 && sec.Proto < n.cfg.MinServerProto {
+		n.serverProtoErr = fmt.Errorf(
+			"版本过低，最低接入通信协议的版本是:%d，当前通信协议版本是:%d",
+			n.cfg.MinServerProto, sec.Proto)
+		n.protoMismatch = true
+		return
+	}
+	n.serverProto = sec.Proto
 	if sec.Enabled {
 		if sec.Secret != "" {
 			n.sigc.SetAPISecret(sec.Secret)
@@ -407,7 +465,7 @@ func (n *Node) relogin() bool {
 	// 登录失败：服务器可能重启过（设备表清空）→ 重新注册（同公钥幂等，deriveID 恢复原 ID）
 	salt, _ := hex.DecodeString(curSalt)
 	proofHash := secure.KeyProofHash(curKey, salt)
-	newID, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, n.st.Name, curKey, runtime.GOOS, runtime.GOARCH, "1",
+	newID, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, n.st.Name, curKey, runtime.GOOS, runtime.GOARCH, buildinfo.Version,
 		secure.RegisterSig(n.priv, n.pub, salt, proofHash, n.st.Name, curKey))
 	if err != nil {
 		return false
@@ -458,7 +516,7 @@ func (n *Node) RotateKey() (string, error) {
 		return "", errors.New("p2p: rotate key: generate failed")
 	}
 	proofHash := secure.KeyProofHash(newKey, salt)
-	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, newKey, runtime.GOOS, runtime.GOARCH, "1",
+	id, err := n.sigc.RegisterWithMeta(n.pub, salt, proofHash, st.Name, newKey, runtime.GOOS, runtime.GOARCH, buildinfo.Version,
 		secure.RegisterSig(n.priv, n.pub, salt, proofHash, st.Name, newKey))
 	if err != nil {
 		return "", fmt.Errorf("p2p: rotate key: re-register: %w", err)
@@ -703,6 +761,10 @@ func (n *Node) sessParamsForGroup(group string) session.Params {
 		Logf:            n.logf,
 		Group:           group,
 		MaxRecvFileSize: n.cfg.MaxRecvFileSize,
+		// 本端协议版本随 HS1/HS2 末字节发出；门槛由调用方配置
+		// （MinServerProto 的反向语义：本端要求对端至少是这个版本）。
+		ProtoVersion:    uint8(wire.ProtocolVersion),
+		MinProtoVersion: uint8(n.cfg.MinServerProto),
 		// 会话文件传输（SendFile/接收）统一走节点限速器：
 		// swarm 块服务/下载另有自己的 WaitUpload/WaitDownload，本钩子只覆盖此前无限速的文件传输路径
 		RateLimit: func(upload bool, bytes int) {

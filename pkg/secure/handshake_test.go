@@ -16,7 +16,7 @@ func TestHandshakeFullFlow(t *testing.T) {
 	key := hsKey()
 
 	// 发起方 A
-	h1, privA, err := NewHS1(key)
+	h1, privA, err := NewHS1(key, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func TestHandshakeFullFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h2, sharedB, err := RespondHS2(key, h1b, h1b.Tag)
+	h2, sharedB, err := RespondHS2(key, h1b, h1b.Tag, 1)
 	if err != nil {
 		t.Fatalf("RespondHS2: %v", err)
 	}
@@ -69,8 +69,8 @@ func TestHandshakeFullFlow(t *testing.T) {
 // 用派生出的会话密钥真正加解密一轮（端到端证明握手可用）。
 func TestHandshakeDerivedKeysWork(t *testing.T) {
 	key := hsKey()
-	h1, privA, _ := NewHS1(key)
-	h2, sharedB, err := RespondHS2(key, h1, h1.Tag)
+	h1, privA, _ := NewHS1(key, 1)
+	h2, sharedB, err := RespondHS2(key, h1, h1.Tag, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,11 +119,11 @@ func TestHandshakeDerivedKeysWork(t *testing.T) {
 // 这是"KEY 验证"的唯一防线：若 Tag 校验有漏洞，
 // 任何人都能对任意节点发起握手。
 func TestHS1RejectsWrongKey(t *testing.T) {
-	h1, _, err := NewHS1(hsKey())
+	h1, _, err := NewHS1(hsKey(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := RespondHS2(HandshakeKey("wrong-key"), h1, h1.Tag); err == nil {
+	if _, _, err := RespondHS2(HandshakeKey("wrong-key"), h1, h1.Tag, 1); err == nil {
 		t.Fatal("错误 KEY 的 HS1 必须被拒绝")
 	}
 }
@@ -131,11 +131,11 @@ func TestHS1RejectsWrongKey(t *testing.T) {
 // HS1 的 Tag 被篡改必须被拒绝。
 func TestHS1RejectsTamperedTag(t *testing.T) {
 	key := hsKey()
-	h1, _, _ := NewHS1(key)
+	h1, _, _ := NewHS1(key, 1)
 	tampered := *h1
 	tampered.Tag = append([]byte{}, h1.Tag...)
 	tampered.Tag[0] ^= 0xff
-	if _, _, err := RespondHS2(key, &tampered, tampered.Tag); err == nil {
+	if _, _, err := RespondHS2(key, &tampered, tampered.Tag, 1); err == nil {
 		t.Fatal("篡改 Tag 的 HS1 必须被拒绝")
 	}
 }
@@ -146,11 +146,11 @@ func TestHS1RejectsTamperedTag(t *testing.T) {
 // 但没有 hsKey 就算不出新 Tag。
 func TestHS1RejectsTamperedPub(t *testing.T) {
 	key := hsKey()
-	h1, _, _ := NewHS1(key)
+	h1, _, _ := NewHS1(key, 1)
 	otherPriv, otherPub, _ := genX25519()
 	_ = otherPriv
 	tampered := &HS1{Pub: otherPub, Nonce: h1.Nonce, Tag: h1.Tag} // 沿用旧 Tag
-	if _, _, err := RespondHS2(key, tampered, tampered.Tag); err == nil {
+	if _, _, err := RespondHS2(key, tampered, tampered.Tag, 1); err == nil {
 		t.Fatal("替换公钥后 Tag 应失效，但被接受了")
 	}
 }
@@ -161,8 +161,8 @@ func TestHS1RejectsTamperedPub(t *testing.T) {
 // 伪造它需要同时具备两者。
 func TestHS2RejectsTamperedTag(t *testing.T) {
 	key := hsKey()
-	h1, privA, _ := NewHS1(key)
-	h2, _, err := RespondHS2(key, h1, h1.Tag)
+	h1, privA, _ := NewHS1(key, 1)
+	h2, _, err := RespondHS2(key, h1, h1.Tag, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,8 +177,8 @@ func TestHS2RejectsTamperedTag(t *testing.T) {
 // 换公钥后共享密钥变了，Tag 就算不对。
 func TestHS2RejectsTamperedPub(t *testing.T) {
 	key := hsKey()
-	h1, privA, _ := NewHS1(key)
-	h2, _, err := RespondHS2(key, h1, h1.Tag)
+	h1, privA, _ := NewHS1(key, 1)
+	h2, _, err := RespondHS2(key, h1, h1.Tag, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,8 +192,8 @@ func TestHS2RejectsTamperedPub(t *testing.T) {
 // 反方向：用别人的 hsKey 校验 HS2 也必须失败。
 func TestHS2RejectsWrongKey(t *testing.T) {
 	key := hsKey()
-	h1, privA, _ := NewHS1(key)
-	h2, _, err := RespondHS2(key, h1, h1.Tag)
+	h1, privA, _ := NewHS1(key, 1)
+	h2, _, err := RespondHS2(key, h1, h1.Tag, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,8 +239,8 @@ func TestDeriveKeysDependsOnSharedSecret(t *testing.T) {
 //
 // 截断是危险的：把畸形包当成合法包处理，等于把解析器变成攻击面。
 func TestHandshakeUnmarshalLengthChecks(t *testing.T) {
-	good := make([]byte, 64)
-	for _, n := range []int{0, 1, 31, 32, 48, 63, 65, 128} {
+	good := make([]byte, HS1Size)
+	for _, n := range []int{0, 1, 31, 32, 48, 63, 64, 66, 128} {
 		if _, err := UnmarshalHS1(make([]byte, n)); err == nil {
 			t.Errorf("HS1 长度 %d 应报错", n)
 		}
@@ -249,17 +249,17 @@ func TestHandshakeUnmarshalLengthChecks(t *testing.T) {
 		}
 	}
 	if _, err := UnmarshalHS1(good); err != nil {
-		t.Errorf("合法长度 64 应通过: %v", err)
+		t.Errorf("合法长度 %d 应通过: %v", HS1Size, err)
 	}
 	if _, err := UnmarshalHS2(good); err != nil {
-		t.Errorf("合法长度 64 应通过: %v", err)
+		t.Errorf("合法长度 %d 应通过: %v", HS2Size, err)
 	}
 }
 
 // Marshal/Unmarshal 往返必须保真。
 func TestHandshakeRoundTrip(t *testing.T) {
 	key := hsKey()
-	h1, _, _ := NewHS1(key)
+	h1, _, _ := NewHS1(key, 1)
 	got, err := UnmarshalHS1(MarshalHS1(h1))
 	if err != nil {
 		t.Fatal(err)
@@ -274,7 +274,7 @@ func TestHandshakeRoundTrip(t *testing.T) {
 		t.Error("往返后 Tag 应仍然有效")
 	}
 
-	h2, _, err := RespondHS2(key, h1, h1.Tag)
+	h2, _, err := RespondHS2(key, h1, h1.Tag, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,8 +292,8 @@ func TestHandshakeRoundTrip(t *testing.T) {
 // 复用临时密钥会破坏前向保密——一旦长期私钥泄漏，历史会话可被解密。
 func TestHandshakeUsesFreshEphemeralKeys(t *testing.T) {
 	key := hsKey()
-	h1a, privA, _ := NewHS1(key)
-	h1b, privB, _ := NewHS1(key)
+	h1a, privA, _ := NewHS1(key, 1)
+	h1b, privB, _ := NewHS1(key, 1)
 	if bytes.Equal(h1a.Pub, h1b.Pub) {
 		t.Error("两次握手不得复用同一临时公钥")
 	}
@@ -308,12 +308,59 @@ func TestHandshakeUsesFreshEphemeralKeys(t *testing.T) {
 
 // TagSize 截断到 16 字节：验证实现没有返回完整 HMAC（那会浪费带宽并暴露长度）。
 func TestHSTagLength(t *testing.T) {
-	h1, _, _ := NewHS1(hsKey())
+	h1, _, _ := NewHS1(hsKey(), 1)
 	if len(h1.Tag) != TagSize {
 		t.Errorf("HS1 Tag 长度应为 %d，实际 %d", TagSize, len(h1.Tag))
 	}
-	wire := MarshalHS1(h1)
-	if len(wire) != 32+NonceSize+TagSize {
-		t.Errorf("HS1 线上长度应为 %d，实际 %d", 32+NonceSize+TagSize, len(wire))
+	wireB := MarshalHS1(h1)
+	if len(wireB) != HS1Size {
+		t.Errorf("HS1 线上长度应为 %d，实际 %d", HS1Size, len(wireB))
+	}
+	if HS1Size != 32+NonceSize+TagSize+1 {
+		t.Errorf("HS1Size 常量与实际布局不符：%d", HS1Size)
+	}
+	// 末字节必须是 Proto，且不参与 Tag（改它不应导致 Verify 失败）
+	if wireB[len(wireB)-1] != 1 {
+		t.Errorf("末字节应为 Proto=1，实际 %d", wireB[len(wireB)-1])
+	}
+	h1b, err := UnmarshalHS1(wireB)
+	if err != nil {
+		t.Fatalf("UnmarshalHS1: %v", err)
+	}
+	if h1b.Proto != 1 || !h1b.Verify(hsKey()) {
+		t.Errorf("Proto 解析=%d，Verify=%v", h1b.Proto, h1b.Verify(hsKey()))
+	}
+}
+
+// 旧的 64 字节格式必须被拒绝：不是静默当作 Proto=0 处理。
+//
+// 静默兼容会让"握手包被中间设备截断一个字节"与"对端很旧"无法区分，
+// 排障时极难定位。首个正式发布前无已部署客户端，直接拒绝更清晰。
+func TestHS1Rejects64ByteLegacyFormat(t *testing.T) {
+	h1, _, _ := NewHS1(hsKey(), 1)
+	full := MarshalHS1(h1)
+	if _, err := UnmarshalHS1(full[:64]); err == nil {
+		t.Error("64 字节旧格式必须被拒绝")
+	}
+	if _, err := UnmarshalHS1(append(full, 0)); err == nil {
+		t.Error("66 字节必须被拒绝")
+	}
+}
+
+// Proto 字节不参与认证：篡改它不应使 Tag 校验失败，
+// 而应由上层的版本门槛拒绝（职责分离）。
+func TestProtoByteNotCoveredByTag(t *testing.T) {
+	h1, _, _ := NewHS1(hsKey(), 1)
+	b := MarshalHS1(h1)
+	b[len(b)-1] = 99
+	h1b, err := UnmarshalHS1(b)
+	if err != nil {
+		t.Fatalf("UnmarshalHS1: %v", err)
+	}
+	if h1b.Proto != 99 {
+		t.Errorf("Proto 应为 99，实际 %d", h1b.Proto)
+	}
+	if !h1b.Verify(hsKey()) {
+		t.Error("Proto 不参与 Tag 计算，篡改它不应导致 Tag 校验失败")
 	}
 }

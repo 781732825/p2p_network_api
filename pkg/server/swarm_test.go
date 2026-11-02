@@ -150,15 +150,45 @@ func TestPeerExpirySweep(t *testing.T) {
 }
 
 func TestRegisterVersionCheck(t *testing.T) {
-	const hint = "版本号过低"
-	if msg := checkAPIVersionVer(0, 1, "低版本提示"); msg == "" || !strings.Contains(msg, "低版本提示") {
-		t.Fatalf("version 0 below min should be rejected, got %q", msg)
+	// 判定：min==0 一律放行（初始发布默认值，不能拒绝任何客户端）
+	cases := []struct {
+		peer, min uint32
+		want      bool
+	}{
+		{0, 0, true}, {1, 0, true}, {99, 0, true},
+		{0, 1, false}, {1, 1, true}, {2, 1, true},
+		{1, 2, false}, {2, 2, true},
 	}
-	if msg := checkAPIVersionVer(2, 1, "低版本提示"); msg != "" {
-		t.Fatalf("version 2 above min should pass, got %q", msg)
+	for _, c := range cases {
+		if got := protoAllowed(c.peer, c.min); got != c.want {
+			t.Errorf("protoAllowed(%d,%d)=%v want %v", c.peer, c.min, got, c.want)
+		}
 	}
-	if msg := checkAPIVersionVer(0, 0, "低版本提示"); msg != "" {
-		t.Fatalf("min=0 disables the check, got %q", msg)
+}
+
+// 拒绝文案必须自带两个数字：被拒者要能回答"我差多少"。
+//
+// 此前 min_ver_msg 是纯静态串，默认文案不含任何数字——
+// 被拒的人既不知道门槛是多少，也不知道自己是什么版本。
+func TestProtoRejectMsgCarriesBothNumbers(t *testing.T) {
+	msg := protoRejectMsg(1, 3, "")
+	for _, want := range []string{"最低接入通信协议的版本是:3", "当前通信协议版本是:1"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("文案缺少 %q，实际 %q", want, msg)
+		}
 	}
-	_ = hint
+	if strings.HasPrefix(msg, " ") || strings.HasPrefix(msg, "：") {
+		t.Errorf("无前缀时不应有前导空白/标点：%q", msg)
+	}
+
+	// 前缀非空时作为前缀拼接，数字句仍必须存在
+	msg = protoRejectMsg(2, 5, "请升级到 v1.2 以上：")
+	if !strings.HasPrefix(msg, "请升级到 v1.2 以上：") {
+		t.Errorf("自定义前缀未生效：%q", msg)
+	}
+	for _, want := range []string{"版本是:5", "版本是:2"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("带前缀时仍须含数字句 %q，实际 %q", want, msg)
+		}
+	}
 }

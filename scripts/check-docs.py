@@ -303,6 +303,66 @@ def check_ui_claims() -> None:
     say(f"[台账] 管理台界面声明 {checked} 条已核对")
 
 
+# ---------------------------------------------------------------- 5.6 版本一致
+
+def check_versions() -> None:
+    """协议版本散落在四处，必须一致。
+
+    任何一处漏改都会造成"客户端认为自己是 1、服务器门槛是 2"的静默不兼容，
+    且不会有任何测试失败——所以必须在静态检查里挡住。
+
+    四处：
+      1. pkg/wire/wire.go          —— 唯一真源
+      2. pkg/buildinfo/buildinfo.go —— 必须是别名，不得自带数字
+      3. cgo/cgo.go                 —— p2p_version() 必须引用真源
+      4. web/src/lib/version.ts     —— 前端副本（前端不是 Go 程序）
+    """
+    wire_src = read(ROOT / "pkg/wire/wire.go")
+    m = re.search(r"\bProtocolVersion\s+uint32\s*=\s*(\d+)", wire_src)
+    if not m:
+        fail("[版本] 无法从 pkg/wire/wire.go 解析 ProtocolVersion")
+        return
+    wire_ver = int(m.group(1))
+
+    bi = read(ROOT / "pkg/buildinfo/buildinfo.go")
+    if re.search(r"const\s+ProtocolVersion\s*=\s*\d+", bi):
+        fail("[版本] buildinfo.ProtocolVersion 自己定义了数字；应写 = wire.ProtocolVersion")
+    elif "wire.ProtocolVersion" not in bi:
+        fail("[版本] buildinfo.ProtocolVersion 未引用 wire.ProtocolVersion")
+
+    cg = read(ROOT / "cgo/cgo.go")
+    if re.search(r"func p2p_version_impl\(\) C\.int \{ return \d+ \}", cg):
+        fail("[版本] cgo 的 p2p_version_impl 硬编码了数字；应返回 wire.ProtocolVersion")
+    elif "wire.ProtocolVersion" not in cg:
+        fail("[版本] cgo 的 p2p_version_impl 未引用 wire.ProtocolVersion")
+
+    fv = re.search(r"export const PROTOCOL_VERSION\s*=\s*(\d+)", read(ROOT / "web/src/lib/version.ts"))
+    if not fv:
+        fail("[版本] web/src/lib/version.ts 里找不到 PROTOCOL_VERSION")
+    elif int(fv.group(1)) != wire_ver:
+        fail(f"[版本] 前端 PROTOCOL_VERSION={fv.group(1)} 与 Go 侧 {wire_ver} 不一致")
+
+    cl = read(ROOT / "CHANGELOG.md")
+    if not cl:
+        fail("[版本] 缺 CHANGELOG.md（不兼容变更必须留档）")
+    elif f"wire.ProtocolVersion = {wire_ver}" not in cl:
+        fail(f"[版本] CHANGELOG.md 未记录当前协议版本 {wire_ver}")
+
+    # min_api_version 的示例值必须等于代码默认值：
+    # 不一致会让"照抄 example 部署"得到与文档承诺不同的门槛。
+    example = read(ROOT / "config.example.json")
+    try:
+        ex_min = json.loads(example).get("min_api_version") if example else None
+    except json.JSONDecodeError:
+        ex_min = None
+    dm = re.search(r"MinAPIVer:\s*(\d+)", read(ROOT / "pkg/server/config.go"))
+    if dm and ex_min is not None and int(dm.group(1)) != ex_min:
+        fail(f"[版本] config.example.json 的 min_api_version={ex_min} "
+             f"与 defaultConfig 的 {dm.group(1)} 不一致")
+
+    say(f"[版本] 协议版本 {wire_ver}（wire/buildinfo/cgo/前端/CHANGELOG 一致）")
+
+
 # ---------------------------------------------------------------- 6. 相对链接
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)#]+)(?:#[^)]*)?\)")
@@ -346,6 +406,7 @@ def main() -> int:
     check_cli()
     check_config()
     check_features()
+    check_versions()
     check_links()
     check_frontend_api()
     check_ui_claims()

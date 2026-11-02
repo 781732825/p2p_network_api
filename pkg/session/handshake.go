@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -73,6 +74,21 @@ func (h *HSHub) Unlisten(id int64) {
 	h.mu.Unlock()
 }
 
+// ---------- 版本协商 ----------
+
+// ErrProtoTooLow 对端协议版本低于本端门槛。
+var ErrProtoTooLow = errors.New("p2p: peer protocol version too low")
+
+// protoOK 判定对端版本是否达到门槛。min == 0 表示不校验。
+func protoOK(peer, min uint8) bool { return peer >= min }
+
+// protoLowErr 构造可读错误：带上两个数字，与服务器端 protoRejectMsg 同格式。
+// 集成方/CLI 直接展示这个字符串，因此文案必须自解释。
+func protoLowErr(peer, min uint8) error {
+	return fmt.Errorf("%w: 版本过低，最低接入通信协议的版本是:%d，当前通信协议版本是:%d",
+		ErrProtoTooLow, min, peer)
+}
+
 // ---------- 发起方握手 ----------
 
 // Initiate 发起方：打洞确认后调用，完成加密握手并返回会话。
@@ -87,7 +103,7 @@ func InitiateWithChallenge(hub *HSHub, tr endpoint.PacketTransport, remote net.A
 }
 
 func initiateWithHSKey(hub *HSHub, tr endpoint.PacketTransport, remote net.Addr, hsKey []byte, p Params) (*Session, error) {
-	h1, priv, err := secure.NewHS1(hsKey)
+	h1, priv, err := secure.NewHS1(hsKey, p.ProtoVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -113,6 +129,11 @@ func initiateWithHSKey(hub *HSHub, tr endpoint.PacketTransport, remote net.Addr,
 	}
 	return nil, errors.New("p2p: 握手超时（未收到 HS2，请检查 KEY 是否正确）")
 gotHS2:
+	// 应答方的版本也要校验：本端可能比服务器新，也可能被要求
+	// 连一个协议更低的节点（反向门槛由调用方通过 Params 传入）。
+	if !protoOK(h2.Proto, p.MinProtoVersion) {
+		return nil, protoLowErr(h2.Proto, p.MinProtoVersion)
+	}
 	_, kI2R, kR2I, err := secure.FinishHS2(hsKey, h1, h2, priv)
 	if err != nil {
 		return nil, err
@@ -170,7 +191,12 @@ func respondWithHSKey(hub *HSHub, tr endpoint.PacketTransport, h1body []byte, fr
 	if err != nil {
 		return nil, err
 	}
-	h2, shared, err := secure.RespondHS2(hsKey, h1, h1.Tag)
+	// 对端版本门槛：低于门槛直接拒绝，不建立会话。
+	// 放在 RespondHS2 之前——拒绝时不必消耗 X25519 运算，也不回 HS2。
+	if !protoOK(h1.Proto, p.MinProtoVersion) {
+		return nil, protoLowErr(h1.Proto, p.MinProtoVersion)
+	}
+	h2, shared, err := secure.RespondHS2(hsKey, h1, h1.Tag, p.ProtoVersion)
 	if err != nil {
 		return nil, err
 	}

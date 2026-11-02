@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -641,6 +642,44 @@ func countBits(bitmap []byte) int {
 // swarmAuth 校验群组 HMAC；通过后把命中的群组密钥传给 next（作为群组名）。
 // 服务器未配置群组密钥（SwarmGroupKeys 为空）时为开放模式：tracker 不做限制，
 // 群组鉴权完全由客户端之间完成（块服务的 GroupKey HMAC）。
+// protoGuard 协议版本门槛（HTTP 入口）。
+//
+// 只挂在**写端点**与**信令注册**上：读端点是纯查询，拒绝它们只会让
+// 老客户端的"查看"功能一起失效，却不减少任何风险（它们不产生持久副作用）。
+// 详见 docs/03 的校验矩阵。
+//
+// 请求头缺失视为 proto=0（未声明）——是否拒绝由服务器配置决定，
+// 而不是由客户端"发没发头"决定。这样升级服务器不会立刻打断未升级的客户端。
+func (s *Server) protoGuard(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		peer := uint32(0)
+		if v := r.Header.Get("X-Protocol-Version"); v != "" {
+			if n, err := strconv.ParseUint(v, 10, 32); err == nil {
+				peer = uint32(n)
+			}
+		}
+		min := s.conf().MinAPIVer
+		if !protoAllowed(peer, min) {
+			// 426 Upgrade Required：语义精确（"客户端需要升级"），
+			// 且不与 401/403 的鉴权语义混淆——前端不会误清凭据。
+			writeJSONStatus(w, http.StatusUpgradeRequired,
+				map[string]string{"error": protoRejectMsg(peer, min, s.conf().MinVerMsg)})
+			return
+		}
+		next(w, r)
+	}
+}
+
+// protoGuardFunc 把 protoGuard 适配到 swarm 端点的 (w, r, group) 回调形状。
+// 适配后 group 参数原样透传（版本检查不关心群组）。
+func (s *Server) protoGuardFunc(next func(http.ResponseWriter, *http.Request, string)) func(http.ResponseWriter, *http.Request, string) {
+	return func(w http.ResponseWriter, r *http.Request, group string) {
+		s.protoGuard(func(w http.ResponseWriter, r *http.Request) {
+			next(w, r, group)
+		})(w, r)
+	}
+}
+
 func (s *Server) swarmAuth(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// 请求体统一上限：开放模式下这些端点无鉴权，无限制可被用于内存消耗
@@ -674,10 +713,11 @@ func (s *Server) swarmAuth(next func(http.ResponseWriter, *http.Request, string)
 func (s *Server) mountSwarmEndpoints(mux *http.ServeMux) {
 	// 写端点 60/min、读端点 300/min（按 IP 分表，与信令/公开管理端点互不干扰）。
 	// 开放模式下这些端点无鉴权，限流是唯一的第一道防线。
-	mux.HandleFunc("/swarm/register", s.trackerLimit(true, s.swarmRegister))
-	mux.HandleFunc("/swarm/announce", s.trackerLimit(true, s.swarmAnnounce))
-	mux.HandleFunc("/swarm/presence", s.trackerLimit(true, s.swarmPresence))
-	mux.HandleFunc("/swarm/credit", s.trackerLimit(true, s.swarmCredit))
+	// 写端点：版本门槛 + 限流 + 群组 HMAC
+	mux.HandleFunc("/swarm/register", s.trackerLimit(true, s.protoGuardFunc(s.swarmRegister)))
+	mux.HandleFunc("/swarm/announce", s.trackerLimit(true, s.protoGuardFunc(s.swarmAnnounce)))
+	mux.HandleFunc("/swarm/presence", s.trackerLimit(true, s.protoGuardFunc(s.swarmPresence)))
+	mux.HandleFunc("/swarm/credit", s.trackerLimit(true, s.protoGuardFunc(s.swarmCredit)))
 	mux.HandleFunc("/swarm/peers", s.trackerLimit(false, s.swarmPeers))
 	mux.HandleFunc("/swarm/manifest", s.trackerLimit(false, s.swarmManifest))
 }

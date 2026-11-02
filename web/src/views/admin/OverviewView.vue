@@ -102,6 +102,7 @@ function fmtUptime(sec: number | undefined): string {
          但此前前端从不渲染（upload_next_reset 是 README 明确承诺要显示的）。 -->
     <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
       <StatCard label="运行时长" :value="fmtUptime(ov?.uptime)" :hint="ov?.go_version" />
+      <StatCard label="版本" :value="ov?.version || 'dev'" :hint="`proto=${ov?.proto ?? '?'} 最低=${ov?.min_proto ?? 0}`" />
       <StatCard label="上传清零周期" :value="`${ov?.upload_reset_days ?? 0} 天`" :hint="ov?.upload_next_reset" />
       <StatCard label="内存占用" :value="`${ov?.mem_mb ?? 0} MB`" :hint="`堆 ${ov?.heap_mb ?? 0} MB`" />
       <StatCard label="协程数" :value="ov?.goroutines ?? 0" />

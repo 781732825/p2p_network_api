@@ -863,15 +863,22 @@ func idDigits(id uint32) int {
 
 // allocID 分配设备 ID：4~8 位数字，当前长度段占用超 80% 时自动升级到下一长度。
 // 低段优先 ⇒ 设备少时 ID 短（4 位），规模增长后自然变长。
-// checkAPIVersionVer API 协议版本校验（可配置）：低版本返回错误文本（客户端原样透传给用户）。
-func checkAPIVersionVer(ver, minVer uint32, msg string) string {
-	if ver < minVer {
-		if msg == "" {
-			msg = "版本号过低，请升级到最新版本。"
-		}
-		return msg
-	}
-	return ""
+// protoAllowed 判定对端协议版本是否达到门槛。min == 0 表示不校验。
+func protoAllowed(peer, min uint32) bool { return peer >= min }
+
+// protoRejectMsg 版本拒绝的统一文案。
+//
+// 必须带两个数字：用户/运维第一眼要能回答"我差多少"。
+// 此前 min_ver_msg 是纯静态字符串（默认"版本号过低，请升级到最新版本。"），
+// 不含任何数字——被拒的人既不知道要求是什么，也不知道自己是什么版本，
+// 只能去翻服务端配置。
+//
+// prefix（服务器配置 min_ver_msg）非空时**作为前缀**拼在数字句之前：
+// 这样历史配置不失效（运营可以写"请升级到 v1.2 以上："），
+// 而数字句始终存在，格式始终一致。
+func protoRejectMsg(peer, min uint32, prefix string) string {
+	return fmt.Sprintf("%s版本过低，最低接入通信协议的版本是:%d，当前通信协议版本是:%d",
+		prefix, min, peer)
 }
 
 // deriveID 从公钥确定性派生设备 ID：h = SHA256(pub || n)，映射进当前位段；
@@ -1108,8 +1115,12 @@ func (s *Server) onRegister(sf *wire.SignFrame, addr *net.UDPAddr, from *net.UDP
 		s.respond(from, sf, wire.SigRegisterRsp, errPayload("register field too long"), addr)
 		return
 	}
-	if errMsg := checkAPIVersionVer(apiVer, s.conf().MinAPIVer, s.conf().MinVerMsg); errMsg != "" {
-		s.respond(from, sf, wire.SigRegisterRsp, errPayload(errMsg), addr)
+	// 版本门槛：低于 min_api_version 直接拒绝注册。
+	// 客户端把 errPayload 里的文案原样透传给最终用户，因此文案必须自带数字。
+	if min := s.conf().MinAPIVer; !protoAllowed(apiVer, min) {
+		s.logf("注册拒绝: 协议版本过低（客户端 %d < 最低 %d）", apiVer, min)
+		s.respond(from, sf, wire.SigRegisterRsp,
+			errPayload(protoRejectMsg(apiVer, min, s.conf().MinVerMsg)), addr)
 		return
 	}
 	if len(regSig) != 64 || !secure.VerifyRegisterSig(pub, salt, keyHash, name, keyPlain, regSig) {

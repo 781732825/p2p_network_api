@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"p2p/pkg/buildinfo"
+	"p2p/pkg/wire"
 )
 
 // healthzHandler 健康检查端点（GET /healthz）。
@@ -52,6 +53,10 @@ func (s *Server) healthzHandler(w http.ResponseWriter, r *http.Request) {
 		"group_storage": groupStorage,
 	}
 	body["version"] = buildinfo.Version
+	// proto 便于监控/运维确认"这套部署讲的是哪个协议版本"；
+	// min_proto 是当前门槛（0 = 不限制），与 docs/03 的校验矩阵对应。
+	body["proto"] = wire.ProtocolVersion
+	body["min_proto"] = s.conf().MinAPIVer
 	if buildinfo.Commit != "" {
 		body["commit"] = buildinfo.Commit
 	}

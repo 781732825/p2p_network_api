@@ -260,18 +260,25 @@ func VerifyLoginSig(pub []byte, id uint32, ts uint64, sig []byte) bool {
 // ---------- 握手 ----------
 
 // HS1：发起方第一包。Tag 证明发起方持有 KEY。
+//
+// 线上格式固定 65 字节：Pub(32) || Nonce(16) || Tag(16) || Proto(1)。
+// Proto 在**末尾**而非头部：如果放在头部，改版本会改变 Tag 覆盖范围；
+// 放末尾则 Tag 的计算不受影响，只是多带一个字节。
+// 该字节**不参与** Tag/共享密钥计算——它不承担认证职责，仅用于版本协商；
+// 真正的身份认证由 Tag 与 HS2 的共享密钥证明保证。
 type HS1 struct {
 	Pub   []byte // X25519 公钥 32B
 	Nonce []byte // 16B
 	Tag   []byte // 16B = HMAC(hsKey, "HS1"||Pub||Nonce)
+	Proto uint8  // 协议版本（0 = 未声明）
 }
 
-func NewHS1(hsKey []byte) (*HS1, []byte, error) {
+func NewHS1(hsKey []byte, proto uint8) (*HS1, []byte, error) {
 	priv, pub, err := genX25519()
 	if err != nil {
 		return nil, nil, err
 	}
-	h := &HS1{Pub: pub, Nonce: RandomBytes(NonceSize)}
+	h := &HS1{Pub: pub, Nonce: RandomBytes(NonceSize), Proto: proto}
 	h.Tag = hs1Tag(hsKey, h.Pub, h.Nonce)
 	return h, priv, nil
 }
@@ -284,19 +291,23 @@ func hs1Tag(hsKey, pub, nonce []byte) []byte {
 	return mac.Sum(nil)[:TagSize]
 }
 
+// HS1Size 是 HS1 的线上长度：32+16+16+1。
+const HS1Size = 32 + NonceSize + TagSize + 1
+
 func MarshalHS1(h *HS1) []byte {
-	out := make([]byte, 0, 64)
+	out := make([]byte, 0, HS1Size)
 	out = append(out, h.Pub...)
 	out = append(out, h.Nonce...)
 	out = append(out, h.Tag...)
+	out = append(out, h.Proto)
 	return out
 }
 
 func UnmarshalHS1(b []byte) (*HS1, error) {
-	if len(b) != 32+NonceSize+TagSize {
+	if len(b) != HS1Size {
 		return nil, errors.New("p2p: bad HS1 length")
 	}
-	return &HS1{Pub: b[:32], Nonce: b[32:48], Tag: b[48:64]}, nil
+	return &HS1{Pub: b[:32], Nonce: b[32:48], Tag: b[48:64], Proto: b[64]}, nil
 }
 
 func (h *HS1) Verify(hsKey []byte) bool {
@@ -305,14 +316,17 @@ func (h *HS1) Verify(hsKey []byte) bool {
 }
 
 // HS2：应答方回包。Tag 同时证明：持有 KEY + 能算出 X25519 共享密钥。
+// 线上格式固定 65 字节：Pub(32) || Nonce(16) || Tag(16) || Proto(1)。
+// Proto 同样不参与 Tag 计算（理由见 HS1）。
 type HS2 struct {
 	Pub   []byte
 	Nonce []byte
 	Tag   []byte // HMAC(hsKey, "HS2"||Pub||Nonce||tagA||shared)
+	Proto uint8
 }
 
 // RespondHS2 应答方处理 HS1：校验、计算共享密钥、生成 HS2。
-func RespondHS2(hsKey []byte, h1 *HS1, hs1Tag []byte) (*HS2, []byte, error) {
+func RespondHS2(hsKey []byte, h1 *HS1, hs1Tag []byte, proto uint8) (*HS2, []byte, error) {
 	if !h1.Verify(hsKey) {
 		return nil, nil, ErrAuth
 	}
@@ -324,7 +338,7 @@ func RespondHS2(hsKey []byte, h1 *HS1, hs1Tag []byte) (*HS2, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	h := &HS2{Pub: pub, Nonce: RandomBytes(NonceSize)}
+	h := &HS2{Pub: pub, Nonce: RandomBytes(NonceSize), Proto: proto}
 	mac := hmac.New(sha256.New, hsKey)
 	mac.Write([]byte("HS2"))
 	mac.Write(h.Pub)
@@ -335,19 +349,23 @@ func RespondHS2(hsKey []byte, h1 *HS1, hs1Tag []byte) (*HS2, []byte, error) {
 	return h, shared, nil
 }
 
+// HS2Size 是 HS2 的线上长度：32+16+16+1。
+const HS2Size = 32 + NonceSize + TagSize + 1
+
 func MarshalHS2(h *HS2) []byte {
-	out := make([]byte, 0, 64)
+	out := make([]byte, 0, HS2Size)
 	out = append(out, h.Pub...)
 	out = append(out, h.Nonce...)
 	out = append(out, h.Tag...)
+	out = append(out, h.Proto)
 	return out
 }
 
 func UnmarshalHS2(b []byte) (*HS2, error) {
-	if len(b) != 32+NonceSize+TagSize {
+	if len(b) != HS2Size {
 		return nil, errors.New("p2p: bad HS2 length")
 	}
-	return &HS2{Pub: b[:32], Nonce: b[32:48], Tag: b[48:64]}, nil
+	return &HS2{Pub: b[:32], Nonce: b[32:48], Tag: b[48:64], Proto: b[64]}, nil
 }
 
 // FinishHS2 发起方校验 HS2，得到会话密钥与派生参数。

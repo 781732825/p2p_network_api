@@ -302,7 +302,7 @@ python scripts/check-abi.py    # 比对 exports_stdcall.c 公开 wrapper 与 p2p
 
 | 路由 | 方法 | 说明 |
 |---|---|---|
-| `/healthz` | GET / HEAD | 健康检查：`{ok,status,run_id,uptime_sec,go_version,version[,commit],group_storage[,degraded]}`。**无需鉴权**；不返回设备数/KEY/地址/端口/配置；`Cache-Control: no-store`；HEAD 无 body；其他方法 405。管理台与 tracker-only 模式**都**挂载 |
+| `/healthz` | GET / HEAD | 健康检查：`{ok,status,run_id,uptime_sec,go_version,version,proto,min_proto[,commit],group_storage[,degraded]}`。**无需鉴权**；不返回设备数/KEY/地址/端口/配置；`Cache-Control: no-store`；HEAD 无 body；其他方法 405。管理台与 tracker-only 模式**都**挂载 |
 | `/healthz?ready=1` | GET / HEAD | **readiness**（与 liveness 分离）。群组库降级时返回 **503** 并把 `ok` 置 false、`status` 置 `degraded`；正常时与 `/healthz` 一致 |
 | `/api/group/exists` | GET | `?qz=<群组名>` → `{allowed, registered, enforce}`。**只返回布尔值**，供客户端加入前校验；`allowed` 已包含开放模式/白名单放行 |
 | `/api/group/captcha` | GET | → `{challenge, question, expires_in}`。算术题，如 `37 + 58 = ?`。**一次性、绑 IP、3 分钟过期**；单 IP 最多同时持 32 个 |
@@ -341,7 +341,7 @@ python scripts/check-abi.py    # 比对 exports_stdcall.c 公开 wrapper 与 p2p
 | `/api/admin/group/note` | POST | （系统）`{group, note}` 修改备注 |
 | `/api/ws-ticket` | POST | 用现有凭据（`X-Auth-Token`/`X-Group-Token`）换**一次性** WS 票据（按 IP 限流） → `{ticket, channel, expires_in}`。票据 60s 有效、用后即焚、频道由凭据作用域决定 |
 | `/api/group` | GET | `?qz=<群组名>&page=1&size=100[&sort=uploaded_desc]`；仅返回该群组成员/文件/汇总，不含 KEY、地址、全局统计 |
-| `/api/security` | GET | `{enabled, secure, replay, window_min, secret, server_now}`，客户端自动协商用 |
+| `/api/security` | GET | `{enabled, secure, replay, window_min, secret, server_now, proto, min_proto}`：客户端自动协商信令安全配置与**协议版本**。`proto`/`min_proto` 供客户端做反向校验（`api.Config.MinServerProto`）；本端点**永不参与版本门槛**（否则老客户端连"询问版本"的门都进不去，形成死锁） |
 
 ### WebSocket 通道
 
@@ -376,6 +376,20 @@ python scripts/check-abi.py    # 比对 exports_stdcall.c 公开 wrapper 与 p2p
 > 前端源码在 `web/`，产物在 `pkg/server/web/dist/`（**必须提交**）。见 [11-admin-console.md §8](11-admin-console.md)。
 
 ---
+
+## 3.9 客户端请求头
+
+| 头 | 值 | 适用 | 说明 |
+|---|---|---|---|
+| `X-Protocol-Version` | 十进制协议版本（当前 `1`） | 所有出站 HTTP（`apiHTTP` 的 RoundTripper 统一注入 + 前端 `api.ts` 显式设置） | 服务器据此判 `min_api_version`。**缺失视为 0**——是否拒绝由服务器配置决定，而不是由客户端发没发头决定 |
+
+版本不足时服务器返回 **`426 Upgrade Required`**，body 为：
+
+```json
+{"error":"[可选前缀]版本过低，最低接入通信协议的版本是:<min>，当前通信协议版本是:<peer>"}
+```
+
+用 426 而非 403：语义是"需要升级"，且不会触发前端 `api.ts` 的 401 清凭据逻辑。
 
 ## 4. CLI
 
@@ -464,8 +478,8 @@ python scripts/check-abi.py    # 比对 exports_stdcall.c 公开 wrapper 与 p2p
 | `metrics_interval_min` | int | 1 | 1~1440 | 采样间隔 |
 | `metrics_max` | int | 1440 | 10~100000 | 样本保留条数 |
 | `swarm_group_keys` | []string | null | — | 群组密钥白名单（空=开放模式） |
-| `min_api_version` | uint32 | 1 | — | 客户端最低协议版本 |
-| `min_ver_msg` | string | `版本号过低，请升级到最新版本。` | — | 低版本拒绝提示 |
+| `min_api_version` | uint32 | 0 | 0~1000 | 协议版本门槛（0 = 不校验）。作用于信令注册、P2P 握手、swarm 写端点；管理台不校验（见 docs/03 §15.4） |
+| `min_ver_msg` | string | `版本号过低，请升级到最新版本。` | — | 拒绝文案的**可选前缀**；数字句（最低接入版本/当前版本）始终追加，见 docs/03 §15.5 |
 | `upload_reset_days` | int | 1 | 0~3650 | 累计上传清零周期（0=不清零） |
 | `credit_same_ip` | bool | false | — | 同 IP 互传是否计入 |
 | `sig_secure` | bool | false | — | 信令防篡改（HMAC 信封） |

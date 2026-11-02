@@ -28,6 +28,7 @@
 改配置字段        → docs/05 §5, docs/07 §4      + API.md §5, config.example.json
 改默认值/上限     → docs/01 §10, docs/05 §5, docs/07
 改协议字节        → docs/03, docs/08           + PROTOCOL.md
+改协议版本/门槛    → docs/03 §15, docs/07 §9, docs/08 §13-15 + CHANGELOG.md, wire.ProtocolVersion（四处一致，校验器会拦）
 加功能            → docs/04（台账 F-xx 必须）
 加常驻协程/锁     → docs/01 §6/§7
 发现隐性约束      → docs/08 新增条目

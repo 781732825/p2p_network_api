@@ -11,11 +11,14 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"p2p/pkg/secure"
+
+	"p2p/pkg/wire"
 )
 
 // SwarmPeerDialer 由 api 层提供：连接到指定 peer 并返回可用的块请求接口。
@@ -80,6 +83,10 @@ func (t *TrackerClient) doContext(ctx context.Context, method, path string, body
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// 协议版本：服务器据此做 min_api_version 门槛判定。
+	// 缺失视为 0（未声明），因此升级服务器不会立刻打断未升级的客户端——
+	// 是否拒绝由服务器配置决定，而不是由客户端发没发头决定。
+	req.Header.Set("X-Protocol-Version", strconv.FormatUint(uint64(wire.ProtocolVersion), 10))
 	var payload []byte
 	if body != nil {
 		payload, _ = json.Marshal(body)

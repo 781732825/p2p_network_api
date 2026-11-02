@@ -390,7 +390,7 @@ curl -s -H "X-Auth-Token: $TOKEN" http://server:9100/api/metrics    | jq '.[-1]'
 |---|---|
 | `p2p: register: … 超时` | 服务器 `port` UDP 是否放行；`-server` 地址端口是否正确 |
 | `server full` | 到达 `max_devices`；调大或清理设备 |
-| `版本号过低…` | 客户端 `apiVersion` < `min_api_version`；升级客户端或调低门槛 |
+| `版本过低，最低接入通信协议的版本是:N，当前通信协议版本是:M` | 客户端协议版本 M < 门槛 N。三个入口都可能报：信令注册（UDP，文案客户端原样透传）、swarm 写端点（HTTP 426）、P2P 握手（会话建立失败）。**先确认 M 是不是真的旧**——发的是老版本还是构建漏了 `-X buildinfo.Version`；再决定升级客户端或调低 `min_api_version` |
 | `bad register signature` | 客户端与服务器代码版本严重不一致（签名格式变更） |
 | `unknown id` | 服务器重启过且客户端未完成重注册；等 60s 或重启客户端 |
 
@@ -531,6 +531,7 @@ cat /proc/net/tcp | grep -i $(printf '%04X' <port>)
    ```
 
 5. 升级客户端。**先服务器后客户端**：`min_api_version` 只能在新客户端铺开后提高。
+   初始发布为 `0`（不拒绝任何版本）；提高它是运营决策，不是默认行为。
 6. 若涉及协议变更（见 [03-protocol.md §15](03-protocol.md#15-协议版本与兼容策略)），
    新旧客户端不能长期共存于同一 `min_api_version` 门槛下——需一次性切换并接受旧客户端被拒。
 

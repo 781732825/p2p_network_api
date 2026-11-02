@@ -96,6 +96,9 @@ func main() {
 	delay := flag.Duration("delay", 0, "附加随机延迟（弱网模拟）")
 	latency := flag.Bool("latency", false, "低延迟模式（不做拥塞收敛，内网/专线建议开启）")
 	autoRe := flag.Bool("auto-reconnect", false, "发起的会话断开后自动重连并续传文件")
+	minServerProto := flag.Uint("min-server-proto", 0,
+		"要求服务器/对端的最低协议版本（0 = 不校验）。"+
+			"低于此值时启动即报错并说明具体版本号，而不是静默降级")
 	keyLen := flag.Int("keylen", 8, "新注册时生成的 KEY 长度（4~8；8 位为推荐值，位数越短离线爆破成本越低）")
 	showVer := flag.Bool("version", false, "打印构建与协议版本后退出")
 	// -exec 非交互模式：分号分隔的命令序列，按序执行完即退出。
@@ -142,17 +145,18 @@ func main() {
 	}
 
 	node, err := api.StartNode(api.Config{
-		Server:        srvAddr,
-		Name:          *name,
-		DownloadDir:   *dl,
-		LossOut:       *lossOut,
-		LossIn:        *lossIn,
-		Delay:         *delay,
-		LatencyMode:   *latency,
-		AutoReconnect: *autoRe,
-		KeyLength:     *keyLen,
-		TrackerURL:    *tracker,
-		Logf:          logf,
+		Server:         srvAddr,
+		Name:           *name,
+		DownloadDir:    *dl,
+		LossOut:        *lossOut,
+		LossIn:         *lossIn,
+		Delay:          *delay,
+		LatencyMode:    *latency,
+		AutoReconnect:  *autoRe,
+		KeyLength:      *keyLen,
+		TrackerURL:     *tracker,
+		MinServerProto: uint32(*minServerProto),
+		Logf:           logf,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "启动失败: %v\n", err)

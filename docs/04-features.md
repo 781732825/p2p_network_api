@@ -16,7 +16,8 @@
 | F-02 | 设备标识派生身份（DeviceKey） | 🧪 | `Config.DeviceKey` / `p2p_node_start_id` | `api/helpers.go deriveDeviceIdentity` | `api/swarm_e2e_test.go:TestDeviceIdentityStable` |
 | F-03 | 在线更换 KEY（RotateKey） | 🧪 | `Node.RotateKey` / `p2p_rotate_key` / CLI `rotatekey` | `pkg/api/api.go:415` | `api/e2e_test.go:TestE2ERotateKey` |
 | F-04 | 注册 Ed25519 签名（强制） | 🧪 | 自动 | `secure.RegisterSig` + `server.onRegister` | `server/register_sig_test.go` |
-| F-05 | 客户端版本门槛 | 🧪 | `min_api_version` / `min_ver_msg` | `server.checkAPIVersionVer` | `server/caps_test.go` |
+| F-05 | 协议版本门槛（四类入口） | ✅ | 信令注册、P2P 握手（双向）、swarm 写端点、`/healthz`+`/api/security` 报告版本 | `wire.ProtocolVersion`、`server.protoGuard`、`session.protoOK` | `server/proto_test.go`、`session/proto_test.go` |
+| F-105 | 客户端反向版本校验 | ✅ | `api.MinServerProto` / `-min-server-proto`：服务器或对端协议过低时明确报错 | `api.refreshSecurity`、`session.Params.MinProtoVersion` | `session/proto_test.go` |
 | F-06 | 上线/心跳签名与地址可信迁移 | 🧪 | 自动（10s 心跳） | `server.onLogin` / `onHeartbeat` | `server/hardening_test.go` |
 | F-07 | 重注册自愈（服务器重启恢复身份） | 🧪 | 自动（60s） | `api.reconnectLoop` / `relogin` | `api/e2e_test.go` |
 | F-08 | NAT 类型检测（7 值决策树） | 🧪 | CLI 启动打印 / `node.NATType()` / `diag` | `natdisco.DetectNAT` | `natdisco/nat_test.go` |

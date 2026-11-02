@@ -852,6 +852,47 @@ python scripts/check-docs.py
 
 回归测试：`TestDisabledGroupBeatsWhitelist`、`TestWhitelistAllowsUnregistered`。
 
+### 13. 三个版本号不可混用，且只在 wire 里定义一次
+
+| 名称 | 真源 | 改它的后果 |
+|---|---|---|
+| 发行版本 `buildinfo.Version` | `-ldflags -X` | 只影响展示 |
+| **协议版本** `wire.ProtocolVersion` | `pkg/wire/wire.go` | **不兼容变更**：握手、注册、HTTP 门槛全部失效 |
+| 帧格式版本 `wire.Version` | `pkg/wire/wire.go` | 所有节点解包失败 |
+
+**必须遵守**：`buildinfo.ProtocolVersion` 与 `cgo` 的 `p2p_version()` 只能
+**引用** `wire.ProtocolVersion`，绝不能在各自包里写一个数字。前端另有一份副本
+（`web/src/lib/version.ts`），因为前端不是 Go 程序。
+
+历史坑：`cgo.go` 曾硬编码 `return 1` 且 `versionStr` 写死 `"p2p/1.2"`，
+与任何常量无关——升级时必然静默滞后。`scripts/check-docs.py` 现在会断言
+四处一致，改错了直接失败。
+
+### 14. HS1/HS2 是 65 字节定长
+
+`Pub(32) || Nonce(16) || Tag(16) || Proto(1)`。
+
+- 改成 64 或 66 → **所有握手失败**，且错误是"bad HS1 length"，
+  看起来像网络问题而不是版本问题。
+- `Proto` 放在**末尾**：放在头部会改变 HMAC Tag 的覆盖范围，
+  使"引入版本"本身变成对 Tag 语义的破坏。
+- `Proto` **不参与 Tag 计算**：它可被篡改，这是刻意的。认证由 Tag 与
+  HS2 的共享密钥证明完成；版本只是协商提示，篡改成更高值也不会获得权限。
+- 旧 64 字节格式**直接拒绝**，不静默当作 `Proto=0`——那会让
+  "包被中间设备截断一字节"与"对端很旧"无法区分。
+
+### 15. 版本门槛有豁免清单，且豁免是有理由的
+
+| 豁免 | 理由 |
+|---|---|
+| `/healthz` | 被挡会让编排系统反复重启一个"其实还能干活"的实例 |
+| `/api/security` | 客户端靠它**询问**版本；挡它会造成死锁 |
+| `/api/group` | 游客查询，无凭据 |
+| `/swarm/peers`、`/swarm/manifest` | 只读，无持久副作用；拒绝只让老客户端"查看"功能失效却不减少风险 |
+| 管理台 `/api/*` | 前后端同包发布，proto 天然一致；挡它会把管理员锁在门外，且没有任何界面能改回来 |
+
+新增端点时**默认应校验**；要豁免必须在此表里加一行并写明理由。
+
 ### 12. 会话 ID ≠ 对端设备 ID
 
 `session.Session.ID()` 是握手时由发起方生成的**随机会话 ID**（用于

@@ -10,8 +10,22 @@ import (
 	"net"
 )
 
-// APIVersion 客户端 API 协议版本号：注册时上报，服务器校验 >=MinAPIVer。
-const APIVersion uint32 = 1
+// ProtocolVersion 是**协议语义版本**——唯一真源。
+//
+// 三处引用它，不得各自定义：
+//   - pkg/buildinfo.ProtocolVersion（别名）
+//   - cgo.p2p_version_impl()（C ABI 的 p2p_version()）
+//   - api.Config / server 配置里的 min_api_version 比较
+//
+// 注意与 wire.Version 区分：wire.Version 是**外层帧头**（'P”2' Ver Type 的 Ver
+// 字节）的格式版本，两者是不同层次。只改协议语义不必改帧头。
+//
+// 改它 = 不兼容变更，必须同步：CHANGELOG.md、docs/03 的校验矩阵、
+// 以及建议的 min_api_version 取值。scripts/check-docs.py 会断言三处一致。
+const ProtocolVersion uint32 = 1
+
+// APIVersion 保留为别名（历史命名），新代码用 ProtocolVersion。
+const APIVersion = ProtocolVersion
 
 // ErrAuth 安全信封校验失败。
 var ErrAuth = errors.New("p2p wire: security envelope mismatch")

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"p2p/pkg/buildinfo"
 	"p2p/pkg/secure"
 	"p2p/pkg/wire"
 )
@@ -315,7 +316,15 @@ func postOnly(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
+	writeJSONStatus(w, http.StatusOK, v)
+}
+
+// writeJSONStatus 带状态码的 JSON 响应。
+// 单列一个函数是因为版本门槛用 426、群组鉴权用 401/403，
+// 这些都不是 200，而复用 writeJSON 会让状态码永远是 200。
+func writeJSONStatus(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
@@ -461,6 +470,9 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, map[string]any{
 		"go_version":        runtime.Version(),
+		"version":           buildinfo.Version,
+		"proto":             wire.ProtocolVersion,
+		"min_proto":         s.conf().MinAPIVer,
 		"mem_mb":            memMB,
 		"heap_mb":           cm.HeapAllocMB,
 		"sys_mb":            cm.SysMB,
@@ -716,6 +728,11 @@ func (s *Server) apiSecurity(w http.ResponseWriter, r *http.Request) {
 		"window_min": s.conf().SigReplayMin,
 		"secret":     s.conf().APISecret,
 		"server_now": time.Now().Unix(),
+		// proto / min_proto 供客户端做**反向**版本校验（Config.MinServerProto）：
+		// 新客户端连上只讲旧协议的服务器时，应明确报错而不是行为诡异。
+		// 本端点因此永不参与版本门槛（否则老客户端连"问版本"的门都进不去）。
+		"proto":     wire.ProtocolVersion,
+		"min_proto": s.conf().MinAPIVer,
 	})
 }
 
@@ -975,16 +992,6 @@ func (s *Server) apiConfigSave(w http.ResponseWriter, r *http.Request) {
 	// 其余纯数值 clamp（上传清零周期/采样/清理/事件条数等）与加载路径共用
 	fc.normalize()
 	// 端口/设备数/最低版本保护：非法端口会让重启后 net.ListenUDP 失败，
-	// 服务器永久起不来（只能手改 config.json）；误配 min_api_version 会静默拒收全部客户端
-	if fc.Port < 0 || fc.Port > 65535 {
-		fc.Port = s.conf().Port
-	}
-	if fc.WebPort < 1 || fc.WebPort > 65535 {
-		fc.WebPort = s.conf().WebPort
-	}
-	if fc.MinAPIVer > 1000000 {
-		fc.MinAPIVer = s.conf().MinAPIVer
-	}
 	if fc.MaxDevices < 0 {
 		fc.MaxDevices = 0
 	}

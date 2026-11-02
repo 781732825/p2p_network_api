@@ -279,8 +279,8 @@ err := node.ShareFile("http://mirror.example.com/ubuntu.iso", "mygroup", "/data/
 
 | 函数 | 签名 | 说明 |
 |---|---|---|
-| `p2p_version` | `int p2p_version(void)` | 框架版本号 |
-| `p2p_version_string` | `const char* p2p_version_string(void)` | 版本/构建信息（不得释放） |
+| `p2p_version` | `int p2p_version(void)` | **协议版本**（= `wire.ProtocolVersion`，当前 `1`）。宿主据此判断兼容性，与发行版本号无关；发行版本见 `p2p_version_string` |
+| `p2p_version_string` | `const char* p2p_version_string(void)` | 版本/构建信息，格式 `p2p/<发行版本> proto=<协议版本> <os>/<arch> <go版本>`；**不得释放** |
 | `p2p_node_start` | `int64_t p2p_node_start(const char* server, const char* downloadDir, const char* name)` | 启动节点（阻塞 1-2s）；`<0` 失败 |
 | `p2p_set_api_secret` | `void p2p_set_api_secret(const char* key)` | 设信令 HMAC 密钥（启动前调用） |
 | `p2p_node_start_id` | `int64_t p2p_node_start_id(server, downloadDir, name, deviceKey)` | 用 DeviceKey 确定性身份启动 |

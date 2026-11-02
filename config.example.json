@@ -11,7 +11,7 @@
   "metrics_interval_min": 1,
   "metrics_max": 1440,
   "swarm_group_keys": null,
-  "min_api_version": 1,
+  "min_api_version": 0,
   "min_ver_msg": "",
   "upload_reset_days": 1,
   "credit_same_ip": false,

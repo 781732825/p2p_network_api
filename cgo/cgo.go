@@ -59,8 +59,10 @@ import (
 	"unsafe"
 
 	"p2p/pkg/api"
+	"p2p/pkg/buildinfo"
 	"p2p/pkg/session"
 	"p2p/pkg/swarm"
+	"p2p/pkg/wire"
 )
 
 // ---------- 句柄表 ----------
@@ -716,10 +718,13 @@ func p2p_last_error_impl(buf *C.char, cap0 C.int) (ret C.int) {
 	return C.int(len(msg))
 }
 
-// p2p_version 返回框架版本号。
+// p2p_version 返回协议版本号（= wire.ProtocolVersion，不在此处重定义）。
+//
+// 语义：宿主据此判断与当前库是否讲同一个协议，**不是**发行版本号。
+// 发行版本见 p2p_version_string()。
 //
 //export p2p_version_impl
-func p2p_version_impl() C.int { return 1 }
+func p2p_version_impl() C.int { return C.int(wire.ProtocolVersion) }
 
 var versionStr *C.char
 
@@ -729,7 +734,10 @@ var versionStr *C.char
 func p2p_version_string_impl() *C.char { return versionStr }
 
 func init() {
-	versionStr = C.CString(fmt.Sprintf("p2p/1.2 %s/%s %s", runtime.GOOS, runtime.GOARCH, runtime.Version()))
+	// 不复用硬编码版本号：发行版本与协议版本均来自唯一真源，
+	// 否则升级发布版本时这里会静默滞后（上一处就硬编码了 "p2p/1.2"）。
+	versionStr = C.CString(fmt.Sprintf("p2p/%s proto=%d %s/%s %s",
+		buildinfo.Version, wire.ProtocolVersion, runtime.GOOS, runtime.GOARCH, runtime.Version()))
 }
 
 // ═══════ 补齐导出 ═══════

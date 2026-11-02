@@ -6,6 +6,8 @@
  * WebSocket 的协议由 `location.protocol` 推导（`https:` → `wss:`）。
  */
 
+import { PROTOCOL_VERSION } from './version'
+
 export type Role = 'system' | 'group'
 
 const TOKEN_KEY = 'p2p_token'
@@ -64,6 +66,9 @@ export class ApiError extends Error {
 async function request<T>(role: Role, path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
   headers.set('Content-Type', 'application/json')
+  // 协议版本：服务器据此判定 min_api_version 门槛（拒时返回 426）。
+  // 缺失会被视为 0，因此这里总是发送。
+  headers.set('X-Protocol-Version', String(PROTOCOL_VERSION))
   const token = getToken(role)
   if (token) headers.set(role === 'system' ? 'X-Auth-Token' : 'X-Group-Token', token)
 
@@ -111,6 +116,12 @@ export interface Overview {
   goroutines?: number
   port?: number
   web_port?: number
+  /** 服务器发行版本（与 buildinfo.Version 同源） */
+  version?: string
+  /** 服务器协议版本（wire.ProtocolVersion） */
+  proto?: number
+  /** 当前生效的协议版本门槛（0 = 不校验） */
+  min_proto?: number
   /** 累计上传清零周期（天），0 = 不清零 */
   upload_reset_days?: number
   /** 下一次清零的人读文案（与 upload_reset_days 同源） */

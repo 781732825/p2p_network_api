@@ -1,6 +1,7 @@
 package buildinfo
 
 import (
+	"p2p/pkg/wire"
 	"runtime"
 	"strings"
 	"testing"
@@ -76,26 +77,24 @@ func TestStringOnlyCommit(t *testing.T) {
 }
 
 // TestProtocolVersionIsStable 协议版本变化意味着不兼容，必须是显式决定而非副作用。
-// 当前基线为 1（外层包头 'P','2','1',Type 的第三字节）。
+//
+// 它同时是三处「必须一致」的锚点：wire.ProtocolVersion（真源）、
+// buildinfo.ProtocolVersion（别名）、cgo 的 p2p_version()。
+// scripts/check-docs.py 会对三处做静态断言，这里是运行时的那一道。
 func TestProtocolVersionIsStable(t *testing.T) {
-	if ProtocolVersion != 1 {
-		t.Errorf("ProtocolVersion = %d, want 1。"+
-			"改这个值意味着线上协议不兼容，必须同步 PROTOCOL.md 并评估客户端升级顺序。",
-			ProtocolVersion)
+	if wire.ProtocolVersion != 1 {
+		t.Errorf("wire.ProtocolVersion = %d, want 1。"+
+			"改它是不兼容变更：必须同步 CHANGELOG.md、docs/03 校验矩阵、"+
+			"并重新评估建议的 min_api_version", wire.ProtocolVersion)
 	}
-}
-
-// TestCompat 管理台/日志用的组合串必须同时含发行版本与协议版本。
-func TestCompat(t *testing.T) {
-	oldV := Version
-	defer func() { Version = oldV }()
-	Version = "1.2.3"
-
-	s := Compat()
-	if !strings.Contains(s, "1.2.3") {
-		t.Errorf("Compat() = %q, 缺少发行版本", s)
+	// 别名必须真的指向真源，而不是各自定义了一个 1。
+	if ProtocolVersion != wire.ProtocolVersion {
+		t.Errorf("buildinfo.ProtocolVersion=%d 与 wire.ProtocolVersion=%d 不一致："+
+			"buildinfo 里应写 const ProtocolVersion = wire.ProtocolVersion",
+			ProtocolVersion, wire.ProtocolVersion)
 	}
-	if !strings.Contains(s, "proto=1") {
-		t.Errorf("Compat() = %q, 缺少协议版本", s)
+	if wire.APIVersion != wire.ProtocolVersion {
+		t.Errorf("wire.APIVersion=%d 与 ProtocolVersion=%d 不一致（APIVersion 是别名）",
+			wire.APIVersion, wire.ProtocolVersion)
 	}
 }

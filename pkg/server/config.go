@@ -70,21 +70,23 @@ type FileConfig struct {
 // defaultConfig 默认配置。
 func defaultConfig() *FileConfig {
 	return &FileConfig{
-		Port:                 9000,
-		TCPObserve:           true,
-		IP2:                  "",
-		WebEnabled:           true,
-		WebPort:              9100,
-		AdminPassword:        "admin123",
-		EventMax:             1000,
-		MaxDevices:           1000,
-		MetricsEnabled:       true,
-		MetricsInterval:      1,
-		MetricsMax:           1440,
-		SwarmGroupKeys:       nil,
-		SwarmMaxFiles:        defaultMaxSwarmEntries,
-		SwarmMaxChunks:       defaultMaxManifestHashes,
-		MinAPIVer:            1,
+		Port:            9000,
+		TCPObserve:      true,
+		IP2:             "",
+		WebEnabled:      true,
+		WebPort:         9100,
+		AdminPassword:   "admin123",
+		EventMax:        1000,
+		MaxDevices:      1000,
+		MetricsEnabled:  true,
+		MetricsInterval: 1,
+		MetricsMax:      1440,
+		SwarmGroupKeys:  nil,
+		SwarmMaxFiles:   defaultMaxSwarmEntries,
+		SwarmMaxChunks:  defaultMaxManifestHashes,
+		// 初始发布默认 0：不拒绝任何协议版本的客户端。
+		// 提高它是运营决策（先铺开新客户端，再收紧门槛），不能靠默认值替用户决定。
+		MinAPIVer:            0,
 		MinVerMsg:            "版本号过低，请升级到最新版本。",
 		UploadResetDays:      1,
 		SigReplayMin:         1440,
@@ -138,6 +140,11 @@ func (fc *FileConfig) normalize() {
 	}
 	if fc.MemoryCleanupHours > 720 {
 		fc.MemoryCleanupHours = 720
+	}
+	// 协议版本门槛：上限防误配（填 999999 会让所有客户端被拒，
+	// 而错误文案里的数字本身没有上界意义）。0 = 不校验，合法。
+	if fc.MinAPIVer > 1000 {
+		fc.MinAPIVer = 1000
 	}
 	// 事件保留条数：负数归零（0=不限制是合法语义）；正数封顶防误配吞内存
 	if fc.EventMax < 0 {
