@@ -189,7 +189,8 @@ func main() {
 		current = se
 		idx := len(sessions)
 		outMu.Unlock()
-		fmt.Printf("[+] 会话 #%d 建立成功，对端 %s（已设为当前会话）\n", idx, se.sess.Remote())
+		fmt.Printf("[+] 会话 #%d 建立成功，对端 %d  %s（已设为当前会话）\n",
+			idx, node.PeerOf(se.sess), se.sess.Remote())
 		se.sess.OnMessage(func(msg []byte) {
 			outMu.Lock()
 			fmt.Printf("[消息] %s\n", msg)

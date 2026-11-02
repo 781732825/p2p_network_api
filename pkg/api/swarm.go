@@ -459,6 +459,23 @@ func (n *Node) Sessions() []PeerSession {
 	return out
 }
 
+// PeerOf 返回该会话的对端设备 ID（0 = 未知）。
+//
+// 为什么需要它：OnSession 回调只拿到 *session.Session，而 session 层不认识
+// 设备身份（Session.ID() 是随机会话 ID）。集成方要显示"这条会话对端是谁"
+// 或在 UI 里让用户选择要断开的目标，就必须能反查。
+//
+// 群组会话（swarm 块通道）不在 sessSet 里，返回 0。
+func (n *Node) PeerOf(s *session.Session) uint32 {
+	if s == nil {
+		return 0
+	}
+	n.sessMu.Lock()
+	id := n.sessPeer[s]
+	n.sessMu.Unlock()
+	return id
+}
+
 // GroupMembers 查询群组概况：成员（在线用户名称 + 身份 ID，分页）与共享文件清单。
 // page 从 1 起（默认 1）；size 每页数量（1~100，默认/最大 100）。
 // 返回 JSON：

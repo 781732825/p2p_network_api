@@ -145,3 +145,59 @@ func TestSessionCountDecrementsOnClose(t *testing.T) {
 		return a.SessionCount() == 0 && b.SessionCount() == 0
 	})
 }
+
+// PeerOf 必须返回对端设备 ID，且对群组会话/未知会话安全返回 0。
+//
+// 这是集成方在 UI 里展示"这条会话对端是谁"、以及让用户选择断开目标的
+// 唯一依据。返回随机会话 ID 会让所有后续操作落空。
+func TestPeerOfReturnsDeviceID(t *testing.T) {
+	srv := startServer(t)
+	a := newNode(t, srv, "po-a")
+	defer a.Close()
+	b := newNode(t, srv, "po-b")
+	defer b.Close()
+
+	if _, _, err := b.Connect(a.ID(), a.Key()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "会话建立", func() bool {
+		return len(a.Sessions()) == 1 && len(b.Sessions()) == 1
+	})
+
+	// b 侧看到自己是发起方，对端是 a
+	if got := b.Sessions()[0].PeerID; got != a.ID() {
+		t.Errorf("b 侧 PeerID=%d want a.ID()=%d", got, a.ID())
+	}
+	// a 侧看到对端是 b（这条正是此前 sendPunchReq 载荷错位导致失败的地方）
+	if got := a.Sessions()[0].PeerID; got != b.ID() {
+		t.Errorf("a 侧 PeerID=%d want b.ID()=%d（入站方向对端 ID 错位）", got, b.ID())
+	}
+
+	// nil 与未知会话必须安全返回 0
+	if got := a.PeerOf(nil); got != 0 {
+		t.Errorf("nil 会话应返回 0，实际 %d", got)
+	}
+}
+
+// Sessions() 返回的 PeerID 必须可用：拿它去 DisconnectPeer 必须生效。
+//
+// 这条把"返回值语义正确"与"下游能用"连起来——此前 PeerID 是随机数，
+// 整条链路静默失效。
+func TestSessionsPeerIDUsableForDisconnect(t *testing.T) {
+	srv := startServer(t)
+	hub := newNode(t, srv, "sp-hub")
+	defer hub.Close()
+	x := newNode(t, srv, "sp-x")
+	defer x.Close()
+
+	if _, _, err := x.Connect(hub.ID(), hub.Key()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "会话建立", func() bool { return len(hub.Sessions()) == 1 })
+
+	peerID := hub.Sessions()[0].PeerID
+	if n := hub.DisconnectPeer(peerID); n != 1 {
+		t.Fatalf("用 Sessions() 给出的 PeerID 断开应成功，实际断开 %d 条", n)
+	}
+	waitFor(t, 5*time.Second, "会话已清理", func() bool { return len(hub.Sessions()) == 0 })
+}
