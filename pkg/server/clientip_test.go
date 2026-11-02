@@ -1,9 +1,12 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -174,5 +177,46 @@ func TestCaptchaSharedIPWithoutTrustedProxies(t *testing.T) {
 	}
 	if issued != captchaMaxPerIP {
 		t.Fatalf("未配置信任代理时应共享配额 %d，实际 %d", captchaMaxPerIP, issued)
+	}
+}
+
+// 配置保存必须能往返 trusted_proxies（否则管理台改了不生效或丢失）。
+func TestConfigSaveRoundTripsTrustedProxies(t *testing.T) {
+	fc := defaultConfig()
+	s := newOpsTestServer(fc)
+	// apiConfigSave 写的是 s.cfg.ConfigPath（Config 而非 FileConfig 的字段）
+	s.cfg.ConfigPath = filepath.Join(t.TempDir(), "config.json")
+	t.Cleanup(func() { s.closeGroupStore() })
+	mux := http.NewServeMux()
+	s.mountWebRoutes(mux)
+
+	// 保存一组信任代理
+	body := `{"trusted_proxies":["127.0.0.1/32","10.0.0.0/8"],"admin_password":""}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/config/save", strings.NewReader(body))
+	req.Header.Set("X-Auth-Token", systemToken(t, s))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("保存失败: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 读回必须包含同样的值
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	req.Header.Set("X-Auth-Token", systemToken(t, s))
+	mux.ServeHTTP(rec, req)
+	var got struct {
+		TrustedProxies []string `json:"trusted_proxies"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.TrustedProxies) != 2 || got.TrustedProxies[0] != "127.0.0.1/32" {
+		t.Fatalf("trusted_proxies 未正确往返: %v", got.TrustedProxies)
+	}
+
+	// 保存后立即生效（无需重启）
+	if !s.isTrustedProxy("10.1.2.3") {
+		t.Error("保存后应立即生效")
 	}
 }

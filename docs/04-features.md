@@ -110,6 +110,10 @@
 | F-97 | 覆盖率门槛（CI） | ✅ | 6 个安全/协议核心包不低于基线（容差 1.5pp） | `scripts/check-coverage.py` | CI `coverage` 步骤 |
 | F-98 | 管理台可配 swarm 容量与反代 | ✅ | 配置页新增 `swarm_max_files`/`swarm_max_chunks`/`trusted_proxies` 输入 | `views/admin/ConfigView.vue` | lint/类型检查 |
 | F-99 | 前端首屏按需加载图表 | ✅ | `Chart` 改 `defineAsyncComponent`；echarts 524KB 移出首屏（700KB→140KB） | `views/admin/*View.vue` | 产物核对 |
+| F-100 | 会话层接收路径安全 | ✅ | `sanitizeName` 阻断穿越（`..`/绝对路径/反斜杠）、`availablePath` 绝不覆盖同名、`recvSizeAllowed` 边界含端点 | `session/file.go` | `pathsafety_test.go`（6 个） |
+| F-101 | 握手事件分发契约 | ✅ | `HSHub` 多播、慢消费者不阻塞读循环、注销后不再投递 | `session/handshake.go` | `hshub_test.go`（5 个） |
+| F-102 | 信令安全信封（HMAC 防篡改） | ✅ | 篡改载荷/时间戳/nonce/MAC 全部拒绝；secret 空=未启用 | `wire/wire.go` `SealSign`/`OpenSign` | `sign_test.go`（7 个） |
+| F-103 | 管理台展示概览页的运行时信息 | ✅ | 运行时长/上传清零周期/内存/协程；群组页展示群组名/备注/创建者/总块数 | `views/admin/OverviewView.vue`、`views/group/OverviewView.vue` | 类型检查 + 产物核对 |
 | F-87 | JSON 时间字段统一约定 | ✅ | 时间端点同时给 `*_ts`(绝对 Unix 秒) 与相对秒；`file_key`/`sha256` 同一值的命名区分已文档化 | `webgroup.go`、`web.go` | `TestTimeFieldsConvention` |
 
 ---

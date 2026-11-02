@@ -64,6 +64,18 @@ const nodeOption = computed(() => {
 })
 
 const wsLive = computed(() => (adminSnapshot.value ? '实时推送中' : '轮询（30s 内到达即切实时）'))
+
+// fmtUptime 把秒数渲染成人读形式。
+// 服务器同时给 uptime 与 uptime_sec，这里用前者（数值相同但语义更明确）。
+function fmtUptime(sec: number | undefined): string {
+  if (!sec || sec <= 0) return '-'
+  const d = Math.floor(sec / 86400)
+  const h = Math.floor((sec % 86400) / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  if (d > 0) return `${d} 天 ${h} 小时`
+  if (h > 0) return `${h} 小时 ${m} 分`
+  return `${m} 分`
+}
 </script>
 
 <template>
@@ -84,6 +96,15 @@ const wsLive = computed(() => (adminSnapshot.value ? '实时推送中' : '轮询
       <StatCard label="P2P 上传" :value="fmtBytes(storage?.p2p_upload)" tone="green" />
       <StatCard label="P2P 下载" :value="fmtBytes(storage?.p2p_download)" />
       <StatCard label="登记设备" :value="storage?.nodes ?? 0" />
+    </div>
+
+    <!-- 运行时长与上传清零周期：服务器一直在算这两个值，
+         但此前前端从不渲染（upload_next_reset 是 README 明确承诺要显示的）。 -->
+    <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <StatCard label="运行时长" :value="fmtUptime(ov?.uptime)" :hint="ov?.go_version" />
+      <StatCard label="上传清零周期" :value="`${ov?.upload_reset_days ?? 0} 天`" :hint="ov?.upload_next_reset" />
+      <StatCard label="内存占用" :value="`${ov?.mem_mb ?? 0} MB`" :hint="`堆 ${ov?.heap_mb ?? 0} MB`" />
+      <StatCard label="协程数" :value="ov?.goroutines ?? 0" />
     </div>
 
     <div v-if="groups?.memory_mode" class="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-700 dark:bg-amber-950/40 dark:text-amber-400">

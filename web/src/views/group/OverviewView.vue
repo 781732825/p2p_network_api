@@ -73,11 +73,32 @@ const tab = ref<'nodes' | 'files'>('nodes')
     <div v-if="msg" class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-950/40 dark:text-red-400">{{ msg }}</div>
     <div v-if="error" class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-950/40 dark:text-red-400">{{ error }}</div>
 
+    <!-- 群组元信息：服务器一直在返回，此前页面完全不展示。
+         群组管理员看不到"我管的是哪个群组、谁建的、备注是什么"，
+         也没法确认 files_chunks 这个决定存储成本的关键指标。 -->
+    <div class="card card-pad">
+      <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
+        <span class="text-base font-semibold">{{ ov?.group ?? '-' }}</span>
+        <span v-if="ov?.note" class="text-slate-500">{{ ov.note }}</span>
+        <span v-else class="text-xs text-slate-400">（无备注）</span>
+      </div>
+      <p class="mt-1 text-xs text-slate-400">
+        创建于 {{ ov?.created_at ? fmtTime(ov.created_at) : '-' }}
+        <span v-if="ov?.created_by"> · 创建者 {{ ov.created_by }}</span>
+      </p>
+    </div>
+
     <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
       <StatCard label="群组节点" :value="ov?.nodes ?? 0" :hint="`${ov?.online ?? 0} 在线`" />
       <StatCard label="共享文件" :value="ov?.files ?? 0" tone="brand" />
       <StatCard label="文件总大小" :value="fmtBytes(ov?.files_bytes)" />
       <StatCard label="P2P 上传" :value="fmtBytes(ov?.p2p_upload)" tone="green" />
+    </div>
+
+    <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <StatCard label="P2P 下载" :value="fmtBytes(ov?.p2p_download)" />
+      <!-- chunks 是存储成本的真实指标：每个块都要存 32 字节哈希 -->
+      <StatCard label="总块数" :value="ov?.files_chunks ?? 0" hint="每块 32 字节哈希开销" />
     </div>
 
     <div class="card">

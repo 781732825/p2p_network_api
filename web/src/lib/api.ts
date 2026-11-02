@@ -101,6 +101,16 @@ export interface Overview {
   online: number
   swarm_files?: number
   uptime?: number
+  /** 运行时长（秒），与 uptime 同值、命名更明确 */
+  uptime_sec?: number
+  /** 运行时信息：服务器一直在返回，此前前端未声明也未渲染 */
+  go_version?: string
+  mem_mb?: number
+  heap_mb?: number
+  sys_mb?: number
+  goroutines?: number
+  port?: number
+  web_port?: number
   /** 累计上传清零周期（天），0 = 不清零 */
   upload_reset_days?: number
   /** 下一次清零的人读文案（与 upload_reset_days 同源） */

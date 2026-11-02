@@ -3,6 +3,9 @@
   "pkg/groupstore": 56,
   "pkg/rudp": 90,
   "pkg/secure": 94,
+  "pkg/session": 49,
   "pkg/signaling": 49,
-  "pkg/swarm": 70
+  "pkg/swarm": 70,
+  "pkg/tcpunch": 67,
+  "pkg/wire": 79
 }

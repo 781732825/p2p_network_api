@@ -39,6 +39,9 @@ GUARDED = [
     "pkg/swarm",      # P2P 下载 + 限流
     "pkg/groupstore", # 群组凭据
     "pkg/rudp",       # 可靠传输
+    "pkg/session",    # 会话层：握手分发、文件接收路径安全、回调并发
+    "pkg/wire",       # 协议编解码 + 信令安全信封（HMAC 防篡改）
+    "pkg/tcpunch",    # TCP 打洞报告与端口占用诊断
 ]
 
 
