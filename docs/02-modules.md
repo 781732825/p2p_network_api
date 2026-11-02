@@ -386,11 +386,13 @@ api · session · swarm ← cgo
 | 函数/常量 | 说明 |
 |---|---|
 | `String()` | 单行构建信息（`p2p 1.2.3 (abc1234) built ... go1.23 linux/amd64`），供 `-version` |
-| `ProtocolVersion` | 线上协议版本（当前 1），**与发行版本号无关** |
+| `ProtocolVersion` | 线上协议版本（当前 1），**与发行版本号无关**。是 `wire.ProtocolVersion` 的别名——不要在 buildinfo 里重新定义数字 |
 | `Compat()` | `<发行版本> proto=<协议版本>` |
 
 `scripts/build-all.sh` 与 CI 的 build 作业都用 `git describe` / `git rev-parse` 注入；
 未注入时输出 `dev`，便于一眼区分官方发行版与本地构建。
+
+当前基线 tag：`v1.0.0`。改协议版本或门槛见 [03-protocol.md §15](03-protocol.md) 与 `CHANGELOG.md`。
 
 ---
 
