@@ -173,7 +173,7 @@ func (s *Server) apiAdminGroupDisable(w http.ResponseWriter, r *http.Request) {
 	s.addEvent(Event{
 		Kind: "manage", Text: fmt.Sprintf("系统管理员禁用群组 %s", req.Group),
 		Status: "completed", Result: "group_disabled", Group: req.Group,
-		ActorAddr: clientIP(r),
+		ActorAddr: s.clientIP(r),
 	})
 	writeJSON(w, map[string]bool{"ok": true})
 }
@@ -195,7 +195,7 @@ func (s *Server) apiAdminGroupEnable(w http.ResponseWriter, r *http.Request) {
 	s.addEvent(Event{
 		Kind: "manage", Text: fmt.Sprintf("系统管理员启用群组 %s", req.Group),
 		Status: "completed", Result: "group_enabled", Group: req.Group,
-		ActorAddr: clientIP(r),
+		ActorAddr: s.clientIP(r),
 	})
 	writeJSON(w, map[string]bool{"ok": true})
 }
@@ -233,7 +233,7 @@ func (s *Server) apiAdminGroupDelete(w http.ResponseWriter, r *http.Request) {
 		Kind:   "manage",
 		Text:   fmt.Sprintf("系统管理员删除群组 %s（连带 %d 条文件登记）", req.Group, removed),
 		Status: "completed", Result: "group_deleted", Group: req.Group,
-		ActorAddr: clientIP(r),
+		ActorAddr: s.clientIP(r),
 	})
 	writeJSON(w, map[string]any{"ok": true, "removed_files": removed})
 }
@@ -257,7 +257,7 @@ func (s *Server) apiAdminGroupResetPassword(w http.ResponseWriter, r *http.Reque
 	s.addEvent(Event{
 		Kind: "manage", Text: fmt.Sprintf("系统管理员强制重置群组 %s 的管理密码", req.Group),
 		Status: "completed", Result: "group_force_reset", Group: req.Group,
-		ActorAddr: clientIP(r),
+		ActorAddr: s.clientIP(r),
 	})
 	writeJSON(w, map[string]any{
 		"ok": true, "group": req.Group, "admin_password": pass,

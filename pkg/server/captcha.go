@@ -157,7 +157,7 @@ func (s *Server) captchas() *captchaStore {
 // 不返回答案（废话），也不返回图片：算术题在这个威胁模型下足够，
 // 且不需要引入图像库。
 func (s *Server) apiGroupCaptcha(w http.ResponseWriter, r *http.Request) {
-	id, q, err := s.captchas().Issue(clientIP(r))
+	id, q, err := s.captchas().Issue(s.clientIP(r))
 	if err != nil {
 		// 上限触发：给 429，让前端提示"稍后再试"而不是"服务器错误"
 		http.Error(w, `{"error":"请求过多，请稍后再试"}`, http.StatusTooManyRequests)

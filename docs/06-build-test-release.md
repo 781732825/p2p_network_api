@@ -238,6 +238,32 @@ Windows ARM64 宿主可运行 amd64 DLL（模拟）。如未来需要，须自�
 
 ---
 
+## 4.4 覆盖率门槛
+
+`scripts/check-coverage.py` 守六个包：`secure`（握手/加密/签名）、`signaling`（信令 RPC）、
+`endpoint`（UDP 收发）、`swarm`（下载/限流）、`groupstore`（群组凭据）、`rudp`（可靠传输）。
+
+基线存于 `scripts/coverage-baseline.json`，取实测值向下取整，容差 1.5 个百分点
+（并发测试有时序抖动，rudp 实测可达 0.7 个百分点）。
+
+**这类门槛防的是什么**：加固前 `secure` 只有 22.1%（X25519 握手、密钥派生、所有签名函数
+覆盖率 0），`signaling` 17.4%，`endpoint` 17.1%，而 CI 全绿。加密代码的错误分支
+（密钥不匹配、篡改、降级）是最难靠 e2e 覆盖、也最不该靠运气的地方。
+
+覆盖率提升来自真实测试，不是门槛逼出来的空断言：
+
+| 包 | 加固前 | 现在 |
+|---|---|---|
+| `secure` | 22.1% | **94.8%** |
+| `endpoint` | 17.1% | **85.0%** |
+| `signaling` | 17.4% | **49.5%** |
+| `swarm` | 66.3% | **70.5%** |
+
+确认提升是真实的之后，用 `python scripts/check-coverage.py --update` 刷新基线。
+**不要**为了过门槛写无断言的空测试——门槛是防回落，不是产出指标。
+
+---
+
 ## 5. 发布流程
 
 ```bash
@@ -261,6 +287,7 @@ bash scripts/build-all.sh         # 含 ABI 检查 → dist/
 - [ ] `go test -race ./pkg/...` 全绿
 - [ ] `python scripts/check-abi.py` 通过
 - [ ] `python scripts/check-docs.py` 通过
+- [ ] `python scripts/check-coverage.py` 通过（安全/协议核心包不低于基线）
 - [ ] 若改动了前端：已重新构建 `p2pserver.exe`（前端 `go:embed`）
 - [ ] 若改动了协议：`PROTOCOL.md` + `docs/03-protocol.md` 已同步
 - [ ] 若改动了功能：`docs/04-features.md` 已同步（见 [09-doc-maintenance.md](09-doc-maintenance.md)）

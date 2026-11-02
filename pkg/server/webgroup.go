@@ -155,7 +155,7 @@ func (s *Server) apiGroupCreate(w http.ResponseWriter, r *http.Request) {
 	//
 	// 为什么必须有：本端点无需登录（第一次用的人还没有账号），
 	// 仅靠静态 group_create_key 挡不住"密钥泄漏后无限制建群"。
-	if !s.captchas().Verify(req.CaptchaID, clientIP(r), req.CaptchaAnswer) {
+	if !s.captchas().Verify(req.CaptchaID, s.clientIP(r), req.CaptchaAnswer) {
 		http.Error(w, `{"error":"验证码错误或已过期，请刷新后重试"}`, http.StatusBadRequest)
 		return
 	}
@@ -170,7 +170,7 @@ func (s *Server) apiGroupCreate(w http.ResponseWriter, r *http.Request) {
 			s.addEvent(Event{
 				Kind: "keyfail", Text: "创建群组被拒：创建密钥错误",
 				Status: "failure", Result: "group_create_denied",
-				ActorAddr: clientIP(r),
+				ActorAddr: s.clientIP(r),
 			})
 			http.Error(w, `{"error":"创建密钥错误"}`, http.StatusForbidden)
 			return
@@ -206,10 +206,10 @@ func (s *Server) apiGroupCreate(w http.ResponseWriter, r *http.Request) {
 	var created *groupstore.Created
 	var err error
 	if hasAdmin {
-		created, err = gs.CreateEx(req.Name, strings.TrimSpace(req.Note), clientIP(r),
+		created, err = gs.CreateEx(req.Name, strings.TrimSpace(req.Note), s.clientIP(r),
 			req.AdminPassword, req.SecurityPassword)
 	} else {
-		created, err = gs.Create(req.Name, strings.TrimSpace(req.Note), clientIP(r))
+		created, err = gs.Create(req.Name, strings.TrimSpace(req.Note), s.clientIP(r))
 	}
 	switch {
 	case errors.Is(err, groupstore.ErrInvalidID):
@@ -232,7 +232,7 @@ func (s *Server) apiGroupCreate(w http.ResponseWriter, r *http.Request) {
 	s.addEvent(Event{
 		Kind: "manage", Text: fmt.Sprintf("创建群组 %s", g.Name),
 		Status: "completed", Result: "group_created", Group: g.Name,
-		ActorAddr: clientIP(r),
+		ActorAddr: s.clientIP(r),
 	})
 	// 密码的回显策略：
 	//   - 服务器生成的 → 必须回显（不给出就丢失了，服务器只存哈希）
@@ -261,7 +261,7 @@ func (s *Server) apiGroupCreate(w http.ResponseWriter, r *http.Request) {
 func groupGuardKey(ip string) string { return "group|" + ip }
 
 func (s *Server) apiGroupLogin(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	key := groupGuardKey(ip)
 	// 与 /api/login 同一套防爆破：群组管理密码同样是一次性随机串，
 	// 仅靠 publicLimit(60/min) 挡不住长跑爆破。
@@ -290,7 +290,7 @@ func (s *Server) apiGroupLogin(w http.ResponseWriter, r *http.Request) {
 		s.addEvent(Event{
 			Kind: "keyfail", Text: fmt.Sprintf("群组管理员登录失败: %s", req.Group),
 			Status: "failure", Result: "group_login_failed", Group: req.Group,
-			ActorAddr: clientIP(r),
+			ActorAddr: s.clientIP(r),
 		})
 		if justLocked := s.loginGuard.fail(key); justLocked {
 			s.addEvent(Event{
@@ -303,7 +303,7 @@ func (s *Server) apiGroupLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.loginGuard.success(key)
-	sess, err := s.sessions().Issue(groupScopeOf(g.Name), clientIP(r), SystemSessionTTL)
+	sess, err := s.sessions().Issue(groupScopeOf(g.Name), s.clientIP(r), SystemSessionTTL)
 	if err != nil {
 		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusInternalServerError)
 		return
@@ -312,7 +312,7 @@ func (s *Server) apiGroupLogin(w http.ResponseWriter, r *http.Request) {
 	s.addEvent(Event{
 		Kind: "manage", Text: fmt.Sprintf("群组管理员登录: %s", g.Name),
 		Status: "completed", Result: "group_login", Group: g.Name,
-		ActorAddr: clientIP(r),
+		ActorAddr: s.clientIP(r),
 	})
 	writeJSON(w, map[string]any{
 		"ok": true, "token": token,
@@ -674,7 +674,7 @@ func (s *Server) apiGroupFileDelete(w http.ResponseWriter, r *http.Request) {
 	s.addEvent(Event{
 		Kind: "manage", Text: fmt.Sprintf("群组 %s 删除文件登记 %.16s", sc.Group.Name, req.FileKey),
 		Status: "completed", Result: "group_file_deleted", Group: sc.Group.Name,
-		ActorAddr: clientIP(r),
+		ActorAddr: s.clientIP(r),
 	})
 	writeJSON(w, map[string]bool{"ok": true})
 }
@@ -713,7 +713,7 @@ func (s *Server) apiGroupPasswordReset(w http.ResponseWriter, r *http.Request) {
 func recoverGuardKey(ip string) string { return "recover|" + ip }
 
 func (s *Server) apiGroupRecover(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	key := recoverGuardKey(ip)
 	if s.loginGuard.locked(key) {
 		http.Error(w, `{"error":"失败次数过多，已临时锁定"}`, http.StatusTooManyRequests)
@@ -739,7 +739,7 @@ func (s *Server) apiGroupRecover(w http.ResponseWriter, r *http.Request) {
 		s.addEvent(Event{
 			Kind: "keyfail", Text: fmt.Sprintf("群组安全密码校验失败: %s", req.Group),
 			Status: "failure", Result: "group_recover_failed", Group: req.Group,
-			ActorAddr: clientIP(r),
+			ActorAddr: s.clientIP(r),
 		})
 		// 统一文案：不区分"群组不存在"、"无安全密码"、"安全密码错"
 		if justLocked := s.loginGuard.fail(key); justLocked {
@@ -757,7 +757,7 @@ func (s *Server) apiGroupRecover(w http.ResponseWriter, r *http.Request) {
 	s.addEvent(Event{
 		Kind: "manage", Text: fmt.Sprintf("群组 %s 通过安全密码重置管理密码", req.Group),
 		Status: "completed", Result: "group_recovered", Group: req.Group,
-		ActorAddr: clientIP(r),
+		ActorAddr: s.clientIP(r),
 	})
 	writeJSON(w, map[string]any{
 		"ok": true, "group": req.Group,
@@ -799,7 +799,7 @@ func (s *Server) apiGroupSecurityChange(w http.ResponseWriter, r *http.Request) 
 	s.addEvent(Event{
 		Kind: "manage", Text: fmt.Sprintf("群组 %s 修改安全密码", sc.Group.Name),
 		Status: "completed", Result: "group_security_changed", Group: sc.Group.Name,
-		ActorAddr: clientIP(r),
+		ActorAddr: s.clientIP(r),
 	})
 	// 修改安全密码不吊销管理会话：两者是不同凭据，改安全密码
 	// 不应把正在工作的管理员踢下线。

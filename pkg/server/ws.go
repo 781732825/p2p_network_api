@@ -384,7 +384,7 @@ func (s *Server) wsHandler(channel, requiredScope string) http.HandlerFunc {
 		if channel == "group" {
 			hub = s.wsGroupHub()
 		}
-		ip := clientIP(r)
+		ip := s.clientIP(r)
 		c := newWSConn(ws, scope, channel)
 		if !hub.add(c, ip) {
 			_ = ws.SetWriteDeadline(time.Now().Add(wsWriteWait))

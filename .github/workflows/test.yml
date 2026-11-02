@@ -43,6 +43,14 @@ jobs:
         id: docs
         run: python3 scripts/check-docs.py
 
+      # 覆盖率门槛：只守安全/协议核心包（secure/signaling/endpoint/swarm/
+      # groupstore/rudp）。加固前这些包的实际覆盖是 22%/17%/17%，CI 却全绿——
+      # 加密握手的错误分支（密钥不匹配、降级、篡改）完全无人测试。
+      # 门槛取实测值向下取整并留 1.5 个百分点容差，只防大幅回落。
+      - name: 覆盖率门槛（安全/协议核心）
+        id: coverage
+        run: python3 scripts/check-coverage.py
+
       # 前端产物一致性：web/ 源码改动必须重新构建并提交 pkg/server/web/dist。
       # 若不检查，仓库里的 dist 会悄悄落后于源码，线上跑的是旧界面。
       - name: 前端产物一致性（web/ ↔ dist/）

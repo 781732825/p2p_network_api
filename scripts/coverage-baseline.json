@@ -1,0 +1,8 @@
+{
+  "pkg/endpoint": 85,
+  "pkg/groupstore": 56,
+  "pkg/rudp": 90,
+  "pkg/secure": 94,
+  "pkg/signaling": 49,
+  "pkg/swarm": 70
+}

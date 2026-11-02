@@ -90,3 +90,42 @@ func TestRegisterSig(t *testing.T) {
 		t.Fatal("signature must not verify under a different pub")
 	}
 }
+
+// BumpCtr 必须单调递增，从 1 开始（0 被保留为非法计数器）。
+//
+// 计数器复用会让同一 nonce 加密两个不同明文——GCM 下这是灾难性失效
+// （不仅泄漏明文，还能伪造认证标签）。
+func TestBumpCtrMonotonic(t *testing.T) {
+	c, err := NewCipher(RandomBytes(KeySize), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[uint64]bool)
+	var prev uint64
+	for i := 0; i < 100; i++ {
+		ctr := c.BumpCtr()
+		if ctr == 0 {
+			t.Fatal("计数器不得为 0（0 被保留为非法）")
+		}
+		if prev != 0 && ctr != prev+1 {
+			t.Fatalf("计数器必须连续递增：%d -> %d", prev, ctr)
+		}
+		if seen[ctr] {
+			t.Fatalf("计数器重复：%d（GCM 下会灾难性失效）", ctr)
+		}
+		seen[ctr] = true
+		prev = ctr
+	}
+}
+
+// 两个独立 Cipher 实例的计数器互不影响（收发各一个实例）。
+func TestBumpCtrIndependentPerCipher(t *testing.T) {
+	key := RandomBytes(KeySize)
+	a, _ := NewCipher(key, 0)
+	b, _ := NewCipher(key, 1)
+	for i := 0; i < 5; i++ {
+		if ga, gb := a.BumpCtr(), b.BumpCtr(); ga != gb {
+			t.Fatalf("两个实例的计数器应同步推进：%d vs %d", ga, gb)
+		}
+	}
+}
