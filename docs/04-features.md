@@ -114,6 +114,7 @@
 | F-101 | 握手事件分发契约 | ✅ | `HSHub` 多播、慢消费者不阻塞读循环、注销后不再投递 | `session/handshake.go` | `hshub_test.go`（5 个） |
 | F-102 | 信令安全信封（HMAC 防篡改） | ✅ | 篡改载荷/时间戳/nonce/MAC 全部拒绝；secret 空=未启用 | `wire/wire.go` `SealSign`/`OpenSign` | `sign_test.go`（7 个） |
 | F-103 | 管理台展示概览页的运行时信息 | ✅ | 运行时长/上传清零周期/内存/协程；群组页展示群组名/备注/创建者/总块数 | `views/admin/OverviewView.vue`、`views/group/OverviewView.vue` | 类型检查 + 产物核对 |
+| F-104 | 会话对端 ID 正确识别 | ✅ | `sessPeer` 映射让 `DisconnectPeer`/`Sessions()` 拿到设备 ID（此前用随机 `Session.ID()`，两者全部失效）；`sendPunchReq` 载荷改为发起方 ID | `api/api.go`、`server/server.go` | `public_api_test.go` |
 | F-87 | JSON 时间字段统一约定 | ✅ | 时间端点同时给 `*_ts`(绝对 Unix 秒) 与相对秒；`file_key`/`sha256` 同一值的命名区分已文档化 | `webgroup.go`、`web.go` | `TestTimeFieldsConvention` |
 
 ---

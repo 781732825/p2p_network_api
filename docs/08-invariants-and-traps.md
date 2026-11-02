@@ -851,3 +851,23 @@ python scripts/check-docs.py
 白名单的语义收敛为“允许**未登记**的群组名”，而不是“让已禁用的群组重新生效”。
 
 回归测试：`TestDisabledGroupBeatsWhitelist`、`TestWhitelistAllowsUnregistered`。
+
+### 12. 会话 ID ≠ 对端设备 ID
+
+`session.Session.ID()` 是握手时由发起方生成的**随机会话 ID**（用于
+DATA/BEAT 外层包的会话路由），与设备身份无关。识别"这条会话属于哪个设备"
+必须走 `Node.sessPeer[session]`。
+
+**踩过的坑**：
+
+| 位置 | 错误写法 | 实际后果 |
+|---|---|---|
+| `DisconnectPeer` | `s.ID() == peerID` | 永远匹配不到 → 恒定返回 0，一条会话都没断 |
+| `Sessions()` | `PeerID: s.ID()` | 返回随机数 → 调用方拿它去 Connect/Disconnect 全部落空 |
+| `sendPunchReq` 载荷 | 填 `targetID`（被叫方自己） | 被叫方把对端记成自己 |
+
+三处叠加时，`DisconnectPeer` 的注释写着"返回实际关闭的会话数"，
+但实现返回 0；调用方以为断开成功，实际连接还在。这类"签名正确、语义错误"
+的缺陷不会让任何测试失败——**除非专门断言返回值与会话数**。
+
+回归测试：`TestDisconnectPeerClosesOnlyTarget`、`TestSessionCountMatchesSessions`。

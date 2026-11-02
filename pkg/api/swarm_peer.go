@@ -77,7 +77,7 @@ func (n *Node) ConnectSwarm(peerID uint32, groupKey string) (*session.Session, e
 		if err != nil {
 			return nil, err
 		}
-		n.trackSession(sess)
+		n.trackSession(sess, peerID)
 		sessionSuccess = true
 		transport = "udp"
 		return sess, nil
@@ -107,7 +107,7 @@ func (n *Node) ConnectSwarm(peerID uint32, groupKey string) (*session.Session, e
 		return nil, err
 	}
 	go func() { <-sess.Done(); _ = sep.Close() }()
-	n.trackSession(sess)
+	n.trackSession(sess, peerID)
 	sessionSuccess = true
 	transport = "tcp"
 	return sess, nil

@@ -451,7 +451,9 @@ func (n *Node) Sessions() []PeerSession {
 		if s.Group() != "" {
 			continue // 群组会话不对应用暴露
 		}
-		out = append(out, PeerSession{PeerID: s.ID(), Initiate: s.Initiator(), Group: s.Group()})
+		// PeerID 必须是设备 ID（sessPeer），不是会话 ID（s.ID()）。
+		// 后者是随机数，调用方拿它去 Connect/DisconnectPeer 会全部落空。
+		out = append(out, PeerSession{PeerID: n.sessPeer[s], Initiate: s.Initiator(), Group: s.Group()})
 	}
 	n.sessMu.Unlock()
 	return out

@@ -1543,7 +1543,7 @@ func (s *Server) onConnectReq(sf *wire.SignFrame, addr *net.UDPAddr, from *net.U
 		wire.Cand{Addr: *devAddr, Proto: wire.ProtoUDP},
 		wire.Cand{Addr: udpOfTCP(devTCP), Proto: wire.ProtoTCP})
 	// 通知应答端（带重传，直到收到确认；以挑战 nonce 作为本次连接的关联键）
-	go s.sendPunchReq(targetID, devAddr, addr, ctrlNAT, ctrlCands, challenge, isSwarm)
+	go s.sendPunchReq(ctrlID, targetID, devAddr, addr, ctrlNAT, ctrlCands, challenge, isSwarm)
 	// 给发起方回对端信息
 	w := wire.NewBuf(64).Str("").U8(devNAT)
 	encodeCands(w, devCands)
@@ -1733,8 +1733,14 @@ func (s *Server) setAddrIdx(d *device, id uint32, newAddr *net.UDPAddr) {
 	s.addrIdx[addrKey(newAddr)] = id
 }
 
-func (s *Server) sendPunchReq(targetID uint32, devAddr, ctrlAddr *net.UDPAddr, ctrlNAT uint8, ctrlCands []wire.Cand, chalNonce []byte, isSwarm bool) {
-	w := wire.NewBuf(96).U32(targetID)
+// sendPunchReq 通知**被叫方**有已授权的连接进来。
+//
+// 载荷里的 ID 是**发起方**（ctrlID），不是被叫方：接收方要据此知道
+// "谁在连我"。此前这里传的是 targetID（被叫方自己），
+// 于是被叫方把对端记录成自己——会话的对端 ID 全错，
+// 表现为 Sessions() 返回错误的 PeerID、DisconnectPeer 永远匹配不到。
+func (s *Server) sendPunchReq(ctrlID, targetID uint32, devAddr, ctrlAddr *net.UDPAddr, ctrlNAT uint8, ctrlCands []wire.Cand, chalNonce []byte, isSwarm bool) {
+	w := wire.NewBuf(96).U32(ctrlID)
 	w.Addr(ctrlAddr)
 	w.U8(ctrlNAT).Raw(chalNonce).U8(func() byte {
 		if isSwarm {

@@ -137,8 +137,16 @@ type Node struct {
 	swarmBadMu sync.Mutex
 	swarmBad   map[uint32]swarmBadEntry // nodeID → 坏块记录
 	sessCount  atomic.Int32
-	limits     *swarm.Limits // 节点级限速：同进程多 Node 互不影响
-	limitsMu   sync.Mutex
+	// sessPeer 记录 session.Session → 对端设备 ID。
+	//
+	// 为什么需要：session.Session.ID() 是**随机会话 ID**（握手时生成，
+	// 与设备身份无关），不能用它识别"这条会话属于哪个设备"。
+	// 此前 DisconnectPeer 与 Sessions() 都把它当对端 ID 用，
+	// 导致 DisconnectPeer 永远匹配不到（返回 0，会话不断），
+	// Sessions() 返回的 PeerID 是随机数——调用方按它下发指令会打到空气里。
+	sessPeer map[*session.Session]uint32
+	limits   *swarm.Limits // 节点级限速：同进程多 Node 互不影响
+	limitsMu sync.Mutex
 
 	onSession func(*session.Session)
 
@@ -201,7 +209,7 @@ func StartNode(cfg Config) (*Node, error) {
 	if cfg.AllowPrivateHTTPFallback {
 		cfg.Logf("警告: 已允许 swarm HTTP 兜底访问私有/环回地址（manifest.URL 不再受 SSRF 策略保护）")
 	}
-	n := &Node{cfg: cfg, hub: session.NewHSHub(), punchers: make(map[*natdisco.Puncher]bool), punchReqs: make(map[string]struct{}), tcpPunchEps: make(map[*endpoint.StreamEndpoint]struct{}), sessSet: make(map[*session.Session]struct{}), swarmFiles: make(map[string]*swarmShare), swarmBad: make(map[uint32]swarmBadEntry), dlTasks: make(map[*swarm.DownloadTask]struct{}), closed: make(chan struct{}), logf: cfg.Logf}
+	n := &Node{cfg: cfg, hub: session.NewHSHub(), punchers: make(map[*natdisco.Puncher]bool), punchReqs: make(map[string]struct{}), tcpPunchEps: make(map[*endpoint.StreamEndpoint]struct{}), sessSet: make(map[*session.Session]struct{}), sessPeer: make(map[*session.Session]uint32), swarmFiles: make(map[string]*swarmShare), swarmBad: make(map[uint32]swarmBadEntry), dlTasks: make(map[*swarm.DownloadTask]struct{}), closed: make(chan struct{}), logf: cfg.Logf}
 	n.watchPeerGen = make(map[uint32]uint64)
 
 	serverAddr, err := net.ResolveUDPAddr("udp", cfg.Server)
@@ -559,7 +567,11 @@ func (n *Node) DisconnectPeer(peerID uint32) int {
 	n.sessMu.Lock()
 	sessions := make([]*session.Session, 0, len(n.sessSet))
 	for s := range n.sessSet {
-		if s.ID() == peerID {
+		// 必须用 sessPeer（对端设备 ID）而不是 s.ID()：
+		// s.ID() 是握手时生成的随机会话 ID，与设备身份无关。
+		// 此前用它比较，导致本方法永远匹配不到任何会话、恒定返回 0
+		// ——调用方以为"已断开"，实际连一条都没断。
+		if n.sessPeer[s] == peerID {
 			sessions = append(sessions, s)
 		}
 	}
@@ -778,7 +790,7 @@ func (n *Node) connect(peerID uint32, key string, autoWatch bool) (*session.Sess
 		if err != nil {
 			return nil, report, err
 		}
-		n.trackSession(sess)
+		n.trackSession(sess, peerID)
 		// 与入站/重连路径一致：主动 Connect 建立的会话同样通知应用
 		if fn := n.onSessionOnce(); fn != nil {
 			fn(sess)
@@ -820,7 +832,7 @@ func (n *Node) connect(peerID uint32, key string, autoWatch bool) (*session.Sess
 	go func() { <-sess.Done(); _ = sep.Close() }() // 流端点随会话存活
 	report.Outcome += "；UDP 打洞失败，已自动回退 TCP 直连"
 	n.logf("TCP 直连成功（TCP 模式会话）")
-	n.trackSession(sess)
+	n.trackSession(sess, peerID)
 	if fn := n.onSessionOnce(); fn != nil {
 		fn(sess)
 	}
@@ -906,7 +918,7 @@ func (n *Node) removePuncher(p *natdisco.Puncher) {
 	n.mu.Unlock()
 }
 
-func (n *Node) trackSession(sess *session.Session) {
+func (n *Node) trackSession(sess *session.Session, peerID uint32) {
 	// Close 快照后新入站的会话会漏关：注册前先拒绝，入站握手在节点关闭后不再接入
 	select {
 	case <-n.closed:
@@ -916,6 +928,7 @@ func (n *Node) trackSession(sess *session.Session) {
 	}
 	n.sessMu.Lock()
 	n.sessSet[sess] = struct{}{}
+	n.sessPeer[sess] = peerID
 	n.sessMu.Unlock()
 	n.sessCount.Add(1) // 此前从未写入，SessionCount() 恒为 0
 	// swarm 块服务：所有会话统一接线到本机供应注册表（n.swarmFiles）。
@@ -924,6 +937,7 @@ func (n *Node) trackSession(sess *session.Session) {
 	sess.OnClosed(func(err error) {
 		n.sessMu.Lock()
 		delete(n.sessSet, sess)
+		delete(n.sessPeer, sess)
 		n.sessMu.Unlock()
 		n.sessCount.Add(-1)
 	})
@@ -1247,7 +1261,9 @@ func (n *Node) handlePunchReqWithNonce(ctrlID uint32, ctrlPublic *net.UDPAddr, c
 					// 会话存活期间保持流端点，会话结束即关闭
 					go func() { <-s.Done(); _ = sep.Close() }()
 				}
-				n.trackSession(s)
+				// 入站会话的对端就是发起方 ctrlID（服务器已用设备 KEY 认证过
+				// 该请求，因此该 ID 可信）。
+				n.trackSession(s, ctrlID)
 				if fn := n.onSessionOnce(); fn != nil {
 					fn(s)
 				}
