@@ -222,15 +222,5 @@ func hashFile(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// partExists 报告是否存在可用于续传的断点（仅用于日志与进度展示）。
-func partExists(outputPath string) bool {
-	part, meta := partPaths(outputPath)
-	if _, err := os.Stat(part); err != nil {
-		return false
-	}
-	_, err := os.Stat(meta)
-	return err == nil
-}
-
 // errPartBusy 同一输出路径已有下载在途。
 var errPartBusy = errors.New("swarm: 同一输出路径已有下载在途")

@@ -186,7 +186,7 @@ func TestEOFAfterFIN(t *testing.T) {
 		p.a.Write(payload)
 		p.a.CloseWrite()
 	}()
-	got := make([]byte, 0, 4096)
+	var got []byte
 	// 读循环放在 goroutine 里并加超时：Read 是阻塞的，若 FIN 丢失它会永久挂住，
 	// 只能靠 go test 的整体超时才失败——报错信息会指向"test timed out"，
 	// 看不出是 FIN/EOF 的问题。这里给出精确的失败原因。

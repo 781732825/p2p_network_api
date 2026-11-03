@@ -18,6 +18,7 @@
 | [10-upgrade-migration.md](10-upgrade-migration.md) | **升级与迁移指引**：破坏性变更、`swarm_group_keys` 自动导入、准入降级、TLS 启用、回滚 | 配置默认值或准入语义变化 |
 | [09-doc-maintenance.md](09-doc-maintenance.md) | 变更类型 → 必须更新哪些文档的映射表；自检脚本 `scripts/check-docs.py` | 文档结构本身变化 |
 | [11-admin-console.md](11-admin-console.md) | **管理台全貌**：两套角色与作用域、管理会话存储、群组生命周期与双密码、准入控制、WS 通道、Vue 前端目录与构建 | 路由/鉴权/群组语义/WS/前端结构变化 |
+| [12-real-machine-verification.md](12-real-machine-verification.md) | **真机验证**：哪些问题在 Windows 上发现不了（ELF 加载、交叉编译链路、构建脚本平台分支）、instabox MCP 的配置与三个实测坑、验证清单 | 新增/变更远程验证方式、发现平台特有的构建问题时 |
 
 根目录文档与本目录的分工：
 
@@ -37,6 +38,7 @@
 - **要部署/排障**：07-operations.md（含 `/healthz` 探活、`-version` 确认、续传与群组隔离排障）
 - **要改管理台**：11-admin-console.md（角色/会话/群组/WS/前端）
 - **要实现兼容客户端**：PROTOCOL.md + 03-protocol.md
+- **产物发布前**：06（构建）→ 12（真机验证清单）——`.so`/`.dll` 的加载问题只有真机能发现
 
 ## 文档基线
 

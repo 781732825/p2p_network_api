@@ -2,7 +2,6 @@ package server
 
 import (
 	"embed"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,7 +17,6 @@ import (
 	"time"
 
 	"p2p/pkg/buildinfo"
-	"p2p/pkg/secure"
 	"p2p/pkg/wire"
 )
 
@@ -210,12 +208,6 @@ func workdir() string {
 		return "-"
 	}
 	return wd
-}
-
-func randHex(n int) string {
-	// 每 hex 字符须消耗 4 位随机：此前 v&0xf 只取低 4 位（n 字节 → n 字符，
-	// 实际熵 4n 而非 8n）。hex.EncodeToString 用满全部随机位。
-	return hex.EncodeToString(secure.RandomBytes((n + 1) / 2))[:n]
 }
 
 // auth 简单 token 校验中间件。

@@ -351,28 +351,6 @@ func (s *peerScheduler) empty() bool {
 	return len(s.peers) == 0
 }
 
-// busy 是否有 peer 当前不可用但稍后会可用（在途 inflight 或冷却中）。
-//
-// 用途：区分"彻底没有源"与"源正忙"。前者应尽快落到 HTTP 兜底或报错；
-// 后者只应短暂等待——否则并发 worker 会把自己唯一的做种方挤掉：
-// 单 peer + 4 worker 时，1 个 worker 在传，另外 3 个立刻转 HTTP，
-// 结果是 "P2P=1 HTTP=11"，P2P 加速形同虚设。
-func (s *peerScheduler) busy() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	for _, p := range s.peers {
-		p.mu.Lock()
-		inflight := p.inflight
-		cooling := now.Before(p.cooldown)
-		p.mu.Unlock()
-		if inflight || cooling {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *peerScheduler) success(p *peerHandle) {
 	p.mu.Lock()
 	p.inflight = false

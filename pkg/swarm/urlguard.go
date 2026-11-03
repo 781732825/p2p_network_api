@@ -145,14 +145,6 @@ func isPublicIP(ip net.IP) bool {
 	return true
 }
 
-// checkURLTargetOrWrapped 便于在已有错误上包装上下文。
-func checkURLTargetOrWrapped(ctx context.Context, rawURL string) error {
-	if err := checkURLTarget(ctx, rawURL); err != nil {
-		return fmt.Errorf("%w", err)
-	}
-	return nil
-}
-
 // safeDo 在发出请求前做目标校验，是 fetchRange/getFileSize/probeRange
 // 的统一入口——所有对外部 URL 的请求都必须经过这里，否则校验会被绕过。
 func safeDo(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {

@@ -635,3 +635,24 @@ cat /proc/net/tcp | grep -i $(printf '%04X' <port>)
 两者都只在创建时以明文返回一次，服务器只存 HMAC-SHA256 哈希。丢失管理密码时用安全密码
 自助重置（`/api/group/recover`，重置后该群组全部会话立即失效）；两者都丢失只能由
 系统管理员强制重置。安全密码可通过 `/api/group/security` 修改（需旧值）。
+
+---
+
+## 11. 真机验证（发布前必做）
+
+`docs/06` 的构建产物分两类：纯 Go 二进制（本机可完整验证）与 **c-shared 共享库
+（`.dll` / `.so` / `.dylib`）**。后者有一批问题**在本机（Windows）不可能发现**：
+
+| 问题 | 为什么本机测不出 |
+|---|---|
+| `.so` 能否 `dlopen`、`NEEDED` 能否解析 | MinGW 编不出 ELF |
+| 交叉编译链路的工具链误判 | 本机 gcc 天生是 mingw，`-dumpmachine` 永远命中 |
+| musl 产物的加载环境 | 无 musl 宿主 |
+
+实际发生过的事故：`build-all.sh` 在 Linux 上拿原生 `x86_64-linux-gnu-gcc`
+去编 `GOOS=windows`，在 `#include <windows.h>` 处失败并因 `set -e` 退出，
+**导致新增的运行时加载核对从未执行过**。
+
+发布 `.so`/`.dll`/`.dylib` 前，按
+[12-real-machine-verification.md §4 的清单](12-real-machine-verification.md) 在真机上跑一遍。
+远程 Linux 通过 instabox MCP 操作，配置与坑见同文档 §2。

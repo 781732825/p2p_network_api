@@ -117,6 +117,8 @@
 | F-103 | 管理台展示概览页的运行时信息 | ✅ | 运行时长/上传清零周期/内存/协程；群组页展示群组名/备注/创建者/总块数 | `views/admin/OverviewView.vue`、`views/group/OverviewView.vue` | 类型检查 + 产物核对 |
 | F-104 | 会话对端 ID 正确识别 | ✅ | `sessPeer` 映射让 `DisconnectPeer`/`Sessions()`/`PeerOf()` 拿到设备 ID（此前用随机 `Session.ID()`，全部失效）；`sendPunchReq` 载荷改为发起方 ID；CLI `sessions`/`attach` 显示对端 ID | `api/api.go`、`api/swarm.go`、`server/server.go`、`cmd/p2pnode` | `public_api_test.go`（7 个） |
 | F-87 | JSON 时间字段统一约定 | ✅ | 时间端点同时给 `*_ts`(绝对 Unix 秒) 与相对秒；`file_key`/`sha256` 同一值的命名区分已文档化 | `webgroup.go`、`web.go` | `TestTimeFieldsConvention` |
+| F-106 | 共享库运行时加载核对 | ✅ | `scripts/abi_load_check.c`（跨平台 dlopen/LoadLibrary） | `scripts/build-all.sh` 末尾 + CI `lib`/`dll` 作业 | 已用坏产物验证能检出（exit 1） |
+| F-107 | 真机验证流程（instabox MCP） | ✅ | `docs/12-real-machine-verification.md` | MCP 配置 + 三个实测坑 + 验证清单 | macOS dylib 尚未真机验证 |
 
 ---
 

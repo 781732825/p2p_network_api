@@ -37,6 +37,16 @@ jobs:
         id: vet
         run: go vet ./...
 
+      # staticcheck：go vet 不报的死代码与可疑表达式。仓库原本只用 golangci-lint
+      # （本地手动跑），CI 从未执行它——4 处死代码与 SA4000 因此长期留存。
+      # 注意 .golangci.yml 里对测试文件的 staticcheck 豁免已取消：它抓到过
+      # `a || a`（右侧永不执行，导致有副作用的调用少一次）这类真实缺陷。
+      - name: 静态检查（staticcheck）
+        id: staticcheck
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
+          "$(go env GOPATH)/bin/staticcheck" ./...
+
       # 文档与代码对账：导出符号 / HTTP 路由 / CLI 命令 / 配置字段 必须在 docs/ 中登记。
       # 功能变更漏更新文档时在此失败（BUG 修复不触发，因为不新增符号）。
       - name: 文档一致性（docs ↔ 代码）

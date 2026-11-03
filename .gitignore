@@ -88,3 +88,10 @@ __pycache__/
 
 # instabox-api：第三方 API 手册与脚本，含明文 API Key，不入库
 instabox-api/
+
+# 运行时产生的配置文件临时文件（SaveConfigFile 的原子写中间态）
+*.json.tmp
+*.tmp
+
+# IDE / agent 工具的工作目录
+.zcode/

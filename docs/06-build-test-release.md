@@ -126,6 +126,11 @@ gcc scripts/abi_load_check.c -o /tmp/abi_load_check
 #   p2p_version_string() = p2p/v1.0.1 proto=1 windows/amd64 go1.27.3
 ```
 
+> 在真实 Debian 13 上实测的结论与踩坑记录见
+> [12-real-machine-verification.md](12-real-machine-verification.md)——
+> 包括 Linux 上工具链误判导致构建中断、musl 产物需 `LD_LIBRARY_PATH`、
+> `-s -w` 只对 Windows 必需。
+
 `abi_load_check.c` 跨平台（Windows 用 `LoadLibrary`，其余用 `dlopen`），
 退出码 0 = 全部可解析，1 = 加载失败或符号缺失，2 = 用法错误。
 只能核对与宿主**同架构**的产物——386/arm 产物在 x86_64 上加载必然失败，

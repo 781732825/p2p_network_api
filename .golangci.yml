@@ -18,8 +18,9 @@ linters:
 
   exclusions:
     rules:
-      # 测试代码不检查被忽略的错误/风格（t 前的尽力而为读写是惯例）
+      # 测试代码不检查被忽略的错误（t 前的尽力而为读写是惯例）。
+      # 但 staticcheck 保留——它抓到过真实问题：SA4000（`a || a` 里右侧永不执行，
+      # 而有副作用的调用就少了一次）与 SA4006（赋值后从未使用）。
       - path: _test\.go
         linters:
           - errcheck
-          - staticcheck

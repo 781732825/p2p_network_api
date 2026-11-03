@@ -336,13 +336,21 @@ func TestPeerSchedulerEvictsSlowPeer(t *testing.T) {
 	p := &peerHandle{id: 5, fetcher: fetch}
 	s := newPeerScheduler([]*peerHandle{p})
 
-	if s.failure(p, false) || s.failure(p, false) {
-		t.Fatal("below threshold must not evict")
+	// 连续两次失败（阈值是 3，所以都还不该驱逐）。
+	// 注意 failure() 有副作用，必须真的调用两次：写成
+	// `if s.failure(...) || s.failure(...)` 会在左侧为 false 时才求值右侧，
+	// 语义上虽然调了两次，但读起来像重复表达式（staticcheck SA4000 会报），
+	// 且一旦左侧变成 true 就只调了一次——显式分开更清楚。
+	if s.failure(p, false) {
+		t.Fatal("below threshold must not evict (1st)")
+	}
+	if s.failure(p, false) {
+		t.Fatal("below threshold must not evict (2nd)")
 	}
 	if got := s.snapshot(); len(got) != 1 || got[0] != p {
 		t.Fatalf("peer must stay before threshold: %v", got)
 	}
-	s.success(p) // 成功一次抵消一次失败：净失败回到 1
+	s.success(p) // 成功一次抵消一次失败：净失败回到 1（2 次失败 - 1 次成功）
 	if s.failure(p, false) {
 		t.Fatal("net failure reset by success must not evict yet")
 	}

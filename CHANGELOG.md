@@ -77,6 +77,16 @@
 
 ### 其他
 
+- 新增 `docs/12-real-machine-verification.md`：真机验证流程（instabox MCP
+  配置、三个实测坑、验证清单），以及只在 Linux 上暴露的三类问题。
+- 新增 `scripts/abi_load_check.c` 的实测记录与 `docs/08` §19/§20 两条陷阱。
+- 删除 4 处死代码（`staticcheck -checks U1000` 全仓无剩余）：
+  `server.randHex`（含"每 hex 字符须消耗 4 位随机"的注释教训，已移入文档）、
+  `peerScheduler.busy`、`partfile.partExists`、`urlguard.checkURLTargetOrWrapped`。
+- 清理仓库：删除 `instabox-api/`（第三方手册，含明文 API Key，已入 `.gitignore`）、
+  根目录遗留的 `c.json`/`s.log`/`cgo.exe`、`bin/`、`dist/`、`.zcode/`、
+  `pkg/server/.tmp`、`易语言示例/` 下的构建产物与 IDE 备份。工作区从 166M 降到 26M
+  （不含 `web/node_modules`）。
 - `api.Node.ServerProto()`：运行期查询服务器协议版本。
 - `swarm_update_scenario_test.go` 的进度回调与主 goroutine 竞争写两个 int，
   `-race` 下偶发失败，改用 atomic。

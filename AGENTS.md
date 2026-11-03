@@ -33,6 +33,8 @@
 加常驻协程/锁     → docs/01 §6/§7
 发现隐性约束      → docs/08 新增条目
 改构建/CI/发布    → docs/06                     + DEVELOPMENT.md
+改产物格式/加载    → docs/06 §2.4, docs/12 §3    + scripts/check-abi.py
+平台特有缺陷      → docs/12 §3（新增小节）, docs/08（若是隐性约束）
 改部署/容量       → docs/07
 改 SQLite schema  → docs/11 §2.2, docs/07 §10, docs/10
 ```
@@ -40,10 +42,16 @@
 ### 提交前必须通过
 
 ```bash
-python scripts/check-docs.py     # 导出符号 / HTTP 路由 / CLI 命令 / 配置字段 / 相对链接
-python scripts/check-abi.py      # C ABI 头文件与包装器一致
+python scripts/check-docs.py         # 导出符号 / HTTP 路由 / CLI 命令 / 配置字段 / 相对链接
+python scripts/check-abi.py          # C ABI 头文件与包装器一致 + PE 结构
 gofmt -l . && go vet ./...
+staticcheck ./...                    # 死代码（U1000）与可疑表达式（SA4000/SA4006）
 go test ./pkg/...
+go test -race ./pkg/...              # 改了并发相关代码时必须
+
+# 改了 c-shared 构建/工具链时，还必须在真机上跑一次完整脚本
+# （见 docs/12；本机 Windows 无法验证 ELF）
+bash scripts/build-all.sh            # 末尾含运行时加载核对
 ```
 
 `check-docs.py` 会机械校验：

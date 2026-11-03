@@ -364,8 +364,8 @@ func (d *sqlSessionDB) queryRows(query string, args ...any) ([][]any, error) {
 // systemToken 为测试签发一个系统管理员会话并返回明文 token。
 // 生产代码不应调用它：真实路径是 apiLogin 签发后由前端保存。
 func systemToken(t interface{ Helper() }, s *Server) string {
-	if h, ok := t.(interface{ Helper() }); ok && h != nil {
-		h.Helper()
+	if t != nil {
+		t.Helper()
 	}
 	sess, err := s.sessions().Issue(ScopeSystem, "127.0.0.1", SystemSessionTTL)
 	if err != nil {

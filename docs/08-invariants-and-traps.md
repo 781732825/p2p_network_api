@@ -920,6 +920,35 @@ Windows 判定 `ERROR_BAD_EXE_FORMAT(193)`，`LoadLibrary` 直接失败。
 上加载必然失败，那不是产物的错——`build-all.sh` 与 CI 会按架构跳过并
 **打印跳过原因**，而不是静默略过（静默跳过会让人以为"检查过了"）。
 
+### 20. 平台分支的构建脚本，必须至少在两个平台各跑一次
+
+`build-all.sh` 里出现过这种代码：
+
+```bash
+if [ -x /c/msys64/mingw64/bin/gcc.exe ]; then     # Windows 上命中
+    WIN64_CC=/c/msys64/mingw64/bin/gcc.exe
+elif command -v gcc >/dev/null 2>&1; then          # Linux 上也命中！
+    WIN64_CC=$(command -v gcc)                     # → x86_64-linux-gnu-gcc
+fi
+```
+
+在 Windows 上这永远走第一个分支，看不出问题；在 Linux 上走到 `elif`，
+拿原生 gcc 编 `GOOS=windows`，在 `#include <windows.h>` 处必失败。
+因为脚本有 `set -e`，**整份构建就此退出**——后半段的校验步骤一步都不执行。
+
+这比"某个平台少产物"严重得多：**校验没跑，却没有任何提示**，
+看起来像"构建成功但产物不全"。
+
+**判据**：任何 `command -v <工具>` 的回退分支，都要验证该工具的
+**目标平台**而不只是"它存在"。C 编译器用 `-dumpmachine` 看 target triple：
+
+```bash
+gcc -dumpmachine      # x86_64-w64-mingw32（可编 Windows）/ x86_64-linux-gnu（不能）
+```
+
+**流程判据**：改了构建脚本的平台分支后，至少在 **Windows + Linux**
+各跑一次完整脚本，确认两条路径都走通、且**末尾的校验步骤真的执行了**。
+
 ### 19. `-s -w` 只在 Windows 上是必需的，musl 产物的加载失败是环境不是缺陷
 
 Debian 13 上的实测（同一份源码，同一天，gcc 14.2）：

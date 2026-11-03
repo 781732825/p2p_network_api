@@ -3,7 +3,7 @@
 Go 编写的跨平台 P2P 通信框架：类向日葵的身份 ID + KEY 验证模型，验证通过后**完全脱离服务器**点对点通信。数据优先承载于 UDP（UDP 打洞失败自动回退 TCP 直连），信令使用 UDP；内置自研可靠传输层（对标 TCP 语义）、端到端加密、大文件断点续传、内置 Web 管理台、swarm 群组 P2P 加速下载。
 
 > 设计文档：[DESIGN.md](DESIGN.md)。二次开发接口：[API.md](API.md)。开发维护：[DEVELOPMENT.md](DEVELOPMENT.md)。协议字节级：[PROTOCOL.md](PROTOCOL.md)。
-> **全景文档层：[docs/](docs/README.md)**（[架构](docs/01-architecture.md) / [模块](docs/02-modules.md) / [协议实现对照](docs/03-protocol.md) / [功能台账](docs/04-features.md) / [接口全清单](docs/05-api-surface.md) / [构建发布](docs/06-build-test-release.md) / [部署运维](docs/07-operations.md) / [隐性约束](docs/08-invariants-and-traps.md) / [文档契约](docs/09-doc-maintenance.md) / [升级迁移](docs/10-upgrade-migration.md) / [管理台](docs/11-admin-console.md)）。
+> **全景文档层：[docs/](docs/README.md)**（[架构](docs/01-architecture.md) / [模块](docs/02-modules.md) / [协议实现对照](docs/03-protocol.md) / [功能台账](docs/04-features.md) / [接口全清单](docs/05-api-surface.md) / [构建发布](docs/06-build-test-release.md) / [部署运维](docs/07-operations.md) / [隐性约束](docs/08-invariants-and-traps.md) / [文档契约](docs/09-doc-maintenance.md) / [升级迁移](docs/10-upgrade-migration.md) / [管理台](docs/11-admin-console.md) / [真机验证](docs/12-real-machine-verification.md)）。
 > **管理台前端：[web/](web/README.md)**（Vite + Vue 3 + TypeScript + Tailwind + ECharts；构建产物 `pkg/server/web/dist/` 已提交，`go build` 无需 Node）。
 > 平台重点：**Windows / Linux**（Android 延后）。
 > 贡献须同步文档：`python scripts/check-docs.py`（功能变更必须；BUG 修复不计）。
