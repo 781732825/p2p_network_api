@@ -64,6 +64,16 @@
   与 CI 的 `lib` 作业（按架构自动跳过交叉产物并打印原因）。
 - Linux `.so` 与 macOS `.dylib` 的构建同样补上 `-s -w` 与版本注入
   （此前两者都没有，`.so`/`.dylib` 的 `p2p_version_string` 里版本号是空的）。
+- `build-all.sh` 在 Linux 上会拿原生 gcc（`x86_64-linux-gnu`）去编
+  `GOOS=windows` 的 DLL，在 `#include <windows.h>` 处硬失败；因 `set -e`
+  整份构建就此中断，**后面的运行时加载核对根本跑不到**（Debian 13 实测）。
+  现在要求候选 CC 的 `-dumpmachine` 含 `mingw`，否则跳过 DLL 并说明。
+- musl 产物（`libp2p-linux-amd64-musl.so`）此前被 `verify_lib` 无条件跳过。
+  实测它本身没问题：`NEEDED` 是 `libc.so`，而 glibc 的同名文件是链接脚本
+  而非 ELF，所以默认路径必然报 `invalid ELF header`；带上
+  `LD_LIBRARY_PATH=/usr/lib/x86_64-linux-musl` 就能正常加载全部 33 个导出。
+  现在自动重试而非跳过，成功时打印"非缺陷"。
+- CI 的 `lib` 作业补上 musl 矩阵项与对应的产物命名。
 
 ### 其他
 

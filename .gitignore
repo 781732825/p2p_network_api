@@ -85,3 +85,6 @@ __pycache__/
 
 # 易语言 IDE 备份文件
 *.bak
+
+# instabox-api：第三方 API 手册与脚本，含明文 API Key，不入库
+instabox-api/

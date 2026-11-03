@@ -11,7 +11,8 @@ mkdir -p "$OUT"
 VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}"
 COMMIT="${COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo '')}"
 BUILD_TIME="${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
-# 版本注入与 -s -w 分开：c-shared 产物也必须 -s -w（见下方 DLL 注释），
+# 版本注入与 -s -w 分开：c-shared 产物统一加 -s -w（Windows 上是必须的，
+# 见下方 DLL 注释；其它平台是一致性与体积），
 # 但它的 --kill-at 等 extldflags 与普通二进制不同，不能整串复用。
 VERSION_LDFLAGS="-X p2p/pkg/buildinfo.Version=$VERSION -X p2p/pkg/buildinfo.Commit=$COMMIT -X p2p/pkg/buildinfo.BuildTime=$BUILD_TIME"
 LDFLAGS="-s -w $VERSION_LDFLAGS"
@@ -102,17 +103,31 @@ linux_so arm64 aarch64-linux-gnu-gcc linux-arm64
 # 注意：必须把 C:\msys64\mingw64\bin 放到 PATH 最前——否则 Git 自带的
 # Git\mingw64\bin 中的旧版运行时 DLL 会被 cc1.exe 误加载，触发
 # STATUS_ENTRYPOINT_NOT_FOUND 静默失败（表现为 "cgo.exe: exit status 2"）。
-# 定位可用的 64 位 MinGW gcc（msys64 优先，其次 PATH 上的 gcc，如 TDM-GCC）
+# 定位可用的 64 位 MinGW gcc。
+# 关键是**必须验证目标的 target triple 是 mingw**：在 Linux 上 `command -v gcc`
+# 命中的是原生 gcc（x86_64-linux-gnu），拿它编 GOOS=windows 会在
+# `#include <windows.h>` 处硬失败，而脚本会因 `set -e` 直接退出——
+# 后半段的运行时加载核对根本跑不到（实测在 Debian 上整份构建在 DLL 步骤中断）。
+# 本机（Windows）上 gcc 本身就是 mingw，`-dumpmachine` 也返回 mingw triple。
 WIN64_CC=""
-if [ -x /c/msys64/mingw64/bin/gcc.exe ]; then
-    WIN64_CC=/c/msys64/mingw64/bin/gcc.exe
-elif command -v gcc >/dev/null 2>&1; then
-    WIN64_CC=$(command -v gcc)
+for cand in /c/msys64/mingw64/bin/gcc.exe x86_64-w64-mingw32-gcc; do
+    if command -v "$cand" >/dev/null 2>&1; then
+        if "$cand" -dumpmachine 2>/dev/null | grep -qi 'mingw'; then
+            WIN64_CC=$cand
+            break
+        fi
+    fi
+done
+if [ -z "$WIN64_CC" ] && command -v gcc >/dev/null 2>&1; then
+    # 只有 target 确实是 mingw 时才用 gcc（Windows 原生环境）
+    if gcc -dumpmachine 2>/dev/null | grep -qi 'mingw'; then
+        WIN64_CC=$(command -v gcc)
+    fi
 fi
 
 if [ -n "$WIN64_CC" ]; then
     echo "==> windows/amd64 DLL (c-shared, CC=$WIN64_CC)"
-    # -s -w 是**必须**的，不是体积优化：不剥离调试信息时，cgo 产物里
+    # -s -w 在 Windows 上是**必须**的（PE 特有：不剥离时 cgo 产物里
     # DWARF 调试段的虚拟地址会被算到远超 SizeOfImage 的范围
     #（实测 section VA=0x56640000 vs SizeOfImage=0x279000），
     # Windows 判定 ERROR_BAD_EXE_FORMAT(193) 直接拒绝 LoadLibrary。
@@ -152,9 +167,15 @@ fi
 #   2. 交叉编译的 .so 依赖宿主机没有的运行时（如 musl 版在 glibc 机器上
 #      缺 /lib/ld-musl-*.so），静态 nm/objdump 完全看不出来
 #
-# 只在"本机架构 == 产物架构"时尝试加载：32 位产物在 64 位宿主上、
-# 或 Windows 上无 WSL 时加载 .so，都会因架构/格式不符而必然失败，
-# 那不是产物的错。无法加载时打印"跳过（需在目标平台运行）"。
+# 只在两种情况跳过，而且都要说明原因（静默跳过会让人以为“核对过了”）：
+#
+# 1. 架构不符：32 位产物在 64 位宿主上必然失败
+# 2. musl 产物：它的 NEEDED 是 `libc.so`，而 glibc 的
+#    /lib/x86_64-linux-gnu/libc.so 是**链接脚本不是 ELF**，默认路径下必然报
+#    “invalid ELF header”。这不是产物坏了——把 musl 的库目录加进
+#    LD_LIBRARY_PATH 后它能正常加载（已在 Debian 13 实测）。
+#    所以对 musl 产物**不能默默跳过**：它只是个容易误判的场景，
+#    这里尝试带上 musl 库路径重试，失败才算真问题。
 verify_lib() {
     local lib=$1 label=$2 arch=$3
     [ -f "$lib" ] || return 0
@@ -170,19 +191,33 @@ verify_lib() {
         *) lib_goarch=$arch ;;
     esac
 
-    # 格式与宿主不匹配时跳过（不算失败）
-    case "$host_goarch:$label" in
-        amd64:windows-386|amd64:linux-386) return 0 ;;
-        amd64:linux-arm|amd64:linux-arm64|amd64:linux-amd64-musl) return 0 ;;
-        amd64:macos-arm64) return 0 ;;
-    esac
     if [ "$lib_goarch" != "$host_goarch" ]; then
         echo "    跳过加载核对：$label（需在 $arch 平台运行）"
         return 0
     fi
 
-    local out
-    if ! out=$("$ABI_CHK" "$lib" 2>&1); then
+    # musl 产物：先按默认路径试，再带上 musl 库目录重试
+    local out ok=0
+    if out=$("$ABI_CHK" "$lib" 2>&1); then
+        ok=1
+    else
+        case "$label" in
+            *musl*)
+                local musl_lib
+                for musl_lib in /usr/lib/x86_64-linux-musl /usr/lib/musl/lib /lib/musl; do
+                    if [ -d "$musl_lib" ]; then
+                        if out=$(LD_LIBRARY_PATH="$musl_lib" "$ABI_CHK" "$lib" 2>&1); then
+                            ok=1
+                            echo "    （musl 产物需 LD_LIBRARY_PATH=$musl_lib，非缺陷）"
+                        fi
+                        break
+                    fi
+                done
+                ;;
+        esac
+    fi
+
+    if [ "$ok" != 1 ]; then
         echo "$out" >&2
         echo "    错误：$label 无法加载（见上）" >&2
         return 1

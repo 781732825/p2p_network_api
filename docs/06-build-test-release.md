@@ -37,8 +37,9 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o dist/p2pserver-windows-amd64
 ```bash
 # Windows DLL（需 MinGW-w64 在 PATH）
 #
-# -ldflags "-s -w" 是**必须**的，不是体积优化：不剥离 DWARF 调试段时，
-# 调试段的 VirtualAddress 会被算到远超 SizeOfImage 的范围
+# -ldflags "-s -w" 在 Windows 上是**必须**的（Debian 13 上实测：同样的
+# 源码不加 -s -w 的 .so 也能正常 dlopen，这是 PE 与 ELF 的差异）。
+# 不剥离时，调试段的 VirtualAddress 会被算到远超 SizeOfImage 的范围
 # （实测 section VA=0x56640000 vs SizeOfImage=0x279000），
 # Windows 用 ERROR_BAD_EXE_FORMAT(193) 直接拒绝 LoadLibrary。
 # 此时导出表、导入表、文件长度全都正常，静态检查看不出任何问题，
@@ -90,13 +91,26 @@ go build -ldflags "-X p2p/pkg/buildinfo.Version=1.2.3   -X p2p/pkg/buildinfo.Com
 
 ### 2.4 产物必须做加载核对
 
-`-s -w` 对所有 `c-shared` 产物都是必须的（不只是 Windows）。更重要的是：
-**静态检查通过 ≠ 产物能用**。两类问题只有运行时加载才能发现：
+`-s -w` **只在 Windows 上是必须的**（ELF/Mach-O 不因调试段而失效，见下）。
+对所有 `c-shared` 统一加上它的理由是"一致性 + 版本注入 + 体积"。
+比 `-s -w` 更根本的是：**静态检查通过 ≠ 产物能用**。两类问题只有运行时加载才能发现：
 
-| 陷阱 | 静态检查能看到吗 |
-|---|---|
-| Windows：漏 `-s -w` → DWARF 段 VA 超出 `SizeOfImage` → `ERROR_BAD_EXE_FORMAT(193)` | ❌ PE 头合法、导出表齐全、文件长度正常 |
-| 交叉编译的 `.so` 依赖宿主没有的运行时（musl 版在 glibc 机器上） | ❌ `nm`/`objdump` 只列出符号，不解析依赖链 |
+| 陷阱 | 静态检查能看到吗 | 实测 |
+|---|---|---|
+| Windows：漏 `-s -w` → DWARF 段 VA 超出 `SizeOfImage` → `ERROR_BAD_EXE_FORMAT(193)` | ❌ PE 头合法、导出表齐全、文件长度正常 | ✅ 已复现 |
+| musl 产物在 glibc 宿主上：`NEEDED` 是 `libc.so`，而 glibc 的 `libc.so` 是**链接脚本不是 ELF** → `invalid ELF header` | ❌ `nm`/`objdump` 只列符号 | ✅ 已复现 |
+
+关于 `-s -w` 的一个实测结论：**它只对 Windows 是必需的**。
+在 Debian 13 上用同一份源码构建剥离与不剥离两个 `.so`（8.2M vs 12M），
+都能被 `dlopen` 并解析全部 33 个导出。ELF 的段表不因调试信息而失效，
+PE 的 `SizeOfImage` 校验则会被调试段触发——这是两种格式的差异，不是
+`-s -w` 的普遍要求。仍对所有 `c-shared` 加 `-s -w`，理由变成"一致性 +
+版本注入 + 体积"，不再是"否则加载不了"。
+
+musl 产物的处理：`verify_lib` 会先按默认路径试，失败且 label 含 musl 时
+自动带 `LD_LIBRARY_PATH` 重试；两者都成功才算通过，并打印提示说明
+"需要 musl 库目录，非缺陷"。**不能默默跳过**——它是最容易被误判成
+产物损坏的场景，跳过就等于没检查。
 
 用两个工具（都已接入 `scripts/build-all.sh` 与 CI）：
 

@@ -881,7 +881,7 @@ python scripts/check-docs.py
 - 旧 64 字节格式**直接拒绝**，不静默当作 `Proto=0`——那会让
   "包被中间设备截断一字节"与"对端很旧"无法区分。
 
-### 18. c-shared 产物必须 `-ldflags "-s -w"`，否则 Windows 拒绝加载
+### 18. Windows DLL 必须 `-ldflags "-s -w"`，否则拒绝加载（PE 特有问题）
 
 不剥离调试信息时，cgo 生成的 DWARF 段（`.debug_info` / `.debug_line` 等）
 其 `VirtualAddress` 会被算到远超 `SizeOfImage` 的范围：
@@ -919,6 +919,48 @@ Windows 判定 `ERROR_BAD_EXE_FORMAT(193)`，`LoadLibrary` 直接失败。
 两者的共同局限：只能核对与宿主**同架构**的产物。386/arm 产物在 x86_64
 上加载必然失败，那不是产物的错——`build-all.sh` 与 CI 会按架构跳过并
 **打印跳过原因**，而不是静默略过（静默跳过会让人以为"检查过了"）。
+
+### 19. `-s -w` 只在 Windows 上是必需的，musl 产物的加载失败是环境不是缺陷
+
+Debian 13 上的实测（同一份源码，同一天，gcc 14.2）：
+
+| 产物 | 大小 | `dlopen` |
+|---|---|---|
+| `libp2p-linux-amd64.so`（`-s -w`） | 8.2 MB | ✅ 33 个导出全部解析 |
+| 同上不加 `-s -w` | 12 MB | ✅ 同样全部解析 |
+
+所以第 18 条的陷阱是 **PE 特有**的：Windows 校验 `SizeOfImage`，调试段的
+`VirtualAddress` 一超出就 `ERROR_BAD_EXE_FORMAT(193)`；ELF 的段表不因此失效。
+对所有 `c-shared` 统一加 `-s -w` 的理由是"一致性 + 版本注入 + 体积"，
+不是"否则加载不了"——把理由写错会在将来误导人去找一个不存在的约束。
+
+**musl 产物是最容易误判成"产物坏了"的场景**：
+
+```
+$ ./abi_load_check dist/libp2p-linux-amd64-musl.so
+  加载失败 ...: /lib/x86_64-linux-gnu/libc.so: invalid ELF header
+```
+
+看起来像坏库，实际原因是 musl 产物的 `NEEDED` 写 `libc.so`，而 glibc 的
+`/lib/x86_64-linux-gnu/libc.so` 是个**链接脚本**（ASCII 文本），不是 ELF：
+
+```
+$ readelf -d ...-musl.so | grep NEEDED   →  libc.so
+$ readelf -d ...linux-amd64.so | grep NEEDED  →  libc.so.6
+$ file /lib/x86_64-linux-gnu/libc.so     →  ASCII text
+$ file /usr/lib/x86_64-linux-musl/libc.so →  ELF 64-bit LSB shared object
+```
+
+带上 musl 库目录就能正常加载：
+
+```
+$ LD_LIBRARY_PATH=/usr/lib/x86_64-linux-musl ./abi_load_check ...-musl.so
+  核对 33 个导出，缺失 0
+```
+
+因此 `verify_lib` 对 musl 产物会**自动重试**而不是跳过，并在成功时打印
+"（musl 产物需 LD_LIBRARY_PATH=…，非缺陷）"。判据是"默认路径失败且
+label 含 musl 时再试一次，两次都成功才算通过"。
 
 ### 17. 状态标志置位后必须 Broadcast，否则 Read 永久挂死
 

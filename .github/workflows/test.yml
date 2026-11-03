@@ -291,6 +291,8 @@ jobs:
           - { os: linux,  goarch: "386", runs_on: ubuntu-latest,  cc: i686-linux-gnu-gcc,      pkg: gcc-i686-linux-gnu }
           - { os: linux,  goarch: arm,   runs_on: ubuntu-latest,  cc: arm-linux-gnueabihf-gcc, pkg: gcc-arm-linux-gnueabihf, goarm: "7" }
           - { os: linux,  goarch: arm64, runs_on: ubuntu-latest,  cc: aarch64-linux-gnu-gcc,    pkg: gcc-aarch64-linux-gnu }
+          # musl 静态链接版：产物 NEEDED 是 libc.so，加载时需 musl 库目录
+          - { os: linux,  goarch: amd64, runs_on: ubuntu-latest,  cc: musl-gcc,  pkg: musl-tools,  musl: "1" }
           # macOS dylib（本机 clang 编译，无需交叉；runner 原生对应架构）
           - { os: darwin, goarch: amd64, runs_on: macos-13 }
           - { os: darwin, goarch: arm64, runs_on: macos-14 }
@@ -313,11 +315,13 @@ jobs:
           COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
           LDF="-s -w -X p2p/pkg/buildinfo.Version=$VERSION -X p2p/pkg/buildinfo.Commit=$COMMIT"
           if [ "${{ matrix.os }}" = "linux" ]; then
+            SUF="${{ matrix.goarch }}"
+            if [ -n "${{ matrix.musl }}" ]; then SUF="$SUF-musl"; fi
             PATH="/usr/bin:$PATH" CC=${{ matrix.cc }} GOOS=linux GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm }} CGO_ENABLED=1 \
               go build -buildmode=c-shared -ldflags "$LDF" \
-              -o dist/libp2p-linux-${{ matrix.goarch }}.so ./cgo
-            mv dist/libp2p-linux-${{ matrix.goarch }}.h dist/libp2p-linux-${{ matrix.goarch }}.generated.h
-            cp cgo/p2p.h dist/libp2p-linux-${{ matrix.goarch }}.h
+              -o "dist/libp2p-linux-$SUF.so" ./cgo
+            mv "dist/libp2p-linux-$SUF.h" "dist/libp2p-linux-$SUF.generated.h"
+            cp cgo/p2p.h "dist/libp2p-linux-$SUF.h"
           else
             CC=clang GOOS=darwin GOARCH=${{ matrix.goarch }} CGO_ENABLED=1 \
               go build -buildmode=c-shared -ldflags "$LDF" \
@@ -349,6 +353,16 @@ jobs:
             exit 0
           fi
           cc scripts/abi_load_check.c -o /tmp/abi_load_check
+          # musl 产物的 NEEDED 是 libc.so，而 glibc 的 libc.so 是链接脚本
+          # （不是 ELF），默认路径下必然报 "invalid ELF header"。
+          # 这不是缺陷：带上 musl 库目录就能加载（Debian 13 实测）。
+          case "$LIB" in
+            *musl*)
+              MUSL=$(ls -d /usr/lib/*-linux-musl 2>/dev/null | head -1)
+              [ -n "$MUSL" ] && export LD_LIBRARY_PATH="$MUSL"
+              echo "musl 产物，LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+              ;;
+          esac
           /tmp/abi_load_check "$LIB"; echo "加载核对通过：$LIB"
 
       - uses: actions/upload-artifact@v7
