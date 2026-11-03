@@ -113,8 +113,17 @@ func initiateWithHSKey(hub *HSHub, tr endpoint.PacketTransport, remote net.Addr,
 	pkt := hsPacket(wire.TypeHS1, secure.MarshalHS1(h1))
 	deadline := time.Now().Add(HandshakeTimeout)
 	var h2 *secure.HS2
+	writeFails := 0
 	for time.Now().Before(deadline) {
-		_ = tr.WriteTo(pkt, remote)
+		if err := tr.WriteTo(pkt, remote); err != nil {
+			// 同应答方：链路已断就不该把整个握手窗口耗完
+			writeFails++
+			if writeFails >= 3 {
+				return nil, fmt.Errorf("p2p: 握手中止（传输层不可用）: %w", err)
+			}
+		} else {
+			writeFails = 0
+		}
 		select {
 		case ev := <-hsCh:
 			if ev.Type == wire.TypeHS2 && matchHS(ev, tr, remote) {
@@ -217,8 +226,23 @@ func respondWithHSKey(hub *HSHub, tr endpoint.PacketTransport, h1body []byte, fr
 	deadline := time.Now().Add(HandshakeTimeout)
 	resend := time.NewTicker(time.Second)
 	defer resend.Stop()
+	// 传输层出错时中止：此前 `_ = tr.WriteTo(...)` 丢弃错误，
+	// 底层已断（TCP 关闭 / UDP socket 关闭）时仍会把 12s 握手窗口耗完——
+	// 应答方协程与 hsCh 监听都白等一轮，客户端那边只能看到"握手超时"，
+	// 而真实原因是链路已断。连续 3 次写失败视为传输不可用。
+	writeFails := 0
 	for time.Now().Before(deadline) {
-		_ = tr.WriteTo(pkt, from)
+		if err := tr.WriteTo(pkt, from); err != nil {
+			writeFails++
+			if writeFails >= 3 {
+				if s != nil {
+					s.shutdown(err)
+				}
+				return nil, fmt.Errorf("p2p: 握手中止（传输层不可用）: %w", err)
+			}
+		} else {
+			writeFails = 0
+		}
 	drain:
 		for {
 			select {

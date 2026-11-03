@@ -920,6 +920,87 @@ Windows 判定 `ERROR_BAD_EXE_FORMAT(193)`，`LoadLibrary` 直接失败。
 上加载必然失败，那不是产物的错——`build-all.sh` 与 CI 会按架构跳过并
 **打印跳过原因**，而不是静默略过（静默跳过会让人以为"检查过了"）。
 
+### 22. `UnfinishedFiles()` 必须在会话关闭后仍可读
+
+自动续传的调用点（`api.go` 的 `watchLink`）是这样用的：
+
+```go
+sess.Close()                                   // 旧会话已死
+sess2, _, _ := n.connect(peerID, key, false)   // 重连
+for _, path := range sess.UnfinishedFiles() {  // ← 仍在读旧会话
+    sess2.SendFile(path)
+}
+```
+
+所以 `sendFiles` 表不能"终态即删"：
+
+| 终态 | 处理 | 理由 |
+|---|---|---|
+| 成功 | **立即删除** | 否则每传一个文件就永久留一条（路径/文件名/计数），`UnfinishedFiles()` 随会话寿命无限增长——这是真实的内存泄漏，此前只有 `prepFail` 路径删 |
+| 中断 | **保留** | 上面那段代码要用它；提前删会让"断线自动续传"整体失效（`TestE2EAutoReconnect` 60s 超时） |
+
+代价是中断记录留到会话对象被回收。这可以接受：中断本身就意味着会话即将结束，
+不是长期增长路径。
+
+**普遍教训**：清理"终态资源"时，先确认有没有人在终态**之后**读它。
+"没人再用了"这个判断在异步流程里很容易错一步。
+
+### 21. 会话关闭后，用户回调仍必须送达
+
+`Session.dispatch` 把回调投递到 `dispCh`，由 `dispatchLoop` 串行执行。
+曾经的写法是：
+
+```go
+func (s *Session) dispatch(fn func()) {
+    select {
+    case s.dispCh <- fn:
+    case <-s.closed:      // ← 关闭后静默丢弃
+    }
+}
+```
+
+`dispatchLoop` 在 `<-s.closed` 时直接 `return`。于是**在关闭路径上产生的
+终态回调永远不会执行**——典型的是 `sendFileLoop` 的：
+
+```go
+case <-s.closed:
+    finish(false, "session closed")   // 经 dispatch 投递
+```
+
+后果：宿主的 `OnFileDone` 永远等不到结果，文件传输"卡死"而不是"失败"。
+实测中断后等 30s 仍无回调。
+
+**修法有两层，缺一不可**：
+
+```go
+// 1) 带标志的互斥，而不是裸 select
+func (s *Session) dispatch(fn func()) {
+    s.dispMu.Lock()
+    if s.dispStopped {          // 分发协程已退出
+        s.dispMu.Unlock()
+        fn()                    // 就地同步执行
+        return
+    }
+    s.dispCh <- fn
+    s.dispMu.Unlock()
+}
+
+// 2) dispatchLoop 退出前排空缓冲
+case <-s.closed:
+    s.dispMu.Lock()
+    s.dispStopped = true
+    s.dispMu.Unlock()
+    for { select { case fn := <-s.dispCh: fn(); default: return } }
+```
+
+**为什么不能用裸 `select`**：两个 case 同时就绪时 Go **随机**选一个，
+可能把回调塞进一个已经没人读的缓冲通道——表面"改了"，实际仍然丢，
+而且变成偶发（-race 下 1/6 概率复现，比稳定复现更难查）。
+
+**判据**：任何"投递到队列 + 独立的消费协程"结构，都要问一句
+"消费者退出后，生产者投递的东西会怎样"。回调、事件、结果通知都属于
+必须送达的类别，不能静默丢。
+
 ### 20. 平台分支的构建脚本，必须至少在两个平台各跑一次
 
 `build-all.sh` 里出现过这种代码：

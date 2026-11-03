@@ -58,6 +58,27 @@ async function del(f: SwarmFile) {
 }
 
 const totalSize = computed(() => items.value.reduce((s, f) => s + f.manifest.size, 0))
+
+/** 清空全部 swarm 登记（POST /api/swarm/clear）。 */
+async function clearAll() {
+  if (items.value.length === 0) return
+  const count = items.value.length
+  const okToClear = confirm(
+    `清空全部 ${count} 条 swarm 登记？\n\n` +
+      '这是「全部群组」的一次性操作，无法撤销。清空后所有下载者都会回退到 HTTP 源。\n' +
+      '（只删服务器登记，不影响任何节点磁盘上的文件）',
+  )
+  if (!okToClear) return
+  try {
+    await post('system', '/api/swarm/clear')
+    await reload()
+    msg.value = '已清空全部登记'
+    window.setTimeout(() => (msg.value = ''), 3000)
+  } catch (e) {
+    msg.value = e instanceof ApiError ? e.message : '清空失败'
+    window.setTimeout(() => (msg.value = ''), 4000)
+  }
+}
 const totalPeers = computed(() => items.value.reduce((s, f) => s + f.peers.length, 0))
 </script>
 
@@ -86,6 +107,14 @@ const totalPeers = computed(() => items.value.reduce((s, f) => s + f.peers.lengt
           <option v-for="g in groups" :key="g" :value="g">{{ g }}</option>
         </select>
         <button class="btn-ghost" @click="reload">刷新</button>
+        <button
+          v-if="items.length > 0"
+          class="btn-danger !px-2 !py-1 !text-xs"
+          title="清空全部群组的 swarm 登记（不影响磁盘文件）"
+          @click="clearAll"
+        >
+          清空全部
+        </button>
         <span class="ml-auto text-xs text-slate-400">共 {{ filtered.length }} 个</span>
       </div>
 

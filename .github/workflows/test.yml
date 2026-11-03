@@ -53,6 +53,13 @@ jobs:
         id: docs
         run: python3 scripts/check-docs.py
 
+      # 示例一致性：改了导出签名却不改 examples/，示例会静默失效，
+      # 直到用户来报错。docs/08 早有这条告诫，但要靠这里执行。
+      # 同时反向检查"某个导出没有任何示例"——新导出让用户读头文件猜用法。
+      - name: 示例一致性（examples ↔ cgo/p2p.h）
+        id: examples
+        run: python3 scripts/check-examples.py
+
       # 覆盖率门槛：只守安全/协议核心包（secure/signaling/endpoint/swarm/
       # groupstore/rudp）。加固前这些包的实际覆盖是 22%/17%/17%，CI 却全绿——
       # 加密握手的错误分支（密钥不匹配、降级、篡改）完全无人测试。
@@ -68,6 +75,9 @@ jobs:
         run: |
           cd web
           npm ci --no-audit --no-fund
+          # 前端纯逻辑测试（api 鉴权/版本语义、ws 重连退避、格式化边界）。
+          # 这些错了界面照常渲染，只有测试能发现。
+          npm test
           npm run build
           cd ..
           if ! git diff --quiet -- pkg/server/web/dist; then

@@ -62,6 +62,24 @@ int main(int argc, char **argv) {
     printf("本机 KEY: %s\n", key);
     printf("本机 NAT: %d  版本: %s\n", p2p_node_nat(node), p2p_version_string());
 
+    /* ── 1.5 群组准入前置校验（可选；不设环境变量时跳过） ──
+     *
+     * p2p_ensure_group 在加入群组前向服务器确认"这个群组是否允许我接入"。
+     * 服务器未提供该端点时返回 0（放行）——最终准入判定始终在服务端，
+     * 这里只是让客户端尽早拿到可读的拒绝原因，而不是等到握手失败。
+     *
+     * 返回：0 = 可加入；<0 = 错误已写入 errBuf（群组不存在 / 已禁用）。
+     */
+    const char *groupKey = getenv("P2P_GROUP_KEY");
+    if (groupKey && *groupKey) {
+        char gerr[512] = {0};
+        int grc = p2p_ensure_group(node, groupKey, gerr, sizeof(gerr));
+        if (grc == 0)
+            printf("群组准入: 允许接入\n");
+        else
+            printf("群组准入: 被拒（%d）: %s\n", grc, gerr);
+    }
+
     /* ── 2. 连接对端（验证+打洞+握手，同步阻塞） ── */
     int64_t sess = p2p_connect(node, argv[2], argv[3]);
     if (sess < 0) {

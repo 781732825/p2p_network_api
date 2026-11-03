@@ -175,6 +175,8 @@ type Session struct {
 	swarmReqWait  map[string]chan []byte // 键=请求前缀(fileKey32+idx4)，并发请求互不串扰
 	ctrlSend      chan []byte
 	dispCh        chan func()
+	dispMu        sync.Mutex // 保护 dispStopped 与 dispCh 的入队
+	dispStopped   bool       // 分发协程已退出：dispatch 改同步执行
 	badPkt        atomic.Uint64
 	msgID         atomic.Uint32
 }
@@ -233,23 +235,61 @@ func newSession(id uint32, initiator bool, tr endpoint.PacketTransport, remote n
 // dispatchLoop 在独立协程中串行执行用户回调：
 // 即使回调阻塞（如在回调里 SendMessage），协议栈读循环也不会停摆，
 // 从而杜绝"回调内发包 → 窗口满 → 读停 → ACK 不来 → 窗口永不打开"的死锁。
+// dispatchLoop 串行执行用户回调（用户代码不必自己加锁）。
+//
+// 退出前必须把已入队的回调跑完：它们可能是终态通知（OnFileDone 失败）。
+// 先置 dispStopped（持 dispMu）再排空，保证排空期间没有新的入队者；
+// 之后 dispatch 一律走同步执行。
 func (s *Session) dispatchLoop() {
 	for {
 		select {
 		case fn := <-s.dispCh:
 			fn()
 		case <-s.closed:
-			return
+			// 关停：拒绝新入队，然后把缓冲里剩余的跑完
+			s.dispMu.Lock()
+			s.dispStopped = true
+			s.dispMu.Unlock()
+			for {
+				select {
+				case fn := <-s.dispCh:
+					fn()
+				default:
+					return
+				}
+			}
 		}
 	}
 }
 
 // dispatch 投递一个用户回调。
+//
+// 会话已关闭时不能简单放弃：终态回调（OnFileDone 失败、OnClosed）恰恰
+// 产生在关闭路径上。例：sendFileLoop 的
+// `case <-s.closed: finish(false, "session closed")` 经 dispatch 投递，
+// 而 dispatchLoop 此时已退出——回调永远不执行，宿主的 OnFileDone 就
+// 再也等不到（实测：中断后 30s 无回调，调用方永久挂起）。
+//
+// 所以关闭后必须**同步执行**，让 "回调一定送达" 成为接口承诺。
+//
+// 实现要点（这里不能用裸 select）：`select { case ch <- fn: case <-closed: }`
+// 在两个 case 同时就绪时**随机**选，可能把回调塞进无人读取的缓冲通道，
+// 恢复成丢回调。因此用 dispMu 把"是否还允许入队"与"入队动作"绑在一起：
+//
+//   - shutdown 先置 dispStopped（持锁），再 close(s.closed)
+//   - dispatch 持锁检查 dispStopped；为真则同步执行，否则在锁内入队
+//
+// 于是"标志已置但回调还在缓冲里"的情况不存在；已入队的项由
+// dispatchLoop 在退出前排空。
 func (s *Session) dispatch(fn func()) {
-	select {
-	case s.dispCh <- fn:
-	case <-s.closed:
+	s.dispMu.Lock()
+	if s.dispStopped {
+		s.dispMu.Unlock()
+		fn() // 分发协程已（或即将）退出：就地执行
+		return
 	}
+	s.dispCh <- fn // 容量 64，且 dispMu 保证不并发阻塞写者
+	s.dispMu.Unlock()
 }
 
 // controlWriter 独立发送控制通道的回执类帧（ACK/结果/续传偏移），

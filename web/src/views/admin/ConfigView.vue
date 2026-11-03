@@ -102,6 +102,22 @@ async function save() {
   }
 }
 
+/**
+ * 立即触发一次内存清理（POST /api/cleanup，F-42）。
+ *
+ * 与「定时清理内存」的关系：那个开关让服务器按 hours 周期自动清；
+ * 这个按钮是"现在立刻清一次"，用于排查内存增长时手动观察效果。
+ */
+async function cleanupNow() {
+  try {
+    await post('system', '/api/cleanup')
+    msg.value = '已触发一次内存清理（结果可在事件日志里看到）'
+    window.setTimeout(() => (msg.value = ''), 5000)
+  } catch (e: any) {
+    err.value = e?.message ?? '清理失败'
+  }
+}
+
 async function restart() {
   if (!confirm('确认重启服务器？当前所有连接会中断。')) return
   try {
@@ -214,10 +230,12 @@ async function restart() {
       </label>
       <div class="mt-3 flex flex-wrap gap-2">
         <button class="btn-primary" @click="save">保存配置</button>
+        <button class="btn-ghost" @click="cleanupNow">立即清理内存</button>
         <button class="btn-danger" :disabled="!dangerous" @click="restart">重启服务器</button>
       </div>
       <p class="mt-2 text-xs text-slate-400">
         重启会断开全部连接与已登录会话；配置变更在重启后生效。
+        「立即清理内存」只触发一次手动清理，不影响上面的定时清理开关。
       </p>
     </div>
   </div>

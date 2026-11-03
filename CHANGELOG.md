@@ -75,6 +75,56 @@
   现在自动重试而非跳过，成功时打印"非缺陷"。
 - CI 的 `lib` 作业补上 musl 矩阵项与对应的产物命名。
 
+### 测试
+
+- **`pkg/session` 覆盖率 49.2% → 73.9%**。此前文件传输的发送路径
+  （`SendFile` 9.1%、`sendFileSession`/`sendFileLoop`/`readFile`/`progress` 全 0%）
+  只有 `pkg/api` 的 e2e 间接覆盖——e2e 只证明"一切正常时能通"，
+  中断、取消、通道耗尽、限速、进度这些分支没人测。
+  新增 12 个用例：成功路径（含落盘内容与 SHA 双重校验）、目录/不存在/会话已关、
+  通道耗尽、会话关闭中断、进度单调性、限速钩子、空文件、群组会话拒绝、续传清单。
+- **`pkg/session` 接入 goleak**（`TestMain`）。会话层是全项目起协程最多的地方，
+  且所有协程退出都依赖 `Session.Close`。它立刻抓到两个真实的协程泄漏。
+- 前端接入 **vitest**（31 个用例）：`lib/api.ts` 的鉴权头选择 / 401 清凭据与
+  全局跳转 / 426 不清凭据；`lib/ws.ts` 的指数退避与抖动上限、票据失败安静降级、
+  `close()` 后不再重连；`fmtBytes`/`fmtAgo`/`bitmapBits` 的边界。
+
+### 新增校验器
+
+- **`scripts/check-examples.py`**：`examples/` 与 `cgo/p2p.h` 双向一致。
+  引用了不存在的导出 → 失败；某个导出没有任何示例 → 也失败。
+  后者当前为 0（`p2p_ensure_group` 的用法补进 `examples/c/demo.c`）。
+  docs/08 早就写着"改导出要同步示例"，但那只是告诫，没有校验。
+- **staticcheck 入 CI**（固定 2026.2.2）。此前只在 `.golangci.yml` 配置、
+  CI 从未执行，4 处死代码与 SA4000 因此长期留存。同时取消对测试文件的
+  staticcheck 豁免——SA4000/SA4006 恰恰只在测试里出现过。
+
+### 修复（会话层，补测试时发现）
+
+- **会话关闭后用户回调永远不送达**。`dispatch` 用裸
+  `select { case ch <- fn: case <-closed: }`，而 `dispatchLoop` 关闭即 return：
+  在关闭路径上产生的终态回调（`OnFileDone` 失败通知）被静默丢弃，
+  宿主的文件传输"卡死"而不是"失败"（实测中断后 30s 无回调）。
+  改为 `dispMu` + `dispStopped` 标志：关闭后同步执行，并在 `dispatchLoop`
+  退出前排空缓冲。裸 select 两个 case 同时就绪时随机选，会变成偶发丢回调。
+- **`sendFiles` 表在成功路径上从不清理**：每传一个文件永久留一条记录
+  （路径/文件名/计数），`UnfinishedFiles()` 随会话寿命无限增长。
+  改为成功即删、中断保留（api 层在会话关闭后仍要读它决定续传谁——
+  一刀切删会让"断线自动续传"整体失效，`TestE2EAutoReconnect` 会 60s 超时）。
+- **握手在传输层已断时仍把 12s 窗口耗完**。`_ = tr.WriteTo(...)` 丢弃错误，
+  底层已关闭时发起方与应答方都白等一轮，用户看到"握手超时"而真实原因是链路断了。
+  改为连续 3 次写失败即中止。
+- `SendFile` 在通道耗尽时报 "session closed"（实际是达到 `maxConnsPerSession`），
+  排查方向完全错。改为区分两种原因并给出上限数字。
+
+### 管理台
+
+- 新增「P2P 统计」页（`/admin/p2p`，F-39）：UDP/TCP/会话/兜底四阶段成功率
+  + 块来源饼图（P2P vs HTTP 兜底）+ 明细表。此前该端点只有 API、无界面，
+  而它是排查"为什么下载走了 HTTP 而不是 P2P"的第一入口。
+- 「共享文件」页新增「清空全部」按钮（F-44，带二次确认与影响说明）。
+- 「配置」页新增「立即清理内存」按钮（F-42）。
+
 ### 其他
 
 - 新增 `docs/12-real-machine-verification.md`：真机验证流程（instabox MCP

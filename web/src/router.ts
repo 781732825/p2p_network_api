@@ -19,6 +19,7 @@ const routes: RouteRecordRaw[] = [
       { path: 'files', name: 'admin-files', component: () => import('./views/admin/FilesView.vue') },
       { path: 'events', name: 'admin-events', component: () => import('./views/admin/EventsView.vue') },
       { path: 'metrics', name: 'admin-metrics', component: () => import('./views/admin/MetricsView.vue') },
+      { path: 'p2p', name: 'admin-p2p', component: () => import('./views/admin/P2PStatsView.vue') },
       { path: 'config', name: 'admin-config', component: () => import('./views/admin/ConfigView.vue') },
     ],
   },

@@ -156,7 +156,24 @@ gofmt -l .            # 有输出即不合格
 # 基准 / 模糊（CI 的 bench / fuzz 作业同款）
 go test -bench=. -benchtime=1x -run='^$' ./pkg/rudp/ ./pkg/swarm/
 go test -run='$^' -fuzz=FuzzXxx -fuzztime=30s ./pkg/wire/
+
+# 死代码与可疑表达式（CI 已接入，固定 2026.2.2）
+staticcheck ./...
+
+# 前端纯逻辑测试（31 个用例；CI 在 build 之前跑）
+cd web && npm test
+
+# 一致性校验器
+python scripts/check-docs.py       # 导出/路由/命令/配置/版本/链接
+python scripts/check-abi.py        # C ABI 包装一致 + PE 结构
+python scripts/check-examples.py   # 示例与 cgo/p2p.h 双向一致
+python scripts/check-coverage.py   # 覆盖率门槛
 ```
+
+`pkg/session` 的 `TestMain` 带 **goleak**：会话层是全项目起协程最多的地方
+（dispatchLoop/controlLoop/tickLoop/controlWriter + 每个文件通道的发送泵），
+且所有协程的退出都依赖 `Session.Close`。它抓到过真实问题：
+`TestSessionOverTCP` 从不关闭会话、`sendFileLoop` 在关闭后回调永远不送达。
 
 ### 3.2 测试资产现状
 
@@ -166,7 +183,7 @@ go test -run='$^' -fuzz=FuzzXxx -fuzztime=30s ./pkg/wire/
 | `server` | 22 | 110 | 注册签名、登录守卫、challenge 幂等与容量、manifest 冲突与 URL 校验、bitmap、credit 并发、lifetime 快照、swarmSeen 清理、事件环、指标、限流（公开/tracker 分表）、Web 鉴权全覆盖、群组后台/系统群组运维、WS、TLS、迁移与准入安全网、SPA 回退、清理内存 |
 | `swarm` | 8 | 42 | Range 解析与校验、peer 刷新/剔除、慢/死 peer、manifest URL 兜底、SSRF 拦截、HTTP 退避门、任务生命周期与取消、断点续传/位图/原子 meta |
 | `rudp` | 7 | 18 | 丢包 20%/40%、乱序、重复、大消息、拥塞、停滞逃生、严格解析、fuzz、bench |
-| `session` | 4 | 18 | 加固（握手/通道上限/跨会话同名）、流测试、文件大小上限与磁盘预检、群组会话隔离 |
+| `session` | 12 | 50 | 加固（握手/通道上限/跨会话同名）、流测试、文件大小上限与磁盘预检、群组会话隔离、**文件发送全路径**（成功/中断/取消/空文件/通道耗尽/限速/进度单调/续传清单）、版本门槛、goleak |
 | `signaling` | 3 | 6 | 应答解析、拒绝映射、NAT 子类型校验；fuzz 注册载荷 |
 | `natdisco` | 2 | 5 | NAT 决策表、打洞结论文案 |
 | `tcpunch` | 2 | 4 | 端口复用边界、报告 |
@@ -178,8 +195,18 @@ go test -run='$^' -fuzz=FuzzXxx -fuzztime=30s ./pkg/wire/
 | `buildinfo` | 1 | 6 | 默认值/`String()` 各分支/`ProtocolVersion` 稳定性/`Compat()` |
 | `cmd/p2pnode` | 1 | 5 | `-exec` 解析、命令来源、flag 校验（此前 `cmd/` 零测试） |
 
-合计 **77 个测试文件、290 个 `Test` 函数、7 个 fuzz 目标、2 个 benchmark**
-（可复现：`go test ./pkg/... -list '.*' | grep -c '^Test'`）。
+合计 **103 个测试文件、497 个 `Test` 函数、7 个 fuzz 目标、2 个 benchmark**
+（可复现：`go test ./pkg/... ./cmd/... -list '.*' | grep -c '^Test'`）。
+
+另有两套非 Go 测试：
+
+| 位置 | 用例数 | 内容 |
+|---|---|---|
+| `web/test/api.test.ts` | 13 | 鉴权头按角色选择、401 清凭据+全局跳转、426 不清凭据、204/非 JSON 错误体 |
+| `web/test/ws.test.ts` | 18 | 指数退避与抖动上限、票据失败安静降级、协议自适应（ws/wss）、close 后不再重连 |
+
+前端只测纯逻辑，不测渲染——管理台是内部工具，UI 改一版就变；
+但上面这些错了的表现是"界面照常渲染、数据悄悄错"，只有测试能发现。
 
 ### 3.3 端到端冒烟（真实产物）
 
@@ -278,9 +305,21 @@ bench / fuzz（独立作业）
 
 1. `gofmt -l .` —— 有未格式化文件即失败。
 2. `go vet ./...`。
-3. `go test -race -count=1 ./pkg/...`。
-4. 构建抽查：`GOOS=linux/windows` + `CGO_ENABLED=0`。
-5. 失败时打包 `ci-test.log` / `ci-build.log` / 端口占用快照为 artifact。
+3. `staticcheck ./...` —— go vet 不报的死代码（U1000）与可疑表达式
+   （SA4000 `a || a`、SA4006 赋值后未使用）。此前只在 `.golangci.yml`
+   里配置、CI 从未执行，所以 4 处死代码长期留存。
+4. `go test -race -count=1 ./pkg/...`。
+5. `python3 scripts/check-docs.py` —— 文档与代码对账。
+6. `python3 scripts/check-examples.py` —— 示例与 `cgo/p2p.h` 双向一致。
+7. 前端：`npm ci` → `npm test`（vitest）→ `npm run build` → 比对
+   `pkg/server/web/dist` 是否与源码一致。
+8. 构建抽查：`GOOS=linux/windows` + `CGO_ENABLED=0`。
+9. 失败时打包 `ci-test.log` / `ci-build.log` / 端口占用快照为 artifact。
+
+**第 6 步为什么必要**：`docs/08` 早就写着"改导出要同步 `examples/`"，
+但那只是告诫。改了签名而示例没跟，示例会静默失效直到用户报错。
+脚本做双向检查——引用了不存在的导出会失败，某个导出没有任何示例也会失败
+（后者当前是 0，`p2p_ensure_group` 的例子补在 `examples/c/demo.c`）。
 
 ### 4.2 产物命名
 

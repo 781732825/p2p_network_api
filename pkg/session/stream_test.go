@@ -83,5 +83,10 @@ func TestSessionOverTCP(t *testing.T) {
 	if st.BytesSent == 0 || len(st.Channels) == 0 {
 		t.Fatal("stats should record traffic")
 	}
+	// 必须显式关闭：会话持有 dispatchLoop/controlLoop/tickLoop/controlWriter
+	// 四个协程与一个 ticker，不关就一直挂着（goleak 会报泄漏）。
+	// 这段此前缺失——测试"通过"只是因为没人检查协程。
+	sessA.Close()
+	sessB.Close()
 	t.Logf("TCP 会话消息/确认/统计全部通过: %s", st.String())
 }

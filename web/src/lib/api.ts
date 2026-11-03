@@ -101,6 +101,40 @@ export const post = <T,>(role: Role, path: string, body?: unknown) =>
 
 // ---------- 类型（与 pkg/server 的 JSON 字段一一对应） ----------
 
+/** 单个阶段的计数（/api/p2p-stats 的 udp/tcp/session/fallback）。 */
+export interface P2PStageCounter {
+  attempts: number
+  success: number
+  failure: number
+  timeout: number
+  /** 百分比（0~100），服务端已算好 */
+  success_rate: number
+}
+
+/**
+ * P2P 统计（`GET /api/p2p-stats`）。
+ *
+ * 服务端同时给"嵌套阶段对象"与"扁平同名计数"两套字段（兼容早期消费者）。
+ * 前端只用嵌套的那套；扁平字段保留在类型里以便将来需要时不改接口。
+ */
+export interface P2PStats {
+  started_at?: string
+  uptime?: number
+  uptime_sec?: number
+  run_id?: string
+  udp?: P2PStageCounter
+  tcp?: P2PStageCounter
+  session?: P2PStageCounter
+  fallback?: P2PStageCounter
+  p2p_upload_bytes?: number
+  p2p_download_bytes?: number
+  p2p_chunks?: number
+  http_chunks?: number
+  active_files?: number
+  active_peers?: number
+  metrics_enabled?: boolean
+}
+
 export interface Overview {
   total: number
   online: number

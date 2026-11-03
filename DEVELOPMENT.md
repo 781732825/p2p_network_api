@@ -208,6 +208,8 @@ git tag v0.1.0 && git push origin v0.1.0
 ```bash
 python scripts/check-docs.py        # 导出符号 / HTTP 路由 / CLI 命令 / 配置字段 / 相对链接
 python scripts/check-abi.py         # C ABI 包装一致 + PE 结构（产物加载不了会在此暴露）
+python scripts/check-examples.py    # 示例与 cgo/p2p.h 双向一致
+python scripts/check-coverage.py    # 覆盖率门槛
 ```
 
 人工检查与完整映射表见 [docs/09-doc-maintenance.md](docs/09-doc-maintenance.md)。速查：

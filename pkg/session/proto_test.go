@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -65,6 +66,10 @@ func TestRespondRejectsLowProto(t *testing.T) {
 }
 
 // 等于门槛必须通过（off-by-one 是这类校验最常见的错误）。
+//
+// 用"握手阶段的第一次写入"作为判据，而不是等整个握手完成：
+// 版本校验发生在 RespondHS2 之前，通过就会立即写出 HS2。
+// 这样测试不必伪造 HS3/HS4，也不会留下 12s 的握手协程（goleak 会报）。
 func TestRespondAcceptsEqualProto(t *testing.T) {
 	hub := NewHSHub()
 	key := secure.HandshakeKey("test-key")
@@ -74,6 +79,7 @@ func TestRespondAcceptsEqualProto(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	done := make(chan error, 1)
 	go func() {
 		s, err := respondWithHSKey(hub, tr, secure.MarshalHS1(h1), tr.remoteAddr(),
@@ -83,14 +89,36 @@ func TestRespondAcceptsEqualProto(t *testing.T) {
 		}
 		done <- err
 	}()
-	// 应答方会重发 HS2 等待 HS3；这里只验证它没有因版本被立即拒绝
+
+	// 版本校验通过 → 应答方立刻写 HS2 并进入等 HS3 的循环。
+	// 从不在版本校验处立即失败这一点，就能判定"未被拒绝"。
 	select {
 	case err := <-done:
+		// 提前返回：唯一可接受的原因是超时前的其他错误，但绝不该是版本错误
 		if errors.Is(err, ErrProtoTooLow) {
 			t.Fatal("proto 等于门槛不应被拒绝")
 		}
-	case <-time.After(300 * time.Millisecond):
-		// 正在等 HS3，说明版本校验已通过
+		t.Fatalf("应答方提前返回: %v", err)
+	case <-time.After(200 * time.Millisecond):
+		tr.closeAll()
+	}
+	if !tr.wroteHS2() {
+		t.Fatal("版本校验通过后必须写出 HS2")
+	}
+
+	// 传输关闭后应答方必须尽快退出（连续 3 次写失败即中止），
+	// 而不是把 12s 握手窗口耗完——否则 goleak 会看到残留协程，
+	// 真实场景里也意味着"链路已断却还在等"。
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("传输关闭后应答方应返回错误")
+		}
+		if errors.Is(err, ErrProtoTooLow) {
+			t.Errorf("不该是版本错误: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("传输关闭后应答方未退出")
 	}
 }
 
@@ -99,6 +127,20 @@ func TestRespondAcceptsEqualProto(t *testing.T) {
 type pipeTransport struct {
 	local  *net.UDPAddr
 	remote *net.UDPAddr
+	mu     sync.Mutex
+	closed bool
+	sawHS2 bool
+}
+
+// closeAll 模拟传输层被关闭：后续 WriteTo 返回错误。
+//
+// 用途：respondWithHSKey 在等 HS3 时会重试到 HandshakeTimeout（12s）。
+// 测试若不等它退出，goleak 会在 TestMain 时刻看到这个协程并判定泄漏。
+// 关掉传输能让它下一次重发就拿到错误并立即返回。
+func (p *pipeTransport) closeAll() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
 }
 
 func newPipeTransport() *pipeTransport {
@@ -108,7 +150,26 @@ func newPipeTransport() *pipeTransport {
 	}
 }
 
-func (p *pipeTransport) WriteTo(b []byte, _ net.Addr) error        { return nil }
+func (p *pipeTransport) WriteTo(b []byte, _ net.Addr) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return net.ErrClosed
+	}
+	// 记录写出过哪类帧：版本校验通过的唯一可观测证据就是 HS2。
+	// 类型在第 4 个字节（HeaderSz=4，前 3 字节是 magic/version）。
+	if len(b) >= wire.HeaderSz && b[3] == wire.TypeHS2 {
+		p.sawHS2 = true
+	}
+	return nil
+}
+
+// wroteHS2 报告应答方是否已写出 HS2（= 版本校验已通过）。
+func (p *pipeTransport) wroteHS2() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sawHS2
+}
 func (p *pipeTransport) LocalAddr() net.Addr                       { return p.local }
 func (p *pipeTransport) remoteAddr() *net.UDPAddr                  { return p.remote }
 func (p *pipeTransport) AddSink(uint32, endpoint.DataSink)         {}

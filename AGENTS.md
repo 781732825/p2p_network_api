@@ -37,6 +37,8 @@
 平台特有缺陷      → docs/12 §3（新增小节）, docs/08（若是隐性约束）
 改部署/容量       → docs/07
 改 SQLite schema  → docs/11 §2.2, docs/07 §10, docs/10
+加 C ABI 导出      → docs/02, docs/05          + examples/ 至少一个示例
+加前端纯逻辑       → docs/11 §8                + web/test/
 ```
 
 ### 提交前必须通过
@@ -44,6 +46,9 @@
 ```bash
 python scripts/check-docs.py         # 导出符号 / HTTP 路由 / CLI 命令 / 配置字段 / 相对链接
 python scripts/check-abi.py          # C ABI 头文件与包装器一致 + PE 结构
+python scripts/check-examples.py     # 示例与 cgo/p2p.h 双向一致（改导出必须同步 examples/）
+python scripts/check-coverage.py     # 覆盖率门槛（基线见 scripts/coverage-baseline.json）
+cd web && npm test                   # 前端纯逻辑（api 鉴权/版本语义、ws 退避、格式化边界）
 gofmt -l . && go vet ./...
 staticcheck ./...                    # 死代码（U1000）与可疑表达式（SA4000/SA4006）
 go test ./pkg/...

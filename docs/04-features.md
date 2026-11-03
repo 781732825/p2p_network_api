@@ -51,12 +51,12 @@
 | F-36 | 管理台登录防爆破 | 🧪 | 自动（5 次/10min 锁 IP） | `web.loginGuard` | `server/webauth_test.go` |
 | F-37 | 事件历史（环形） | 🧪 | `GET /api/events`、管理台事件页 | `server/events.go` | `server/events_test.go` |
 | F-38 | 指标采样与图表 | 🧪 | `GET /api/metrics`、管理台监控页 | `server/metrics.go` + `metricsLoop` | `server/metrics_test.go` |
-| F-39 | P2P 统计（连接成功率/流量/块来源） | 🧪 | **仅 API**：`GET /api/p2p-stats`（管理台无独立「P2P 统计」页） | `server/p2pstats.go` + `onConnectReport` | `server/p2pstats_test.go` |
+| F-39 | P2P 统计（连接成功率/流量/块来源） | 🧪 | 管理台「P2P 统计」页（`/admin/p2p`）：四阶段成功率 + 块来源饼图；API `GET /api/p2p-stats` | `server/p2pstats.go` + `onConnectReport` | `server/p2pstats_test.go` |
 | F-40 | 连接结果上报（客户端签名） | 🧪 | 自动 | `api.reportConnect`、`server.onConnectReport` | `server/register_sig_test.go`、`server/p2pstats_test.go` |
 | F-41 | 配置编辑与按新配置重启 | 🧪 | `GET/POST /api/config*`、`POST /api/restart`、管理台配置页 | `server.Run` 重启循环、`web.apiConfigSave` | `server/caps_test.go` |
-| F-42 | 定时清理内存 | 🧪 | 配置 `memory_cleanup_enabled/hours`（自动）；`POST /api/cleanup` **仅 API**（管理台无手动触发按钮） | `server.cleanupMemory` | `server/cleanup_test.go` |
+| F-42 | 定时清理内存 | 🧪 | 配置 `memory_cleanup_enabled/hours`（自动）+ 管理台「配置」页「立即清理内存」按钮 | `server.cleanupMemory` | `server/cleanup_test.go` |
 | F-43 | 设备管理（下线/封禁/解封/删除） | 🧪 | 管理台设备页 | `web.apiDeviceKick/Unban/Delete` | `server/hardening_test.go` |
-| F-44 | swarm 文件管理（删除/清空） | 🧪 | 管理台「共享文件」页可**单文件删除**；`POST /api/swarm/clear` **仅 API**（无前端入口） | `web.apiSwarmDelete/Clear` | `server/swarm_test.go` |
+| F-44 | swarm 文件管理（删除/清空） | 🧪 | 管理台「共享文件」页：单文件删除 + 清空全部（二次确认） | `web.apiSwarmDelete/Clear` | `server/swarm_test.go` |
 | F-45 | 会话统计与自检 | 🧪 | `node.Stats()/StatsString()/Diagnose()` / `p2p_get_stats` / `p2p_diagnose` / CLI `stats` `diag` | `api/stats.go`、`session/stats.go` | 手动/示例 |
 | F-46 | C ABI 动态库（33 导出） | 🧪 | `p2p.dll` / `libp2p.so` / `.dylib` | `cgo/` | `scripts/check-abi.py` |
 | F-47 | DLL 事件两种消费方式（轮询/回调） | 🧪 | `p2p_poll_event` / `p2p_set_callbacks` | `cgo/cgo.go` | examples |

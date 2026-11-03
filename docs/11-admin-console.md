@@ -258,8 +258,10 @@ web/src/
   components/   AppShell · Chart · StatCard · DarkToggle · usePagedFilter
   views/
     LoginView.vue            角色选择登录（系统管理员 / 群组管理员）
-    admin/                   AdminLayout + Overview / Groups / Devices / Files / Events / Metrics / Config
+    admin/                   AdminLayout + Overview / Groups / Devices / Files / Events /
+                             Metrics / P2PStats / Config
     group/                   GroupLayout + Overview / Security
+web/test/                    api.test.ts（鉴权头/401/426 语义）· ws.test.ts（退避与降级）
 ```
 
 **构建**：`scripts/build-ui.sh` → 产物输出 `pkg/server/web/dist/`，**该目录必须提交进仓库**。
@@ -268,6 +270,15 @@ web/src/
 
 **SPA 回退**：前端用 history 路由，`/` 之外的非 `/api/*`、非 `/swarm/*` 路径一律回退到 `index.html`
 （`spa_test.go` 覆盖）。静态资源 `/assets/*` 与 `dist` 一起 `go:embed` 进二进制，离线可用。
+
+**前端测试**：`npm test`（vitest，31 个用例）只测**纯逻辑**——
+`lib/api.ts` 的鉴权头按角色选择、401 清凭据并全局跳转（原本无凭据时不跳，
+避免登录页刷新循环）、426 不清凭据（那不是会话失效）；
+`lib/ws.ts` 的指数退避、抖动上限、票据失败时安静降级、`close()` 后不再重连；
+`fmtBytes`/`fmtAgo`/`bitmapBits` 的边界（1024 而非 1000、0 秒不是 "-"、非法 base64 返回 0）。
+
+不测渲染：管理台是内部工具，UI 改一版就变，维护成本高于收益。
+但上面这些错了的表现是"界面照常渲染、数据悄悄错"，只有测试能发现。
 
 **关键约定**：
 

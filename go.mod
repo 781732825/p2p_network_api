@@ -4,6 +4,7 @@ go 1.23.0
 
 require (
 	github.com/gorilla/websocket v1.5.3
+	go.uber.org/goleak v1.3.0
 	golang.org/x/crypto v0.31.0
 	golang.org/x/sys v0.34.0
 	modernc.org/sqlite v1.38.2

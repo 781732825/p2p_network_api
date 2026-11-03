@@ -26,6 +26,7 @@ const nav = [
   { to: '/admin/files', label: '共享文件', icon: '📁' },
   { to: '/admin/events', label: '事件日志', icon: '📋' },
   { to: '/admin/metrics', label: '性能指标', icon: '📈' },
+  { to: '/admin/p2p', label: 'P2P 统计', icon: '🔗' },
   { to: '/admin/config', label: '配置', icon: '⚙️' },
 ]
 

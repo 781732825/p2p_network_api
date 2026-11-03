@@ -77,7 +77,15 @@ func (s *Session) SendFile(path string) (uint16, error) {
 	conn := s.getConn(ch)
 	if conn == nil {
 		_ = f.Close()
-		return 0, errors.New("p2p: session closed")
+		// getConn 返回 nil 有两种原因：会话已关闭，或通道数已达上限
+		// （maxConnsPerSession）。此前一律报 "session closed"——
+		// 通道耗尽的人会去查会话状态，方向完全错。
+		select {
+		case <-s.closed:
+			return 0, errors.New("p2p: session closed")
+		default:
+			return 0, fmt.Errorf("p2p: 通道数已达上限 %d，无法发起文件传输", maxConnsPerSession())
+		}
 	}
 	go s.sendFileSession(ch, conn, f, abs, st)
 	return ch, nil
@@ -206,9 +214,28 @@ func (s *Session) sendFileLoop(sf *fileSend, conn *rudp.Conn, f *os.File, sum st
 	// 终端态（成功/失败/超时/会话关闭）统一回收通道：此前连接与发送泵
 	// 协程随会话存活，64 通道上限触顶后 SendFile 永久失败。
 	defer s.releaseFileChannel(sf.id)
+	// 终态的处理分两种，不能一刀切删：
+	//
+	//   成功 → 立即从 sendFiles 移除。否则每传一个文件就永久留一条记录，
+	//          UnfinishedFiles() 随会话寿命无限增长（此前只有 prepFail 删，
+	//          成功路径漏了——真实的内存泄漏）。
+	//
+	//   中断 → **保留**。api 层的自动重连会在旧会话已经关闭之后调用
+	//          sess.UnfinishedFiles() 决定续传哪些文件（api.go:1196）。
+	//          提前删除会让"断线自动续传"完全失效（实测 TestE2EAutoReconnect
+	//          60s 超时）。代价是中断记录留到会话对象被回收为止，
+	//          而中断本身就意味着会话即将结束，不是长期增长路径。
+	defer func() {
+		s.fmu.Lock()
+		done := sf.done
+		if done {
+			delete(s.sendFiles, sf.id)
+		}
+		s.fmu.Unlock()
+	}()
 	finish := func(ok bool, msg string) {
 		s.fmu.Lock()
-		sf.done = ok // 仅成功才算完成；中断的留在 UnfinishedFiles 里供自动续传
+		sf.done = ok
 		s.fmu.Unlock()
 		if cb := s.getFileDone(); cb != nil {
 			res := FileResult{FileID: sf.id, Name: sf.name, OK: ok, Err: msg}
