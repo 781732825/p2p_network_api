@@ -565,6 +565,11 @@ func (c *Conn) HandleFrame(f *Frame, now time.Time) {
 		if f.Flags&FlagFIN != 0 {
 			c.eofPending = true
 			c.expected++
+			// 必须唤醒可能已阻塞的 Read：FIN 是"再无数据"的最终信号，
+			// 而 Read 只在 Wait 前检查 eofPending。此前这里漏了 Broadcast，
+			// 导致 FIN 晚于 Read 进入 Wait 时，Read 永久挂死
+			// （表现为 TestEOFAfterFIN 偶发超时，1/20 量级）。
+			c.cond.Broadcast()
 		} else if len(f.Payload) > 0 {
 			c.pushInOrder(f.Payload)
 			c.expected++
@@ -640,6 +645,8 @@ func (c *Conn) drainOOO() {
 		if s.fin {
 			c.eofPending = true
 			c.expected++
+			// 同 HandleFrame 按序分支：置 eofPending 后必须唤醒阻塞的 Read。
+			c.cond.Broadcast()
 			return
 		}
 		if len(s.data) > 0 {

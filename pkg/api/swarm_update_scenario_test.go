@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 )
 
@@ -47,26 +48,31 @@ func TestUpdateScenarioP2PSeedAndPull(t *testing.T) {
 	b := newNode(t, srv, "userB")
 	defer b.Close()
 	outB := filepath.Join(dir, "b.bin")
-	var p2p, http int
+	// 进度回调可能在下载协程里触发（不止一次），与主 goroutine 读 p2p/http
+	// 构成数据竞争。用 atomic 记录最后一次值即可——断言只需要最终计数。
+	var p2p, httpCnt atomic.Int64
 	taskB := &DownloadTask{
 		URL: "", GroupKey: "update-cs-v2", SHA256: sumHex, OutputPath: outB,
-		OnProgress: func(p DownloadProgress) { p2p, http = p.P2PChunks, p.HTTPChunks },
+		OnProgress: func(p DownloadProgress) {
+			p2p.Store(int64(p.P2PChunks))
+			httpCnt.Store(int64(p.HTTPChunks))
+		},
 	}
 	if err := b.DownloadFile(taskB); err != nil {
 		t.Fatalf("B 下载失败: %v", err)
 	}
-	p2p, http = taskB.Progress().P2PChunks, taskB.Progress().HTTPChunks
-	t.Logf("B 实际来源: P2P=%d HTTP=%d", p2p, http)
+	p2pN, httpN := taskB.Progress().P2PChunks, taskB.Progress().HTTPChunks
+	t.Logf("B 实际来源: P2P=%d HTTP=%d", p2pN, httpN)
 	// 断言 P2P 必须占主导：更新场景的全部意义是"后来者不再打作者服务器"。
 	// 当前实现（Workers=4、单 peer、块级 inflight 独占）只有 ~8% 的块走 P2P，
 	// 其余全部退化为 HTTP —— 这里用比例断言把这个退化钉死，防止它再悄悄发生。
-	if p2p == 0 {
+	if p2pN == 0 {
 		t.Fatalf("B 应从 A 拉到 P2P 块，实际 P2P=0（退化为纯 HTTP，更新加速未生效）")
 	}
-	total := p2p + http
-	if total > 0 && float64(p2p)/float64(total) < 0.8 {
+	total := p2pN + httpN
+	if total > 0 && float64(p2pN)/float64(total) < 0.8 {
 		t.Errorf("P2P 占比 %.0f%%（%d/%d），更新加速实质失效：应 ≥80%%",
-			100*float64(p2p)/float64(total), p2p, total)
+			100*float64(p2pN)/float64(total), p2pN, total)
 	}
 
 	got, err := os.ReadFile(outB)

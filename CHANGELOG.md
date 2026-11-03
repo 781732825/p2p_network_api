@@ -38,6 +38,29 @@
   （此前是硬编码常量，与协议版本无关联）；`p2p_version_string()`
   改为 `p2p/<发行版本> proto=<协议版本> ...`。
 
+### 修复
+
+- `min_ver_msg` 默认值由"版本号过低，请升级到最新版本。"改为空。它与新的
+  数字句拼接后会变成"版本号过低，请升级到最新版本。版本过低，最低接入通信
+  协议的版本是:5，当前通信协议版本是:1"——同一句话说两遍。默认空只保留数字句；
+  需要自定义提示时才填。
+- swarm tracker 收到 `426` 时只报状态码（"tracker /swarm/register: 426"），
+  把服务器响应体里的文案丢了——而那段文案正是唯一能回答"我差多少"的信息。
+  现在优先透出响应体的 `error` 字段。
+- `api.Config.MinServerProto` 是 `uint32`，握手门槛字段是 `uint8`，直接转换
+  在配置 >255 时静默回绕（256 → 0 = 完全不校验）。改为钳到 255：宁可严格到
+  无人能过（立刻可见地失败），也不悄悄放松。
+- `swarm_update_scenario_test.go` 的进度回调与主 goroutine 竞争写 `p2p/http`
+  两个 int，`-race` 下偶发失败。改用 atomic。
+- `rudp.Conn.Read` 在 FIN 到达时可能永久阻塞：`HandleFrame` 与 `drainOOO`
+  置 `eofPending` 后没有 `cond.Broadcast()`，而 `Read` 只在 `Wait` **之前**
+  检查该标志。FIN 若晚于 `Read` 进入 `Wait`，`Read` 只能靠其他路径的广播
+  （Tick/HandleAck）偶然唤醒，否则永久挂死。这也让 `TestEOFAfterFIN` 在
+  `-race` 下约 1/20 概率超时。现在两处置位后立即广播。
+- `TestEOFAfterFIN` 的读循环改为带 10s 超时的 goroutine：原先阻塞在
+  `Read` 里只能等 `go test` 整体超时，失败信息显示为 "test timed out"，
+  看不出是 FIN/EOF 的问题。
+
 ### 新增
 
 - 客户端可反向校验服务器协议版本：`api.Config.MinServerProto`
@@ -45,3 +68,4 @@
 - HTTP 请求统一携带 `X-Protocol-Version` 头（客户端 → 服务器）。
 - `/healthz` 与 `/api/security` 响应新增 `proto` / `min_proto` 字段。
 - 管理台概览页展示服务器发行版本与协议版本。
+- `api.Node.ServerProto()`：运行期查询服务器声明的协议版本。

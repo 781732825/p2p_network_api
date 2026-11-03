@@ -199,7 +199,7 @@ server {
   "metrics_max": 2016,
   "swarm_group_keys": ["<你的群组密钥>"],
   "min_api_version": 1,
-  "min_ver_msg": "客户端版本过低，请升级后重试。",
+  "min_ver_msg": "",,
   "upload_reset_days": 1,
   "credit_same_ip": false,
   "sig_secure": true,

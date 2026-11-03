@@ -881,6 +881,42 @@ python scripts/check-docs.py
 - 旧 64 字节格式**直接拒绝**，不静默当作 `Proto=0`——那会让
   "包被中间设备截断一字节"与"对端很旧"无法区分。
 
+### 17. 状态标志置位后必须 Broadcast，否则 Read 永久挂死
+
+`rudp.Conn.Read` 的结构是"检查—等待"：
+
+```go
+for {
+    if len(c.readQ) > 0 { ... return }
+    if c.readErr == nil && c.eofPending { c.readErr = ErrEOF }
+    if c.readErr != nil { return 0, c.readErr }
+    c.cond.Wait()   // ← 只在这里让出
+}
+```
+
+它只在进入 `Wait` **之前**检查状态。因此任何修改 `readQ` / `eofPending` /
+`readErr` 的路径都**必须** `cond.Broadcast()`，否则那个时代正在 `Wait` 的
+`Read` 不会重新检查——它会被其他路径（`Tick` → `HandleAck` 每 10ms 无条件广播）
+偶然唤醒，看起来"大部分时候正常"，只在时序凑巧时永久挂死。
+
+历史坑：`HandleFrame` 的按序 FIN 分支与 `drainOOO` 的 FIN 分支都漏了广播，
+导致 `TestEOFAfterFIN` 在 `-race` 下约 1/20 概率超时，且失败信息只是
+"test timed out"，看不出问题所在。
+
+**排查提示**：这类 bug 的症状是"偶发、低概率、超时而非断言失败"。
+用 `go test -race -count=20` 循环跑才能稳定复现；单次运行几乎总是通过。
+
+### 16. uint32 门槛转 uint8 时必须钳位，不能直接转换
+
+`api.Config.MinServerProto` 是 `uint32`（配置字段习惯用宽类型），
+`session.Params.MinProtoVersion` 是 `uint8`（要进 65 字节的握手包）。
+
+`uint8(256) == 0` —— 用户把门槛设成 256，实际得到"**完全不校验**"，
+比默认值还松，而且没有任何迹象。300 → 44、1000 → 232，都是"比设定更松"。
+
+正确做法是钳到 255（`clampProto`）：宁可严格到无人能过（立刻可见地失败），
+也不要悄悄放松。同理适用于任何"宽类型配置 → 窄类型线上字段"的转换。
+
 ### 15. 版本门槛有豁免清单，且豁免是有理由的
 
 | 豁免 | 理由 |

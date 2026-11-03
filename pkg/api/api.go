@@ -151,7 +151,10 @@ type Node struct {
 	swarmBad   map[uint32]swarmBadEntry // nodeID → 坏块记录
 	sessCount  atomic.Int32
 	// 服务器协议版本（从 /api/security 读取，0 = 未声明/未获取）。
-	serverProto uint32
+	// 供 ServerProto() 对外暴露：集成方可据此做自己的兼容决策，
+	// 也让"我们连上的是哪个版本的服务器"在运行期可查。
+	serverProto   uint32
+	serverProtoMu sync.RWMutex
 	// serverProtoErr 反向版本校验失败的原因（非 nil 时 StartNode 必须失败）。
 	serverProtoErr error
 	protoMismatch  bool
@@ -415,7 +418,9 @@ func (n *Node) refreshSecurity() {
 		n.protoMismatch = true
 		return
 	}
+	n.serverProtoMu.Lock()
 	n.serverProto = sec.Proto
+	n.serverProtoMu.Unlock()
 	if sec.Enabled {
 		if sec.Secret != "" {
 			n.sigc.SetAPISecret(sec.Secret)
@@ -763,8 +768,15 @@ func (n *Node) sessParamsForGroup(group string) session.Params {
 		MaxRecvFileSize: n.cfg.MaxRecvFileSize,
 		// 本端协议版本随 HS1/HS2 末字节发出；门槛由调用方配置
 		// （MinServerProto 的反向语义：本端要求对端至少是这个版本）。
-		ProtoVersion:    uint8(wire.ProtocolVersion),
-		MinProtoVersion: uint8(n.cfg.MinServerProto),
+		// 同上：ProtocolVersion 是 uint32 而握手字段是 uint8。
+		// 当前是 1，但写成 clampProto 是为了让"某天协议版本涨过 255"
+		// 这件事变成编译期就能想到的问题，而不是静默截断。
+		ProtoVersion: clampProto(wire.ProtocolVersion),
+		// MinServerProto 是 uint32 而握手字段是 uint8：直接转换会在
+		// 配置 >255 时静默回绕（256 → 0 意味着"完全不校验"，比用户设的更松）。
+		// 钳到 255 而不是回绕：宁可门槛高到无人能过（立刻可见地失败），
+		// 也不要悄悄放松——后者看起来一切正常，实际门槛消失了。
+		MinProtoVersion: clampProto(n.cfg.MinServerProto),
 		// 会话文件传输（SendFile/接收）统一走节点限速器：
 		// swarm 块服务/下载另有自己的 WaitUpload/WaitDownload，本钩子只覆盖此前无限速的文件传输路径
 		RateLimit: func(upload bool, bytes int) {
@@ -1488,4 +1500,26 @@ func joinProofMsg(challenge []byte, targetID uint32, nonce []byte) []byte {
 	msg = append(msg, byte(targetID), byte(targetID>>8), byte(targetID>>16), byte(targetID>>24))
 	msg = append(msg, nonce...)
 	return msg
+}
+
+// ServerProto 返回服务器声明的协议版本（0 = 未获取或服务器未声明）。
+//
+// 反向校验（Config.MinServerProto）只在启动时判一次；运行期仍可能需要知道
+// "当前连的是哪个版本"，例如集成方要据此决定启用哪些可选功能。
+func (n *Node) ServerProto() uint32 {
+	n.serverProtoMu.RLock()
+	defer n.serverProtoMu.RUnlock()
+	return n.serverProto
+}
+
+// clampProto 把 uint32 门槛钳到 uint8 范围。
+//
+// 为什么不是直接 uint8(v)：>255 时会静默回绕（256 → 0 = 完全不校验），
+// 用户设了严格门槛却得到"更松"的行为，而且看不出来。
+// 钳到 255 则是"严格到无人能过"——立刻失败，肉眼可见。
+func clampProto(v uint32) uint8 {
+	if v > 255 {
+		return 255
+	}
+	return uint8(v)
 }

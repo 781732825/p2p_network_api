@@ -71,7 +71,7 @@ typedef void (*p2p_cb_progress)(int64_t session, int64_t file_id,
 typedef void (*p2p_cb_done)(int64_t session, int64_t file_id, int ok, const char *text);
 
 /* 生命周期 */
-int P2P_CALL p2p_version(void);                      /* 框架版本号 */
+int P2P_CALL p2p_version(void);                      /* 协议版本（= wire.ProtocolVersion，非发行版本号） */
 const char* P2P_CALL p2p_version_string(void);             /* 版本/构建信息（不得释放） */
 int64_t P2P_CALL p2p_node_start(const char *server,      /* 启动节点（阻塞 1-2s）；<0 失败 */
                          const char *downloadDir,  /* 身份一次性（内存），每次启动注册新 ID/KEY */

@@ -187,16 +187,34 @@ func TestEOFAfterFIN(t *testing.T) {
 		p.a.CloseWrite()
 	}()
 	got := make([]byte, 0, 4096)
-	buf := make([]byte, 1024)
-	for {
-		n, err := p.b.Read(buf)
-		got = append(got, buf[:n]...)
-		if err != nil {
-			if err.Error() != "EOF" {
-				t.Fatalf("expect EOF, got %v", err)
+	// 读循环放在 goroutine 里并加超时：Read 是阻塞的，若 FIN 丢失它会永久挂住，
+	// 只能靠 go test 的整体超时才失败——报错信息会指向"test timed out"，
+	// 看不出是 FIN/EOF 的问题。这里给出精确的失败原因。
+	type rd struct {
+		data []byte
+		err  error
+	}
+	done := make(chan rd, 1)
+	go func() {
+		var acc []byte
+		b := make([]byte, 1024)
+		for {
+			n, err := p.b.Read(b)
+			acc = append(acc, b[:n]...)
+			if err != nil {
+				done <- rd{acc, err}
+				return
 			}
-			break
 		}
+	}()
+	select {
+	case r := <-done:
+		got = r.data
+		if r.err.Error() != "EOF" {
+			t.Fatalf("expect EOF, got %v", r.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Read 未在 10s 内看到 EOF：FIN 未被唤醒/未被投递")
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatal("payload mismatch before EOF")

@@ -86,8 +86,12 @@ func defaultConfig() *FileConfig {
 		SwarmMaxChunks:  defaultMaxManifestHashes,
 		// 初始发布默认 0：不拒绝任何协议版本的客户端。
 		// 提高它是运营决策（先铺开新客户端，再收紧门槛），不能靠默认值替用户决定。
-		MinAPIVer:            0,
-		MinVerMsg:            "版本号过低，请升级到最新版本。",
+		MinAPIVer: 0,
+		// 默认空：拒绝文案由 protoRejectMsg 统一生成，自带两个数字。
+		// 此前默认是"版本号过低，请升级到最新版本。"，与数字句拼接后会变成
+		// "版本号过低，请升级到最新版本。版本过低，最低接入通信协议的版本是:5，..."
+		// ——同一句话说两遍。只有运营想加自定义提示时才需要填。
+		MinVerMsg:            "",
 		UploadResetDays:      1,
 		SigReplayMin:         1440,
 		MemoryCleanupEnabled: false,

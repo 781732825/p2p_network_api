@@ -113,3 +113,22 @@ func startServerProto(t *testing.T, minProto int) string {
 	}
 	return ""
 }
+
+// ServerProto 必须反映服务器声明的版本，供集成方做运行期决策。
+func TestServerProtoAccessor(t *testing.T) {
+	srv := startServerProto(t, 0)
+	cfg := Config{Name: "probe", DownloadDir: t.TempDir(), LocalPort: nextNodePort()}
+	cfg.Server = srv
+	cfg.Logf = func(string, ...any) {}
+	if tr, ok := testTrackerURLs.Load(srv); ok {
+		cfg.TrackerURL = tr.(string)
+	}
+	n, err := StartNode(cfg)
+	if err != nil {
+		t.Fatalf("StartNode: %v", err)
+	}
+	defer n.Close()
+	if got := n.ServerProto(); got != 1 {
+		t.Errorf("ServerProto()=%d want 1", got)
+	}
+}

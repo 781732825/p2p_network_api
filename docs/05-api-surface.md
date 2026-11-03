@@ -47,6 +47,7 @@
 | 方法 | 返回 | 契约 |
 |---|---|---|
 | `ID()` | uint32 | 服务器分配的 ID；服务器重置后由 `relogin` 改写 |
+| `ServerProto()` | uint32 | 服务器声明的协议版本（0 = 未获取）。反向校验只在启动时判一次，运行期可据此做兼容决策 |
 | `Key()` | string | 当前 KEY（`RotateKey` 后变化），并发安全 |
 | `RotateKey()` | (string, error) | ID 不变、服务器连接不断；旧 KEY 立即失效 |
 | `NATType()` | uint8 | `wire.NATxxx` 常量 |
@@ -479,7 +480,7 @@ python scripts/check-abi.py    # 比对 exports_stdcall.c 公开 wrapper 与 p2p
 | `metrics_max` | int | 1440 | 10~100000 | 样本保留条数 |
 | `swarm_group_keys` | []string | null | — | 群组密钥白名单（空=开放模式） |
 | `min_api_version` | uint32 | 0 | 0~1000 | 协议版本门槛（0 = 不校验）。作用于信令注册、P2P 握手、swarm 写端点；管理台不校验（见 docs/03 §15.4） |
-| `min_ver_msg` | string | `版本号过低，请升级到最新版本。` | — | 拒绝文案的**可选前缀**；数字句（最低接入版本/当前版本）始终追加，见 docs/03 §15.5 |
+| `min_ver_msg` | string | `""` | — | 拒绝文案的**可选前缀**；数字句（最低接入版本/当前版本）始终追加，见 [03 §15.5](03-protocol.md)。默认空——填了会与数字句重复（"版本号过低，请升级…版本过低，最低接入…"） |
 | `upload_reset_days` | int | 1 | 0~3650 | 累计上传清零周期（0=不清零） |
 | `credit_same_ip` | bool | false | — | 同 IP 互传是否计入 |
 | `sig_secure` | bool | false | — | 信令防篡改（HMAC 信封） |

@@ -99,6 +99,17 @@ func (t *TrackerClient) doContext(ctx context.Context, method, path string, body
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		// 426 是版本门槛：必须把服务器给的文案带出来。
+		// 只报状态码会让用户看到 "tracker /swarm/register: 426"，
+		// 而不知道是版本问题——文案里本来就写着门槛和当前版本。
+		if resp.StatusCode == http.StatusUpgradeRequired {
+			var e struct {
+				Error string `json:"error"`
+			}
+			if json.NewDecoder(resp.Body).Decode(&e) == nil && e.Error != "" {
+				return fmt.Errorf("tracker %s: %s", path, e.Error)
+			}
+		}
 		return fmt.Errorf("tracker %s: %d", path, resp.StatusCode)
 	}
 	if out != nil {
