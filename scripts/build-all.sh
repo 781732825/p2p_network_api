@@ -11,7 +11,10 @@ mkdir -p "$OUT"
 VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}"
 COMMIT="${COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo '')}"
 BUILD_TIME="${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
-LDFLAGS="-s -w -X p2p/pkg/buildinfo.Version=$VERSION -X p2p/pkg/buildinfo.Commit=$COMMIT -X p2p/pkg/buildinfo.BuildTime=$BUILD_TIME"
+# 版本注入与 -s -w 分开：c-shared 产物也必须 -s -w（见下方 DLL 注释），
+# 但它的 --kill-at 等 extldflags 与普通二进制不同，不能整串复用。
+VERSION_LDFLAGS="-X p2p/pkg/buildinfo.Version=$VERSION -X p2p/pkg/buildinfo.Commit=$COMMIT -X p2p/pkg/buildinfo.BuildTime=$BUILD_TIME"
+LDFLAGS="-s -w $VERSION_LDFLAGS"
 
 # ABI contract check: wrapper names are public p2p_* names; *_impl names are
 # internal cgo entry points and must never appear in the maintained header.
@@ -99,15 +102,30 @@ linux_so arm64 aarch64-linux-gnu-gcc linux-arm64
 # 注意：必须把 C:\msys64\mingw64\bin 放到 PATH 最前——否则 Git 自带的
 # Git\mingw64\bin 中的旧版运行时 DLL 会被 cc1.exe 误加载，触发
 # STATUS_ENTRYPOINT_NOT_FOUND 静默失败（表现为 "cgo.exe: exit status 2"）。
-if command -v gcc >/dev/null 2>&1; then
-    echo "==> windows/amd64 DLL (c-shared)"
-    PATH="/c/msys64/mingw64/bin:$PATH" CC=/c/msys64/mingw64/bin/gcc.exe \
+# 定位可用的 64 位 MinGW gcc（msys64 优先，其次 PATH 上的 gcc，如 TDM-GCC）
+WIN64_CC=""
+if [ -x /c/msys64/mingw64/bin/gcc.exe ]; then
+    WIN64_CC=/c/msys64/mingw64/bin/gcc.exe
+elif command -v gcc >/dev/null 2>&1; then
+    WIN64_CC=$(command -v gcc)
+fi
+
+if [ -n "$WIN64_CC" ]; then
+    echo "==> windows/amd64 DLL (c-shared, CC=$WIN64_CC)"
+    # -s -w 是**必须**的，不是体积优化：不剥离调试信息时，cgo 产物里
+    # DWARF 调试段的虚拟地址会被算到远超 SizeOfImage 的范围
+    #（实测 section VA=0x56640000 vs SizeOfImage=0x279000），
+    # Windows 判定 ERROR_BAD_EXE_FORMAT(193) 直接拒绝 LoadLibrary。
+    # 症状极具迷惑性：静态 ABI 检查通过、导出表正确、文件完整，
+    # 但任何宿主都加载不了。scripts/check-abi.py 现在会检查这一点。
+    env PATH="$(dirname "$WIN64_CC"):$PATH" CC="$WIN64_CC" \
         GOOS=windows GOARCH=amd64 CGO_ENABLED=1 \
-        go build -buildmode=c-shared -o "$OUT/p2p-windows-amd64.dll" ./cgo
+        go build -buildmode=c-shared -ldflags "-s -w $VERSION_LDFLAGS" \
+        -o "$OUT/p2p-windows-amd64.dll" ./cgo
     mv "$OUT/p2p-windows-amd64.h" "$OUT/p2p-windows-amd64.generated.h"
     cp cgo/p2p.h "$OUT/p2p-windows-amd64.h"
 else
-    echo "跳过 DLL：未找到 gcc（MinGW-w64）"
+    echo "跳过 DLL：未找到 64 位 gcc（MinGW-w64）"
 fi
 
 # 32 位 DLL（易语言等 32 位宿主用；需要 C:\msys64\mingw32 的 i686 gcc）
@@ -117,12 +135,34 @@ if [ -x /c/msys64/mingw32/bin/gcc.exe ]; then
     echo "==> windows/386 DLL (c-shared, 32 位 stdcall，易语言用)"
     PATH="/c/msys64/mingw32/bin:$PATH" CC=/c/msys64/mingw32/bin/gcc.exe \
         GOOS=windows GOARCH=386 CGO_ENABLED=1 \
-        go build -ldflags '-extldflags "-Wl,--kill-at"' \
+        go build -ldflags "-s -w -extldflags '-Wl,--kill-at' $VERSION_LDFLAGS" \
         -buildmode=c-shared -o "$OUT/p2p-windows-386.dll" ./cgo
     mv "$OUT/p2p-windows-386.h" "$OUT/p2p-windows-386.generated.h"
     cp cgo/p2p.h "$OUT/p2p-windows-386.h"
 else
     echo "跳过 32 位 DLL：未找到 C:\\msys64\\mingw32\\bin\\gcc.exe（pacman -S mingw-w64-i686-gcc 安装）"
+fi
+
+# 运行时加载核对：静态检查（check-abi.py）只看文本，看不出"能编译但
+# Windows 拒绝加载"。这里在能编译 C 的平台上真的 LoadLibrary 一次，
+# 逐个 GetProcAddress 校验 33 个导出——这是唯一能抓住
+# "DWARF 段 VA 溢出 → ERROR_BAD_EXE_FORMAT(193)" 的办法。
+if [ -x "$OUT/p2p-windows-amd64.dll" ] && command -v gcc >/dev/null 2>&1; then
+    echo
+    echo "==> 运行时核对 DLL 可加载性"
+    ABI_CHK="$OUT/.abi_load_check.exe"
+    if gcc scripts/abi_load_check.c -o "$ABI_CHK" 2>/dev/null; then
+        # DLL 必须放在当前目录或给绝对路径；相对名在 Windows 下也能加载
+        if "$ABI_CHK" "$OUT/p2p-windows-amd64.dll"; then
+            rm -f "$ABI_CHK"
+        else
+            rm -f "$ABI_CHK"
+            echo "错误：DLL 无法被宿主加载（见上）。最常见原因：c-shared 构建漏了 -s -w。" >&2
+            exit 1
+        fi
+    else
+        echo "跳过：无法编译 C 核对程序"
+    fi
 fi
 
 echo

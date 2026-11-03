@@ -248,13 +248,23 @@ jobs:
 
       - name: 构建 Windows DLL（${{ matrix.goarch }}）
         run: |
+          VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+          COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+          VERSION_LDFLAGS="-X p2p/pkg/buildinfo.Version=$VERSION -X p2p/pkg/buildinfo.Commit=$COMMIT"
+          # -s -w 是**必须**的，不是体积优化：不剥离 DWARF 调试段时，
+          # 调试段的 VirtualAddress 会被算到远超 SizeOfImage 的范围，
+          # Windows 用 ERROR_BAD_EXE_FORMAT(193) 拒绝 LoadLibrary。
+          # 这时导出表/导入表/文件长度全部正常，静态检查看不出问题。
+          # scripts/check-abi.py 会验证 PE 结构。
           PATH="/usr/bin:$PATH" CC=${{ matrix.cc }} GOOS=windows GOARCH=${{ matrix.goarch }} CGO_ENABLED=1 \
-            go build -buildmode=c-shared -o dist/p2p-windows-${{ matrix.goarch }}.dll ./cgo
+            go build -buildmode=c-shared -ldflags "-s -w $VERSION_LDFLAGS" \
+            -o dist/p2p-windows-${{ matrix.goarch }}.dll ./cgo
           if [ -n "${{ matrix.stdcall }}" ]; then
             # 32 位 stdcall：--kill-at 去掉 @N 装饰，易语言按 "p2p_xxx" 名称加载
             rm dist/p2p-windows-${{ matrix.goarch }}.dll
             PATH="/usr/bin:$PATH" CC=${{ matrix.cc }} GOOS=windows GOARCH=${{ matrix.goarch }} CGO_ENABLED=1 \
-              go build -buildmode=c-shared -ldflags '-extldflags "-Wl,--kill-at"' \
+              go build -buildmode=c-shared \
+              -ldflags "-s -w -extldflags '-Wl,--kill-at' $VERSION_LDFLAGS" \
               -o dist/p2p-windows-${{ matrix.goarch }}.dll ./cgo
           fi
           # 头文件：以人工维护的 p2p.h 为准（go 生成的 *.generated.h 仅供核对）

@@ -36,20 +36,28 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o dist/p2pserver-windows-amd64
 
 ```bash
 # Windows DLL（需 MinGW-w64 在 PATH）
-go build -buildmode=c-shared -o p2p.dll ./cgo
+#
+# -ldflags "-s -w" 是**必须**的，不是体积优化：不剥离 DWARF 调试段时，
+# 调试段的 VirtualAddress 会被算到远超 SizeOfImage 的范围
+# （实测 section VA=0x56640000 vs SizeOfImage=0x279000），
+# Windows 用 ERROR_BAD_EXE_FORMAT(193) 直接拒绝 LoadLibrary。
+# 此时导出表、导入表、文件长度全都正常，静态检查看不出任何问题，
+# 但任何宿主（C/C#/Java/Python）都加载不了。scripts/check-abi.py
+# 会检查 PE 结构，scripts/abi_load_check.c 可做运行时核对。
+go build -buildmode=c-shared -ldflags "-s -w" -o p2p.dll ./cgo
 
 # Linux so
-go build -buildmode=c-shared -o libp2p.so ./cgo
+go build -buildmode=c-shared -ldflags "-s -w" -o libp2p.so ./cgo
 
 # macOS dylib
-go build -buildmode=c-shared -o libp2p.dylib ./cgo
+go build -buildmode=c-shared -ldflags "-s -w" -o libp2p.dylib ./cgo
 ```
 
 32 位 Windows 交叉编译（`__stdcall` 去装饰）：
 
 ```bash
 CC=i686-w64-mingw32-gcc GOOS=windows GOARCH=386 \
-  go build -buildmode=c-shared -ldflags "-Wl,--kill-at" -o p2p-windows-386.dll ./cgo
+  go build -buildmode=c-shared -ldflags "-s -w -Wl,--kill-at" -o p2p-windows-386.dll ./cgo
 ```
 
 ### 2.3 一键全平台

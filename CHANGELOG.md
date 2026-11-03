@@ -41,6 +41,24 @@
   `TestEOFAfterFIN` 在 `-race` 下约 1/20 概率超时（基线同样可复现，
   与版本改动无关）。
 
+### 修复（C ABI）
+
+- **Windows DLL 无法被任何宿主加载**。`scripts/build-all.sh` 与 CI 的
+  `c-shared` 构建都没有加 `-ldflags "-s -w"`，导致 cgo 生成的 DWARF 调试段
+  其 `VirtualAddress` 被算到远超 `SizeOfImage`（实测 `0x56640000` vs
+  `0x279000`），Windows 判定 `ERROR_BAD_EXE_FORMAT(193)` 拒绝 `LoadLibrary`。
+  迷惑之处在于静态检查全绿：PE 头合法、导入表正常、33 个导出符号都在、
+  文件长度正常——但宿主一个函数都调不到。实测最小 `c-shared` 示例同样触发，
+  与项目代码无关，只与是否 `-s -w` 有关。
+
+  新增两道防线：
+  - `scripts/check-abi.py` 解析 PE，报出 VA 超出 `SizeOfImage` 的 section
+  - `scripts/abi_load_check.c` 真的 `LoadLibrary` 并逐个 `GetProcAddress`
+    校验 33 个导出；`build-all.sh` 在产物生成后调用
+
+  同时 `build-all.sh` 不再写死 `/c/msys64/mingw64/bin/gcc.exe`，改为
+  优先用它、否则回退到 PATH 上的 gcc（TDM-GCC 等）。
+
 ### 其他
 
 - `api.Node.ServerProto()`：运行期查询服务器协议版本。

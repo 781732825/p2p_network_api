@@ -881,6 +881,39 @@ python scripts/check-docs.py
 - 旧 64 字节格式**直接拒绝**，不静默当作 `Proto=0`——那会让
   "包被中间设备截断一字节"与"对端很旧"无法区分。
 
+### 18. c-shared 产物必须 `-ldflags "-s -w"`，否则 Windows 拒绝加载
+
+不剥离调试信息时，cgo 生成的 DWARF 段（`.debug_info` / `.debug_line` 等）
+其 `VirtualAddress` 会被算到远超 `SizeOfImage` 的范围：
+
+```
+section '/4'  VA=0x56640000  vs  SizeOfImage=0x279000
+section '/20' VA=0x56640000
+section '/36' VA=0x56640000
+```
+
+Windows 判定 `ERROR_BAD_EXE_FORMAT(193)`，`LoadLibrary` 直接失败。
+
+**迷惑之处**：
+
+- PE 头合法（Machine=0x8664、Magic=0x20B、IMAGE_FILE_DLL 置位）
+- 导入表正常（只有 KERNEL32/msvcrt）
+- 导出表 33 个符号全在，`objdump` 能列出来
+- 文件长度正常
+- `check-abi.py` 的静态文本比对全绿
+
+也就是说**所有静态检查都通过，但宿主一个函数都调不到**。实测最小
+`c-shared` 示例（十几行 Go）也同样触发，与项目代码无关，只与是否 `-s -w` 有关。
+
+**防线**（两道，都已接入）：
+
+| 工具 | 检查 |
+|---|---|
+| `scripts/check-abi.py` | 解析 PE，找 VA >= `SizeOfImage` 的 section |
+| `scripts/abi_load_check.c` | 真的 `LoadLibrary` + 逐个 `GetProcAddress` 校验 33 个导出 |
+
+`scripts/build-all.sh` 在产物生成后会跑第二道；CI 的 DLL 作业会跑第一道。
+
 ### 17. 状态标志置位后必须 Broadcast，否则 Read 永久挂死
 
 `rudp.Conn.Read` 的结构是"检查—等待"：
