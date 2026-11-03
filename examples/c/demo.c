@@ -60,7 +60,18 @@ int main(int argc, char **argv) {
     p2p_node_key(node, key, sizeof(key));
     printf("本机 ID : %lld\n", (long long)p2p_node_id(node));
     printf("本机 KEY: %s\n", key);
-    printf("本机 NAT: %d  版本: %s\n", p2p_node_nat(node), p2p_version_string());
+    printf("本机 NAT: %d  版本: %d (%s)\n",
+           p2p_node_nat(node), p2p_version(), p2p_version_string());
+
+    /* ── 1.2 可选：设置 API secret（在信令服务开启 api_secret 时需要） ──
+     *
+     * 服务器配置了 api_secret 时，客户端必须提交同一个值才能注册，
+     * 否则所有节点都连不上（错误：unauthorized）。默认不需要设置。
+     */
+    if (getenv("P2P_API_SECRET")) {
+        p2p_set_api_secret(getenv("P2P_API_SECRET"));  /* 全局设置，启动节点前更佳 */
+        printf("API secret 已设置\n");
+    }
 
     /* ── 1.5 群组准入前置校验（可选；不设环境变量时跳过） ──
      *
@@ -78,6 +89,18 @@ int main(int argc, char **argv) {
             printf("群组准入: 允许接入\n");
         else
             printf("群组准入: 被拒（%d）: %s\n", grc, gerr);
+    }
+
+    /* ── 1.9 固定身份（可选）：同 deviceKey 永远得到同一 ID/KEY ──
+     *
+     * p2p_node_start 是一次性身份（进程退出即失效）；
+     * p2p_node_start_id 由 deviceKey 确定性派生，重装/重启后身份不变。
+     * 数据目录里会持久化 state 文件，所以本示例默认用一次性身份，
+     * 只在使用者显式指定时演示固定身份（需要重新启动节点）。
+     */
+    if (getenv("P2P_DEVICE_KEY")) {
+        printf("提示: 固定身份需用 p2p_node_start_id 启动，本示例已用 p2p_node_start；\n"
+               "      改为 p2p_node_start_id(server, dir, name, deviceKey) 即可。\n");
     }
 
     /* ── 2. 连接对端（验证+打洞+握手，同步阻塞） ── */
@@ -114,6 +137,94 @@ int main(int argc, char **argv) {
     /* ── 6. 限速（0 = 不限） ── */
     p2p_set_upload_limit(node, 0);
     p2p_set_download_limit(node, 0);
+
+    /* ── 6.1 swarm P2P 加速下载（HTTP 源 + 多节点分块） ──
+     *
+     * p2p_download_file(node, url, groupKey, outputPath)
+     *   - url        原始 HTTP 源地址（必须可访问，作为兜底与首块来源）
+     *   - groupKey   群组密钥；非空才有 P2P 加速（它是会话的共享密钥），
+     *                空字符串 = 纯 HTTP 下载
+     *   - outputPath 落盘路径；重名会自动改名
+     *   返回任务句柄（>=0），失败 <0。
+     *
+     * p2p_download_file_sha(...) 多一个 sha256Hex（可空）：非空时做内容锚定
+     *   并整包校验，适合不可信网络；传 NULL 则与上一个函数等价。
+     *
+     * p2p_download_cancel(task) 取消在途任务（写盘协程随之退出）。
+     *   进度与结果通过事件 3（P2P_EV_FILE_PROGRESS）与 4（P2P_EV_FILE_DONE）回报。
+     */
+    const char *dlURL   = getenv("P2P_DL_URL");
+    const char *dlGroup = getenv("P2P_GROUP_KEY");   /* 空 = 纯 HTTP */
+    if (dlURL && *dlURL) {
+        int64_t task = p2p_download_file(node, dlURL, dlGroup ? dlGroup : "", "downloads/demo.bin");
+        if (task >= 0)
+            printf("下载任务已提交（句柄 %lld），进度见事件循环\n", (long long)task);
+        else {
+            char err[1024] = {0};
+            p2p_last_error(err, sizeof(err));
+            printf("提交下载失败: %s\n", err);
+        }
+    }
+
+    /* ── 6.2 做种共享：把自己磁盘上的文件发布成 swarm 源 ──
+     *
+     * p2p_share_file(node, url, groupKey, path) 的返回值与其它函数**不一致**：
+     *   0 = 成功，-1 = 失败（不是返回句柄）。错误详情走 p2p_last_error。
+     * url 是"其他节点从哪能拿到同一个文件"的 HTTP 地址，必须与 path 内容一致
+     *（推荐用 p2p_download_file_sha 的 sha256 做内容锚定）。
+     */
+    const char *shareURL  = getenv("P2P_SHARE_URL");
+    const char *sharePath = getenv("P2P_SHARE_PATH");
+    if (shareURL && *shareURL && sharePath && *sharePath) {
+        int rc = p2p_share_file(node, shareURL, dlGroup ? dlGroup : "", sharePath);
+        if (rc == 0)
+            printf("做种已发布: %s\n", sharePath);
+        else {
+            char err[1024] = {0};
+            p2p_last_error(err, sizeof(err));
+            printf("做种失败: %s\n", err);
+        }
+    }
+
+    /* ── 6.3 群组密钥表：允许在运行时增删可用的群组密钥 ──
+     *
+     * p2p_set_swarm_keys(node, keys_json) 的参数是 JSON 数组文本，
+     * 例如 [{"group":"team-a","key":"..."}]；传 "[]" 清空。
+     * 返回 0 = 成功。与配置文件里的 swarm_group_keys 等价，但立即生效。
+     */
+    if (getenv("P2P_SWARM_KEYS_JSON")) {
+        if (p2p_set_swarm_keys(node, getenv("P2P_SWARM_KEYS_JSON")) == 0)
+            printf("群组密钥表已更新\n");
+        else
+            printf("群组密钥表更新失败\n");
+    }
+
+    /* ── 6.4 群组成员/共享清单查询（群组视角，分页） ──
+     *
+     * p2p_group_members(node, group, page, size, buf, cap) 返回 JSON 文本长度；
+     * 负值 = 所需缓冲大小（与 p2p_node_key 同一约定），按 -n 扩容重取。
+     */
+    if (dlGroup && *dlGroup) {
+        char mbuf[65536];
+        int mn = p2p_group_members(node, dlGroup, 1, 100, mbuf, (int)sizeof(mbuf));
+        if (mn < 0 && -mn <= (int)sizeof(mbuf)) {
+            mn = p2p_group_members(node, dlGroup, 1, 100, mbuf, -mn);
+        }
+        if (mn > 0) printf("群组成员/清单（JSON，%d 字节）: %.200s...\n", mn, mbuf);
+        else        printf("群组查询失败或群组不存在\n");
+    }
+
+    /* ── 6.5 下载并发度（进程级全局，影响所有节点的 swarm 下载） ──
+     * p2p_set_download_workers(n)：每个下载任务的并发 worker 数，默认 4。
+     * 调大能提高单任务吞吐，但会更激进地挤占上传带宽。 */
+    if (getenv("P2P_DOWNLOAD_WORKERS"))
+        p2p_set_download_workers(atoi(getenv("P2P_DOWNLOAD_WORKERS")));
+
+    /* ── 6.6 回调模式（可选，与轮询二选一，见 examples/python/callbacks_demo.py） ──
+     *
+     * p2p_set_callbacks(node, ...) 注册回调后由内部协程直接调用，
+     * 无需轮询 p2p_poll_event。本示例保持轮询模式以展示事件结构，
+     * 回调模式的完整用法见 Python 的 callbacks_demo.py。 */
 
     /* ── 6.5 主动断开演示：按对端 ID 断开全部会话 / 断开全部会话 ──
        p2p_close_peer(node, "123456")   断开与指定对端的全部会话（含被连方向），

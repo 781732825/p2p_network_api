@@ -64,6 +64,42 @@ public class Demo {
         int p2p_get_stats(long node, byte[] buf, int cap);
         int p2p_diagnose(long node, byte[] buf, int cap);
         int p2p_last_error(byte[] buf, int cap);
+
+        /** 节点级上下行限速（字节/秒，0 = 不限）。 */
+        void p2p_set_upload_limit(long node, long bytesPerSec);
+        void p2p_set_download_limit(long node, long bytesPerSec);
+
+        /** 群组准入前置校验：0 = 可加入；&lt;0 = 被拒，原因写入 errBuf。 */
+        int p2p_ensure_group(long node, String groupKey, byte[] errBuf, int cap);
+
+        /** swarm 下载：groupKey 非空才有 P2P 加速（空 = 纯 HTTP）。返回任务句柄。 */
+        long p2p_download_file(long node, String url, String groupKey, String outputPath);
+        /** 同上，多一个 sha256（可 null）；非 null 时内容锚定并整包校验。 */
+        long p2p_download_file_sha(long node, String url, String groupKey,
+                                   String outputPath, String sha256Hex);
+        void p2p_download_cancel(long task);
+        /** 做种共享。注意 0 = 成功、-1 = 失败（与其它函数返回句柄不一致）。 */
+        int p2p_share_file(long node, String url, String groupKey, String path);
+        /** 运行时更新群组密钥表（JSON 数组文本，"[]" 清空）。0 = 成功。 */
+        int p2p_set_swarm_keys(long node, String keysJson);
+        /** 群组成员/共享清单（JSON，分页）；负值 = 所需缓冲大小。 */
+        int p2p_group_members(long node, String group, int page, int size, byte[] buf, int cap);
+        /** 进程级下载并发度（影响所有 swarm 下载任务）。 */
+        void p2p_set_download_workers(int workers);
+
+        /**
+         * 信令 HMAC 密钥（进程级）。服务器配置了 api_secret 时必须一致，
+         * 否则所有节点注册都会 401。要在 p2p_node_start 之前调用。
+         */
+        void p2p_set_api_secret(String key);
+
+        /**
+         * 回调模式：注册函数指针后事件由内部协程直接投递，无需轮询。
+         * JNA 传函数指针要用 Callback 接口（见 JNA 文档）。
+         * 本示例保持轮询以展示事件结构，回调模式见 examples/python/callbacks_demo.py。
+         */
+        int p2p_set_callbacks(long node, Pointer msgCB, Pointer stateCB,
+                              Pointer progCB, Pointer doneCB);
     }
 
     static final int P2P_EV_MESSAGE = 1;
@@ -97,6 +133,13 @@ public class Demo {
         P2P p2p = P2P.INSTANCE;
         System.out.println("P2P 框架版本: " + p2p.p2p_version() + " " + p2p.p2p_version_string());
 
+        // 服务器配置了 api_secret 时必须先设（进程级，要在 node_start 之前）
+        String apiSecret = System.getenv("P2P_API_SECRET");
+        if (apiSecret != null && !apiSecret.isEmpty()) {
+            p2p.p2p_set_api_secret(apiSecret);
+            System.out.println("API secret 已设置");
+        }
+
         // 固定身份（同 deviceKey 永远同 ID/KEY）；改用 p2p_node_start(server, dir, name) 则为一次性身份
         String deviceKey = System.getenv().getOrDefault("P2P_DEVICE_KEY", "java-demo-stable-key");
         long node = p2p.p2p_node_start_id(args[0], "downloads", "java-demo", deviceKey);
@@ -110,6 +153,69 @@ public class Demo {
         System.out.println("本机 ID : " + p2p.p2p_node_id(node));
         System.out.println("本机 KEY: " + new String(keyBuf, 0, Math.max(0, keyLen), StandardCharsets.UTF_8));
         System.out.println("本机 NAT: " + p2p.p2p_node_nat(node));
+
+        // 限速示例：设了 P2P_LIMIT_KBPS 才开启（默认不限速）
+        String limitEnv = System.getenv("P2P_LIMIT_KBPS");
+        if (limitEnv != null && !limitEnv.isEmpty()) {
+            long bps = Long.parseLong(limitEnv) * 1024;
+            p2p.p2p_set_upload_limit(node, bps);
+            p2p.p2p_set_download_limit(node, bps);
+            System.out.println("已限速: " + limitEnv + " KB/s（上下行各一）");
+        }
+
+        String dlGroup = System.getenv().getOrDefault("P2P_GROUP_KEY", "");
+
+        // 群组准入前置校验（可选）
+        if (!dlGroup.isEmpty()) {
+            byte[] gerr = new byte[512];
+            int rc = p2p.p2p_ensure_group(node, dlGroup, gerr, gerr.length);
+            if (rc == 0) {
+                System.out.println("群组准入: 允许接入");
+            } else {
+                int n = 0;
+                while (n < gerr.length && gerr[n] != 0) n++;
+                System.out.println("群组准入: 被拒（" + rc + "）- "
+                    + new String(gerr, 0, n, StandardCharsets.UTF_8));
+            }
+        }
+
+        // ---- swarm：P2P 加速下载 / 做种 / 群组密钥 / 成员查询 ----
+        String dlURL = System.getenv("P2P_DL_URL");
+        if (dlURL != null && !dlURL.isEmpty()) {
+            long task = p2p.p2p_download_file(node, dlURL, dlGroup, "downloads/demo.bin");
+            if (task >= 0) System.out.println("下载任务已提交（句柄 " + task + "），进度见事件循环");
+            else           System.out.println("提交下载失败: " + lastError(p2p));
+            // 取消在途任务：p2p.p2p_download_cancel(task);
+        }
+
+        String shareURL = System.getenv("P2P_SHARE_URL");
+        String sharePath = System.getenv("P2P_SHARE_PATH");
+        if (shareURL != null && !shareURL.isEmpty() && sharePath != null && !sharePath.isEmpty()) {
+            int rc = p2p.p2p_share_file(node, shareURL, dlGroup, sharePath);
+            System.out.println(rc == 0 ? "做种已发布: " + sharePath : "做种失败: " + lastError(p2p));
+        }
+
+        String keysJson = System.getenv("P2P_SWARM_KEYS_JSON");
+        if (keysJson != null && !keysJson.isEmpty()) {
+            System.out.println(p2p.p2p_set_swarm_keys(node, keysJson) == 0
+                ? "群组密钥表已更新" : "群组密钥表更新失败");
+        }
+
+        String workers = System.getenv("P2P_DOWNLOAD_WORKERS");
+        if (workers != null && !workers.isEmpty()) {
+            p2p.p2p_set_download_workers(Integer.parseInt(workers));
+        }
+
+        if (!dlGroup.isEmpty()) {
+            byte[] mbuf = new byte[65536];
+            int mn = p2p.p2p_group_members(node, dlGroup, 1, 100, mbuf, mbuf.length);
+            if (mn > 0) {
+                System.out.println("群组成员/清单（JSON，前 200 字节）: "
+                    + new String(mbuf, 0, Math.min(200, mn), StandardCharsets.UTF_8) + "...");
+            } else {
+                System.out.println("群组查询失败或群组不存在");
+            }
+        }
 
         long sess = p2p.p2p_connect(node, args[1], args[2]);
         if (sess < 0) {

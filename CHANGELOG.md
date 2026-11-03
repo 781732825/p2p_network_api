@@ -93,8 +93,18 @@
 
 - **`scripts/check-examples.py`**：`examples/` 与 `cgo/p2p.h` 双向一致。
   引用了不存在的导出 → 失败；某个导出没有任何示例 → 也失败。
-  后者当前为 0（`p2p_ensure_group` 的用法补进 `examples/c/demo.c`）。
   docs/08 早就写着"改导出要同步示例"，但那只是告诫，没有校验。
+- **示例同步补齐所有语言**。第一版校验器只查"某个导出被至少一个示例用到"，
+  而 `python/dll_demo.py` 一个文件覆盖 31 个导出 → 汇总永远是 33/33，
+  掩盖了 C++/Java/C# 各缺 9~15 个的事实。改为**逐文件覆盖率**后
+  c/cpp/java/csharp/python 五个主示例全部补到 100%：
+  · swarm 全链路（`p2p_download_file`/`_sha`/`cancel`/`share_file`/
+    `set_swarm_keys`/`group_members`/`set_download_workers`）
+  · 群组准入（`p2p_ensure_group`）、限速（`set_upload/download_limit`）
+  · 固定身份（`p2p_node_start_id`）、`p2p_set_api_secret`
+  · `p2p_version` 与回调模式说明（`p2p_set_callbacks`）
+  `linux/demo_linux.c` 保持最小加载示例（20% 下限），其 README 已写明
+  "仅注册/上线/收事件，主动连接见 ../c/demo.c"。
 - **staticcheck 入 CI**（固定 2026.2.2）。此前只在 `.golangci.yml` 配置、
   CI 从未执行，4 处死代码与 SA4000 因此长期留存。同时取消对测试文件的
   staticcheck 豁免——SA4000/SA4006 恰恰只在测试里出现过。

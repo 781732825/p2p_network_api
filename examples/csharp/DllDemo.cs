@@ -15,7 +15,7 @@ class DllDemo
 {
     const string DllName = "p2p.dll";
 
-    // ----- p2p.dll C ABI 常用子集（完整 32 个导出见 cgo/p2p.h） -----
+    // ----- p2p.dll C ABI 常用子集（完整 33 个导出见 cgo/p2p.h） -----
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_version();
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern IntPtr p2p_version_string();
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern long p2p_node_start(byte[] server, byte[] downloadDir, byte[] name);
@@ -37,6 +37,29 @@ class DllDemo
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_get_stats(long node, byte[] buf, int cap);
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_diagnose(long node, byte[] buf, int cap);
     [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_last_error(byte[] buf, int cap);
+    // 节点级上下行限速（字节/秒，0 = 不限）
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern void p2p_set_upload_limit(long node, long bytesPerSec);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern void p2p_set_download_limit(long node, long bytesPerSec);
+    // 群组准入前置校验：0 = 可加入；<0 = 被拒，原因写入 errBuf
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_ensure_group(long node, byte[] groupKey, byte[] errBuf, int cap);
+    // swarm 下载：groupKey 非空才有 P2P 加速（空 = 纯 HTTP）
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern long p2p_download_file(long node, byte[] url, byte[] groupKey, byte[] outputPath);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern long p2p_download_file_sha(long node, byte[] url, byte[] groupKey, byte[] outputPath, byte[] sha256Hex);
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern void p2p_download_cancel(long task);
+    // 做种共享：0 = 成功，-1 = 失败（与其它函数返回句柄不一致）
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_share_file(long node, byte[] url, byte[] groupKey, byte[] path);
+    // 运行时更新群组密钥表（JSON 数组文本，"[]" 清空）
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_set_swarm_keys(long node, byte[] keysJson);
+    // 群组成员/共享清单（JSON，分页）；负值 = 所需缓冲大小
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_group_members(long node, byte[] group, int page, int size, byte[] buf, int cap);
+    // 进程级下载并发度
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern void p2p_set_download_workers(int workers);
+    // 信令 HMAC 密钥（进程级）；服务器配了 api_secret 时必须一致，要在 node_start 之前调用
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern void p2p_set_api_secret(byte[] key);
+    // 回调模式：注册委托后事件由内部协程直接投递，无需轮询。
+    // C# 侧需用 [UnmanagedFunctionPointer] 声明委托并保持引用存活（否则被 GC）；
+    // 本示例保持轮询以展示事件结构，回调模式见 examples/python/callbacks_demo.py。
+    [DllImport(DllName, CallingConvention = CallingConvention.Winapi)] static extern int p2p_set_callbacks(long node, IntPtr msgCB, IntPtr stateCB, IntPtr progCB, IntPtr doneCB);
 
     [StructLayout(LayoutKind.Sequential)]
     struct P2PEvent
@@ -116,6 +139,14 @@ class DllDemo
 
         // 固定身份：同 deviceKey 永远得到同一 ID/KEY；改用 p2p_node_start 则每次启动新身份
         string deviceKey = Environment.GetEnvironmentVariable("P2P_DEVICE_KEY") ?? "csharp-demo-stable-key";
+        // 服务器配置了 api_secret 时必须先设（进程级，要在 node_start 之前）
+        var apiSecret = Environment.GetEnvironmentVariable("P2P_API_SECRET");
+        if (!string.IsNullOrEmpty(apiSecret))
+        {
+            p2p_set_api_secret(Utf8(apiSecret));
+            Console.WriteLine("API secret 已设置");
+        }
+
         long node = p2p_node_start_id(Utf8(server), Utf8("downloads"), Utf8("csharp-demo"), Utf8(deviceKey));
         if (node < 0) { Console.WriteLine("启动失败: " + LastError()); return; }
 
@@ -124,6 +155,75 @@ class DllDemo
         Console.WriteLine("本机 ID : " + p2p_node_id(node));
         Console.WriteLine("本机 KEY: " + Encoding.UTF8.GetString(keyBuf, 0, Math.Max(0, keyLen)));
         Console.WriteLine("本机 NAT: " + p2p_node_nat(node));
+
+        // 限速示例：设了 P2P_LIMIT_KBPS 才开启（默认不限速）
+        var limitEnv = Environment.GetEnvironmentVariable("P2P_LIMIT_KBPS");
+        if (!string.IsNullOrEmpty(limitEnv))
+        {
+            long bps = long.Parse(limitEnv) * 1024;
+            p2p_set_upload_limit(node, bps);
+            p2p_set_download_limit(node, bps);
+            Console.WriteLine($"已限速: {limitEnv} KB/s（上下行各一）");
+        }
+
+        // 群组准入前置校验（可选）：设了环境变量才跑
+        var groupKey = Environment.GetEnvironmentVariable("P2P_GROUP_KEY");
+        if (!string.IsNullOrEmpty(groupKey))
+        {
+            var gerr = new byte[512];
+            int rc = p2p_ensure_group(node, Utf8(groupKey), gerr, gerr.Length);
+            if (rc == 0)
+            {
+                Console.WriteLine("群组准入: 允许接入");
+            }
+            else
+            {
+                int n = Array.IndexOf(gerr, (byte)0);
+                if (n < 0) n = gerr.Length;
+                Console.WriteLine($"群组准入: 被拒（{rc}）- {System.Text.Encoding.UTF8.GetString(gerr, 0, n)}");
+            }
+        }
+
+        // ---- swarm：P2P 加速下载 / 做种 / 群组密钥 / 成员查询 ----
+        var dlURL = Environment.GetEnvironmentVariable("P2P_DL_URL");
+        var dlGroup = Environment.GetEnvironmentVariable("P2P_GROUP_KEY") ?? "";
+        if (!string.IsNullOrEmpty(dlURL))
+        {
+            long task = p2p_download_file(node, Utf8(dlURL), Utf8(dlGroup), Utf8("downloads/demo.bin"));
+            if (task >= 0)
+                Console.WriteLine($"下载任务已提交（句柄 {task}），进度见事件循环");
+            else
+                Console.WriteLine("提交下载失败: " + LastError());
+            // 取消在途任务：p2p_download_cancel(task);
+        }
+
+        var shareURL = Environment.GetEnvironmentVariable("P2P_SHARE_URL");
+        var sharePath = Environment.GetEnvironmentVariable("P2P_SHARE_PATH");
+        if (!string.IsNullOrEmpty(shareURL) && !string.IsNullOrEmpty(sharePath))
+        {
+            int rc = p2p_share_file(node, Utf8(shareURL), Utf8(dlGroup), Utf8(sharePath));
+            Console.WriteLine(rc == 0 ? "做种已发布: " + sharePath : "做种失败: " + LastError());
+        }
+
+        var keysJson = Environment.GetEnvironmentVariable("P2P_SWARM_KEYS_JSON");
+        if (!string.IsNullOrEmpty(keysJson))
+            Console.WriteLine(p2p_set_swarm_keys(node, Utf8(keysJson)) == 0
+                ? "群组密钥表已更新" : "群组密钥表更新失败");
+
+        var workers = Environment.GetEnvironmentVariable("P2P_DOWNLOAD_WORKERS");
+        if (!string.IsNullOrEmpty(workers))
+            p2p_set_download_workers(int.Parse(workers));
+
+        if (!string.IsNullOrEmpty(dlGroup))
+        {
+            var mbuf = new byte[65536];
+            int mn = p2p_group_members(node, Utf8(dlGroup), 1, 100, mbuf, mbuf.Length);
+            if (mn > 0)
+                Console.WriteLine("群组成员/清单（JSON，前 200 字节）: "
+                    + System.Text.Encoding.UTF8.GetString(mbuf, 0, Math.Min(200, mn)) + "...");
+            else
+                Console.WriteLine("群组查询失败或群组不存在");
+        }
 
         long sess = p2p_connect(node, Utf8(args[1]), Utf8(args[2]));
         if (sess < 0)

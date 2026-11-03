@@ -3,7 +3,10 @@
 """Python ctypes 调用 p2p.dll / libp2p.so 演示（轮询模式，跨平台）。
 
 覆盖：节点启动（含 DeviceKey 固定身份）、群发、连接、双向消息、确认消息、
-文件收发进度（P2P/HTTP 分块统计）、下载、限速、统计/诊断 JSON。
+文件收发进度（P2P/HTTP 分块统计）、下载、限速、统计/诊断 JSON、群组准入校验。
+
+回调模式（p2p_set_callbacks，事件由内部协程直接投递、无需轮询）见同目录的
+callbacks_demo.py——两种模式二选一，本文件保持轮询以展示事件结构。
 
 用法:
     python dll_demo.py <服务器地址> <对端ID> <对端KEY>
@@ -103,6 +106,9 @@ def load(dll_path=None):
     bind("p2p_share_file", [c.c_longlong, c.c_char_p, c.c_char_p, c.c_char_p], c.c_longlong)
     bind("p2p_set_upload_limit", [c.c_longlong, c.c_longlong], None)
     bind("p2p_set_download_limit", [c.c_longlong, c.c_longlong], None)
+    # 群组准入前置校验：0 = 可加入；<0 = 被拒，原因写入 errBuf。
+    # 服务器未提供该端点时返回 0（放行）——最终准入判定始终在服务端。
+    bind("p2p_ensure_group", [c.c_longlong, c.c_char_p, c.c_char_p, c.c_int], c.c_int)
     bind("p2p_set_swarm_keys", [c.c_longlong, c.c_char_p], c.c_int)
     bind("p2p_close_session", [c.c_longlong], None)
     bind("p2p_close_peer", [c.c_longlong, c.c_char_p], c.c_int)
@@ -145,6 +151,13 @@ def main():
 
     dll = load()
     print("P2P 框架版本:", dll.p2p_version(), dll.p2p_version_string().decode())
+
+    # 群组准入前置校验（可选）：设了 P2P_GROUP_KEY 才跑
+    group_key = os.environ.get("P2P_GROUP_KEY")
+    if group_key:
+        gerr = c.create_string_buffer(512)
+        rc = dll.p2p_ensure_group(node, group_key.encode(), gerr, len(gerr))
+        print("群组准入:", "允许接入" if rc == 0 else f"被拒（{rc}）- {gerr.value.decode()}")
 
     # node = dll.p2p_node_start(server.encode(), b"downloads", b"")          # 一次性身份
     # 固定身份（同 deviceKey 永远同 ID/KEY）——取消注释以启用:
