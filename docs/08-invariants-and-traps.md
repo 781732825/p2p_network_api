@@ -905,14 +905,20 @@ Windows 判定 `ERROR_BAD_EXE_FORMAT(193)`，`LoadLibrary` 直接失败。
 也就是说**所有静态检查都通过，但宿主一个函数都调不到**。实测最小
 `c-shared` 示例（十几行 Go）也同样触发，与项目代码无关，只与是否 `-s -w` 有关。
 
-**防线**（两道，都已接入）：
+**防线**（两道，都已接入 `scripts/build-all.sh` 与 CI）：
 
-| 工具 | 检查 |
-|---|---|
-| `scripts/check-abi.py` | 解析 PE，找 VA >= `SizeOfImage` 的 section |
-| `scripts/abi_load_check.c` | 真的 `LoadLibrary` + 逐个 `GetProcAddress` 校验 33 个导出 |
+| 工具 | 检查 | 覆盖 |
+|---|---|---|
+| `scripts/check-abi.py` | 解析 PE，找 VA >= `SizeOfImage` 的 section | 静态，可在任意平台跑（不需要产物能被加载） |
+| `scripts/abi_load_check.c` | 真的 `LoadLibrary`/`dlopen` + 逐个核对 33 个导出 | 运行时，跨平台，需与产物同架构 |
 
-`scripts/build-all.sh` 在产物生成后会跑第二道；CI 的 DLL 作业会跑第一道。
+第二道比第一道更根本：静态检查通过 ≠ 产物能用。同类问题还有
+**交叉编译的 `.so` 依赖宿主没有的运行时**（musl 版在 glibc 机器上缺
+`/lib/ld-musl-*.so`），`nm`/`objdump` 只列符号、不解析依赖链，一样看不出来。
+
+两者的共同局限：只能核对与宿主**同架构**的产物。386/arm 产物在 x86_64
+上加载必然失败，那不是产物的错——`build-all.sh` 与 CI 会按架构跳过并
+**打印跳过原因**，而不是静默略过（静默跳过会让人以为"检查过了"）。
 
 ### 17. 状态标志置位后必须 Broadcast，否则 Read 永久挂死
 

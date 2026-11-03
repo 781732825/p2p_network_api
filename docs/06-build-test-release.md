@@ -83,8 +83,40 @@ go build -ldflags "-X p2p/pkg/buildinfo.Version=1.2.3   -X p2p/pkg/buildinfo.Com
 3. Linux `libp2p-<label>.so`——**仅在探测到对应 C 交叉工具链时**产出。
 4. 把人工维护的 `cgo/p2p.h` 复制为 `dist/p2p-windows-amd64.h` / `dist/p2p-windows-386.h`；
    go 自动生成头另存为 `*.generated.h`（仅供核对，不作为 ABI）。
+5. 编译 `scripts/abi_load_check.c`，对每个与本机同架构的共享库做**真实加载**核对
+   （见 2.4）；交叉架构的产物跳过并打印原因。
 
 ---
+
+### 2.4 产物必须做加载核对
+
+`-s -w` 对所有 `c-shared` 产物都是必须的（不只是 Windows）。更重要的是：
+**静态检查通过 ≠ 产物能用**。两类问题只有运行时加载才能发现：
+
+| 陷阱 | 静态检查能看到吗 |
+|---|---|
+| Windows：漏 `-s -w` → DWARF 段 VA 超出 `SizeOfImage` → `ERROR_BAD_EXE_FORMAT(193)` | ❌ PE 头合法、导出表齐全、文件长度正常 |
+| 交叉编译的 `.so` 依赖宿主没有的运行时（musl 版在 glibc 机器上） | ❌ `nm`/`objdump` 只列出符号，不解析依赖链 |
+
+用两个工具（都已接入 `scripts/build-all.sh` 与 CI）：
+
+```bash
+# 1. 静态：解析 PE，报出 VA 超出 SizeOfImage 的 section
+python3 scripts/check-abi.py
+
+# 2. 运行时：真的 dlopen/LoadLibrary，逐个核对 33 个导出
+gcc scripts/abi_load_check.c -o /tmp/abi_load_check
+/tmp/abi_load_check dist/p2p-windows-amd64.dll
+#   核对 33 个导出，缺失 0
+#   p2p_version() = 1
+#   p2p_version_string() = p2p/v1.0.1 proto=1 windows/amd64 go1.27.3
+```
+
+`abi_load_check.c` 跨平台（Windows 用 `LoadLibrary`，其余用 `dlopen`），
+退出码 0 = 全部可解析，1 = 加载失败或符号缺失，2 = 用法错误。
+只能核对与宿主**同架构**的产物——386/arm 产物在 x86_64 上加载必然失败，
+那不是产物的错；`build-all.sh` 与 CI 都会按架构自动跳过并打印原因。
+
 
 ## 3. 测试
 

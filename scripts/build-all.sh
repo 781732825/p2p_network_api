@@ -68,7 +68,7 @@ linux_so() {
     if command -v "$cc" >/dev/null 2>&1; then
         echo "==> linux/$goarch so (c-shared, CC=$cc)"
         CC="$cc" GOOS=linux GOARCH=$goarch CGO_ENABLED=1 \
-            go build -buildmode=c-shared -o "$OUT/libp2p-$label.so" ./cgo
+            go build -buildmode=c-shared -ldflags "-s -w $VERSION_LDFLAGS" -o "$OUT/libp2p-$label.so" ./cgo
         mv "$OUT/libp2p-$label.h" "$OUT/libp2p-$label.generated.h"
         cp cgo/p2p.h "$OUT/libp2p-$label.h"
         return
@@ -87,7 +87,7 @@ linux_so() {
     if [ -n "$native_label" ] && [ "$native_label" = "$label" ] && command -v gcc >/dev/null 2>&1; then
         echo "==> linux/$goarch so (c-shared, CC=系统 gcc 本机构建)"
         CC=gcc GOOS=linux GOARCH=$goarch CGO_ENABLED=1 \
-            go build -buildmode=c-shared -o "$OUT/libp2p-$label.so" ./cgo
+            go build -buildmode=c-shared -ldflags "-s -w $VERSION_LDFLAGS" -o "$OUT/libp2p-$label.so" ./cgo
         mv "$OUT/libp2p-$label.h" "$OUT/libp2p-$label.generated.h"
         cp cgo/p2p.h "$OUT/libp2p-$label.h"
     else
@@ -143,26 +143,78 @@ else
     echo "跳过 32 位 DLL：未找到 C:\\msys64\\mingw32\\bin\\gcc.exe（pacman -S mingw-w64-i686-gcc 安装）"
 fi
 
-# 运行时加载核对：静态检查（check-abi.py）只看文本，看不出"能编译但
-# Windows 拒绝加载"。这里在能编译 C 的平台上真的 LoadLibrary 一次，
-# 逐个 GetProcAddress 校验 33 个导出——这是唯一能抓住
-# "DWARF 段 VA 溢出 → ERROR_BAD_EXE_FORMAT(193)" 的办法。
-if [ -x "$OUT/p2p-windows-amd64.dll" ] && command -v gcc >/dev/null 2>&1; then
-    echo
-    echo "==> 运行时核对 DLL 可加载性"
-    ABI_CHK="$OUT/.abi_load_check.exe"
-    if gcc scripts/abi_load_check.c -o "$ABI_CHK" 2>/dev/null; then
-        # DLL 必须放在当前目录或给绝对路径；相对名在 Windows 下也能加载
-        if "$ABI_CHK" "$OUT/p2p-windows-amd64.dll"; then
-            rm -f "$ABI_CHK"
-        else
-            rm -f "$ABI_CHK"
-            echo "错误：DLL 无法被宿主加载（见上）。最常见原因：c-shared 构建漏了 -s -w。" >&2
-            exit 1
-        fi
-    else
-        echo "跳过：无法编译 C 核对程序"
+# 运行时加载核对：静态检查（check-abi.py）只比对文本，看不出"能编译但
+# 加载不了"。这里真的 dlopen/LoadLibrary 一次，逐个核对 33 个导出。
+#
+# 唯一能抓住这两个陷阱的办法：
+#   1. Windows：c-shared 不加 -s -w → DWARF 段 VA 超出 SizeOfImage
+#      → ERROR_BAD_EXE_FORMAT(193)，PE 头和导出表却全部正常
+#   2. 交叉编译的 .so 依赖宿主机没有的运行时（如 musl 版在 glibc 机器上
+#      缺 /lib/ld-musl-*.so），静态 nm/objdump 完全看不出来
+#
+# 只在"本机架构 == 产物架构"时尝试加载：32 位产物在 64 位宿主上、
+# 或 Windows 上无 WSL 时加载 .so，都会因架构/格式不符而必然失败，
+# 那不是产物的错。无法加载时打印"跳过（需在目标平台运行）"。
+verify_lib() {
+    local lib=$1 label=$2 arch=$3
+    [ -f "$lib" ] || return 0
+    case "$lib" in *.h|*.generated.h) return 0 ;; esac
+
+    local host_goarch lib_goarch
+    host_goarch=$(go env GOARCH 2>/dev/null)
+    case "$arch" in
+        amd64|x86_64) lib_goarch=amd64 ;;
+        386|i686|x86) lib_goarch=386 ;;
+        arm64|aarch64) lib_goarch=arm64 ;;
+        arm|armv7) lib_goarch=arm ;;
+        *) lib_goarch=$arch ;;
+    esac
+
+    # 格式与宿主不匹配时跳过（不算失败）
+    case "$host_goarch:$label" in
+        amd64:windows-386|amd64:linux-386) return 0 ;;
+        amd64:linux-arm|amd64:linux-arm64|amd64:linux-amd64-musl) return 0 ;;
+        amd64:macos-arm64) return 0 ;;
+    esac
+    if [ "$lib_goarch" != "$host_goarch" ]; then
+        echo "    跳过加载核对：$label（需在 $arch 平台运行）"
+        return 0
     fi
+
+    local out
+    if ! out=$("$ABI_CHK" "$lib" 2>&1); then
+        echo "$out" >&2
+        echo "    错误：$label 无法加载（见上）" >&2
+        return 1
+    fi
+    echo "$out"
+    return 0
+}
+
+if command -v gcc >/dev/null 2>&1; then
+    ABI_CHK="$OUT/.abi_load_check"
+    case "$(go env GOOS 2>/dev/null)" in
+        windows) ABI_CHK="$ABI_CHK.exe" ;;
+    esac
+    if gcc -Wall -Wextra scripts/abi_load_check.c -o "$ABI_CHK" 2>/dev/null; then
+        echo
+        echo "==> 运行时核对共享库（加载 + 33 个导出）"
+        verify_lib "$OUT/p2p-windows-amd64.dll" windows-amd64 amd64 || exit 1
+        verify_lib "$OUT/p2p-windows-386.dll"   windows-386   386   || exit 1
+        verify_lib "$OUT/libp2p-linux-amd64.so" linux-amd64   amd64 || exit 1
+        verify_lib "$OUT/libp2p-linux-386.so"   linux-386     386   || exit 1
+        verify_lib "$OUT/libp2p-linux-arm.so"   linux-arm     arm   || exit 1
+        verify_lib "$OUT/libp2p-linux-arm64.so" linux-arm64   arm64 || exit 1
+        verify_lib "$OUT/libp2p-linux-amd64-musl.so" linux-amd64-musl amd64 || exit 1
+        verify_lib "$OUT/libp2p-macos-amd64.dylib" macos-amd64 amd64 || exit 1
+        verify_lib "$OUT/libp2p-macos-arm64.dylib" macos-arm64 arm64 || exit 1
+        rm -f "$ABI_CHK"
+    else
+        echo "跳过运行时加载核对：无法编译 scripts/abi_load_check.c"
+    fi
+else
+    echo
+    echo "跳过运行时加载核对：未找到 C 编译器"
 fi
 
 echo

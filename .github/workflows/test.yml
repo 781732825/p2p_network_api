@@ -307,17 +307,49 @@ jobs:
 
       - name: 构建 ${{ matrix.os }}/${{ matrix.goarch }} 库
         run: |
+          # -s -w 对所有 c-shared 产物都是必须的（不只是 Windows）：
+          # 它同时把版本号注入，且能避免调试段带来的映像布局问题。
+          VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+          COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+          LDF="-s -w -X p2p/pkg/buildinfo.Version=$VERSION -X p2p/pkg/buildinfo.Commit=$COMMIT"
           if [ "${{ matrix.os }}" = "linux" ]; then
             PATH="/usr/bin:$PATH" CC=${{ matrix.cc }} GOOS=linux GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm }} CGO_ENABLED=1 \
-              go build -buildmode=c-shared -o dist/libp2p-linux-${{ matrix.goarch }}.so ./cgo
+              go build -buildmode=c-shared -ldflags "$LDF" \
+              -o dist/libp2p-linux-${{ matrix.goarch }}.so ./cgo
             mv dist/libp2p-linux-${{ matrix.goarch }}.h dist/libp2p-linux-${{ matrix.goarch }}.generated.h
             cp cgo/p2p.h dist/libp2p-linux-${{ matrix.goarch }}.h
           else
             CC=clang GOOS=darwin GOARCH=${{ matrix.goarch }} CGO_ENABLED=1 \
-              go build -buildmode=c-shared -o dist/libp2p-macos-${{ matrix.goarch }}.dylib ./cgo
+              go build -buildmode=c-shared -ldflags "$LDF" \
+              -o dist/libp2p-macos-${{ matrix.goarch }}.dylib ./cgo
             mv dist/libp2p-macos-${{ matrix.goarch }}.h dist/libp2p-macos-${{ matrix.goarch }}.generated.h
             cp cgo/p2p.h dist/libp2p-macos-${{ matrix.goarch }}.h
           fi
+
+      - name: 静态 ABI 与 PE 结构检查
+        run: python3 scripts/check-abi.py
+
+      # 真的 dlopen/LoadLibrary 一次：静态比对看不出“能编译但加载不了”
+      # （如交叉编译的 .so 依赖宿主没有的运行时）。
+      # 只核对与 runner 同架构的产物：386/arm 产物在 x86_64 runner 上
+      # 加载必然失败，那不是产物的错。
+      - name: 运行时核对共享库（加载 + 导出）
+        run: |
+          LIB=$(ls dist/*.so dist/*.dylib 2>/dev/null | head -1)
+          if [ -z "$LIB" ]; then echo "没有产物，跳过"; exit 0; fi
+          HOST=$(go env GOARCH)
+          case "$LIB" in
+            *-386.*) LIBARCH=386 ;;
+            *-arm64.*) LIBARCH=arm64 ;;
+            *-arm.*) LIBARCH=arm ;;
+            *) LIBARCH=amd64 ;;
+          esac
+          if [ "$LIBARCH" != "$HOST" ]; then
+            echo "跳过加载核对：$LIB（本机 $HOST，产物 $LIBARCH）"
+            exit 0
+          fi
+          cc scripts/abi_load_check.c -o /tmp/abi_load_check
+          /tmp/abi_load_check "$LIB"; echo "加载核对通过：$LIB"
 
       - uses: actions/upload-artifact@v7
         with:

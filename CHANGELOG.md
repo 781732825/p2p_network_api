@@ -58,6 +58,12 @@
 
   同时 `build-all.sh` 不再写死 `/c/msys64/mingw64/bin/gcc.exe`，改为
   优先用它、否则回退到 PATH 上的 gcc（TDM-GCC 等）。
+- `scripts/abi_load_check.c`：跨平台的共享库加载核对（Windows `LoadLibrary`，
+  其余 `dlopen`），真的解析 33 个导出符号并打印 `p2p_version`。
+  静态比对看不出"能编译但加载不了"，这个能。已接入 `build-all.sh`
+  与 CI 的 `lib` 作业（按架构自动跳过交叉产物并打印原因）。
+- Linux `.so` 与 macOS `.dylib` 的构建同样补上 `-s -w` 与版本注入
+  （此前两者都没有，`.so`/`.dylib` 的 `p2p_version_string` 里版本号是空的）。
 
 ### 其他
 
