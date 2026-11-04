@@ -19,7 +19,12 @@ const secMsg = ref('')
 const secErr = ref('')
 
 const info = ref<GroupOverview | null>(null)
-ok<GroupOverview>('group', '/api/group/overview').then((v) => (info.value = v)).catch(() => {})
+const infoErr = ref('')
+// 加载失败必须显示：此前是 `.catch(() => {})`，页面照常渲染、字段全空，
+// 群组管理员会以为"这个群组没有数据"，而不是"请求失败了"。
+ok<GroupOverview>('group', '/api/group/overview')
+  .then((v) => (info.value = v))
+  .catch((e) => (infoErr.value = e?.message ?? '群组信息加载失败'))
 
 async function resetAdmin() {
   if (!confirm('重置管理密码会立即使该群组所有已登录会话失效（包括你自己）。继续？')) return
@@ -87,6 +92,9 @@ function goLogin() {
           <dd>{{ info.files }}</dd>
         </div>
       </dl>
+      <p v-if="infoErr" class="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-950/40 dark:text-red-400">
+        {{ infoErr }}（下面的操作仍可用，但群组统计信息不可信）
+      </p>
     </div>
 
     <!-- 修改安全密码 -->

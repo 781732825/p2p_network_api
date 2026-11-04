@@ -118,6 +118,8 @@
 | F-104 | 会话对端 ID 正确识别 | ✅ | `sessPeer` 映射让 `DisconnectPeer`/`Sessions()`/`PeerOf()` 拿到设备 ID（此前用随机 `Session.ID()`，全部失效）；`sendPunchReq` 载荷改为发起方 ID；CLI `sessions`/`attach` 显示对端 ID | `api/api.go`、`api/swarm.go`、`server/server.go`、`cmd/p2pnode` | `public_api_test.go`（7 个） |
 | F-87 | JSON 时间字段统一约定 | ✅ | 时间端点同时给 `*_ts`(绝对 Unix 秒) 与相对秒；`file_key`/`sha256` 同一值的命名区分已文档化 | `webgroup.go`、`web.go` | `TestTimeFieldsConvention` |
 | F-106 | 共享库运行时加载核对 | ✅ | `scripts/abi_load_check.c`（跨平台 dlopen/LoadLibrary） | `scripts/build-all.sh` 末尾 + CI `lib`/`dll` 作业 | 已用坏产物验证能检出（exit 1） |
+| F-108 | 配置热生效语义报告 | ✅ | `/api/config/save` 返回 `apply`：`applied`/`need_restart`/`groups`，只列本次实际变更的字段；管理台按两组展示 | `server/config_hot.go`、`views/admin/ConfigView.vue` | `server/config_hot_test.go`（8 个，含反射比对覆盖所有字段） |
+| F-109 | 真产物端到端冒烟入 CI | ✅ | `scripts/smoke.sh` 改为按宿主推导产物名（原硬编码 `windows-amd64`），接入 CI `smoke` 作业：服务器启动→双节点上线→群组共享→会话→消息→P2P 下载→SHA256 校验 | `scripts/smoke.sh`、`.github/workflows/test.yml` | 本地实测 PASS=11 FAIL=0 |
 | F-107 | 真机验证流程（instabox MCP） | ✅ | `docs/12-real-machine-verification.md` | MCP 配置 + 三个实测坑 + 验证清单 | macOS dylib 尚未真机验证 |
 
 ---

@@ -180,11 +180,11 @@ python scripts/check-coverage.py   # 覆盖率门槛
 | 包 | 测试文件 | 测试函数 | 覆盖重点 |
 |---|---|---|---|
 | `api` | 20 | 52 | 端到端（建连/消息/确认/文件/续传/重连/轮换/群发）、身份、限速隔离、信令安全、swarm 端到端与隔离、群组存在性/准入、坏 peer、credit、更新场景 |
-| `server` | 22 | 110 | 注册签名、登录守卫、challenge 幂等与容量、manifest 冲突与 URL 校验、bitmap、credit 并发、lifetime 快照、swarmSeen 清理、事件环、指标、限流（公开/tracker 分表）、Web 鉴权全覆盖、群组后台/系统群组运维、WS、TLS、迁移与准入安全网、SPA 回退、清理内存 |
+| `server` | 28 | 176 | 注册签名、登录守卫、challenge 幂等与容量、manifest 冲突与 URL 校验、bitmap、credit 并发、lifetime 快照、swarmSeen 清理、事件环、指标、限流（公开/tracker 分表）、Web 鉴权全覆盖、群组后台/系统群组运维、WS、TLS、迁移与准入安全网、SPA 回退、清理内存、**信令入口**（限流分桶/IPv4-mapped 归一化/handle 畸形载荷/onNatTest 分支）、**配置热生效报告** |
 | `swarm` | 8 | 42 | Range 解析与校验、peer 刷新/剔除、慢/死 peer、manifest URL 兜底、SSRF 拦截、HTTP 退避门、任务生命周期与取消、断点续传/位图/原子 meta |
 | `rudp` | 7 | 18 | 丢包 20%/40%、乱序、重复、大消息、拥塞、停滞逃生、严格解析、fuzz、bench |
 | `session` | 12 | 50 | 加固（握手/通道上限/跨会话同名）、流测试、文件大小上限与磁盘预检、群组会话隔离、**文件发送全路径**（成功/中断/取消/空文件/通道耗尽/限速/进度单调/续传清单）、版本门槛、goleak |
-| `signaling` | 3 | 6 | 应答解析、拒绝映射、NAT 子类型校验；fuzz 注册载荷 |
+| `signaling` | 5 | 28 | 应答解析、拒绝映射、NAT 子类型校验；fuzz 注册载荷；**错误分支**（challenge status 越界/截断载荷/签名器异常长度/上报身份未配置） |
 | `natdisco` | 2 | 5 | NAT 决策表、打洞结论文案 |
 | `tcpunch` | 2 | 4 | 端口复用边界、报告 |
 | `wire` | 2 | 3 | 严格解析 + fuzz（短包/尾随/未知枚举/溢出） |
@@ -195,7 +195,7 @@ python scripts/check-coverage.py   # 覆盖率门槛
 | `buildinfo` | 1 | 6 | 默认值/`String()` 各分支/`ProtocolVersion` 稳定性/`Compat()` |
 | `cmd/p2pnode` | 1 | 5 | `-exec` 解析、命令来源、flag 校验（此前 `cmd/` 零测试） |
 
-合计 **103 个测试文件、497 个 `Test` 函数、7 个 fuzz 目标、2 个 benchmark**
+合计 **106 个测试文件、519 个 `Test` 函数、7 个 fuzz 目标、2 个 benchmark**
 （可复现：`go test ./pkg/... ./cmd/... -list '.*' | grep -c '^Test'`）。
 
 另有两套非 Go 测试：
@@ -298,7 +298,7 @@ test ──┬── build（12 平台矩阵）
        └── release（v* 标签，汇总全部 artifact + SHA256SUMS）
 
 ci-debug（test 失败时）：把诊断日志推到独立 ci-debug 分支
-bench / fuzz（独立作业）
+smoke（真产物端到端）/ bench / fuzz（独立作业）
 ```
 
 ### 4.1 `test` 作业步骤
@@ -315,6 +315,24 @@ bench / fuzz（独立作业）
    `pkg/server/web/dist` 是否与源码一致。
 8. 构建抽查：`GOOS=linux/windows` + `CGO_ENABLED=0`。
 9. 失败时打包 `ci-test.log` / `ci-build.log` / 端口占用快照为 artifact。
+
+### 4.1b `smoke` 作业：真产物端到端
+
+`scripts/smoke.sh` 用**真实编译产物**（`p2pserver` + 两个 `p2pnode`）走完整流程：
+
+```
+服务器启动 → 双节点注册上线 → 群组共享 → 会话连接 → 消息互发
+→ P2P 加速下载（tracker 发现 + 打洞 + 分块拉取）→ SHA256 内容校验
+```
+
+**为什么必须独立一个作业**：这是唯一验证"编译出来的程序真能跑通"的检查。
+单元测试全绿但二进制跑不起来（链接、初始化顺序、端口绑定、配置默认值）
+不会被 `test` 作业拦住。此前这个脚本只能在 Windows 手工跑——因为产物名
+硬编码成 `windows-amd64`，现在按宿主推导（`<os>-<arch>`），CI 的
+`ubuntu-latest` 直接可用。
+
+Linux 上不需要 Windows 那套防火墙规则（`netsh` 分支只在 MINGW/MSYS/CYGWIN
+下进入）；失败时上传 `.smoke/` 下的日志目录。
 
 **第 6 步为什么必要**：`docs/08` 早就写着"改导出要同步 `examples/`"，
 但那只是告诫。改了签名而示例没跟，示例会静默失效直到用户报错。
@@ -357,8 +375,8 @@ Windows ARM64 宿主可运行 amd64 DLL（模拟）。如未来需要，须自�
 | `wire` | 58.4% | **79.8%** |
 | `swarm` | 66.3% | **70.5%** |
 | `tcpunch` | 54.7% | **67.6%** |
-| `signaling` | 17.4% | **49.5%** |
-| `session` | 44.2% | **49.0%** |
+| `signaling` | 19.2% | **56.8%** |
+| `session` | 44.2% | **73.9%** |
 
 确认提升是真实的之后，用 `python scripts/check-coverage.py --update` 刷新基线。
 **不要**为了过门槛写无断言的空测试——门槛是防回落，不是产出指标。

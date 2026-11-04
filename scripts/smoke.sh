@@ -47,9 +47,24 @@ cleanup() {
 trap cleanup EXIT
 
 echo "── 1. 准备产物与测试数据"
-EXE_EXT=""; case "$(uname -s)" in MINGW*|CYGWIN*|MSYS*) EXE_EXT=".exe";; esac
-SRV_BIN="$ROOT/dist/p2pserver-windows-amd64$EXE_EXT"
-NODE_BIN="$ROOT/dist/p2pnode-windows-amd64$EXE_EXT"
+# 产物名按宿主推定（build-all.sh 的 label 即 <os>-<arch>）。
+# 此前硬编码 windows-amd64，导致本脚本只能在 Windows 上跑——而它验证的是
+# "真实二进制能否跑通"，恰恰是最该在 CI（Linux）里跑的一类检查。
+case "$(uname -s)" in
+    MINGW*|CYGWIN*|MSYS*) HOST_OS=windows; EXE_EXT=".exe" ;;
+    Darwin)               HOST_OS=macos;   EXE_EXT="" ;;
+    *)                    HOST_OS=linux;   EXE_EXT="" ;;
+esac
+case "$(uname -m)" in
+    x86_64|amd64) HOST_ARCH=amd64 ;;
+    aarch64|arm64) HOST_ARCH=arm64 ;;
+    armv7l|armv7) HOST_ARCH=arm ;;
+    i?86) HOST_ARCH=386 ;;
+    *) HOST_ARCH=$(uname -m) ;;
+esac
+LABEL="$HOST_OS-$HOST_ARCH"
+SRV_BIN="$ROOT/dist/p2pserver-$LABEL$EXE_EXT"
+NODE_BIN="$ROOT/dist/p2pnode-$LABEL$EXE_EXT"
 if [ ! -f "$SRV_BIN" ]; then SRV_BIN="$WORK/p2pserver$EXE_EXT"; go build -o "$SRV_BIN" ./cmd/p2pserver; fi
 if [ ! -f "$NODE_BIN" ]; then NODE_BIN="$WORK/p2pnode$EXE_EXT"; go build -o "$NODE_BIN" ./cmd/p2pnode; fi
 if [ -f "$SRV_BIN" ] && [ -f "$NODE_BIN" ]; then ok "二进制就绪"; else bad "二进制缺失"; exit 1; fi

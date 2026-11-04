@@ -159,6 +159,35 @@ jobs:
           git commit -m "ci: 自动回传失败诊断日志 [skip ci]"
           git push --force origin "HEAD:refs/heads/ci-debug" && echo "回传成功" || echo "PUSH-FAILED（见上方 git 输出）"
 
+  # 真产物冒烟：用真实二进制（p2pserver + 两个 p2pnode）走完整业务流。
+  #
+  # 为什么必须独立一个作业：这是唯一验证"编译出来的程序真能跑通"的检查。
+  # 单元测试全绿但二进制跑不起来（链接/初始化/端口/配置默认值问题）不会被
+  # test 作业拦住。此前 smoke.sh 只能手工在 Windows 跑。
+  #
+  # Linux 上不需要 Windows 那套防火墙规则；若失败上传日志目录。
+  smoke:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.23'
+      # build-all.sh 产出的名字是 <os>-<arch>，smoke.sh 按宿主推定，
+      # 所以先编译本机产物（也可以让 smoke.sh 自己 go build 到临时目录）。
+      - name: 编译本机产物
+        run: bash scripts/build-all.sh
+      - name: 端到端冒烟（真产物）
+        run: TMPDIR="$PWD/.smoke" KEEP_WORK=1 bash scripts/smoke.sh
+      - name: 失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs
+          path: .smoke/
+          if-no-files-found: ignore
+
   # 基准 smoke：保证 benchmark 可编译可运行（1x 即止，不做性能门禁）
   bench:
     runs-on: ubuntu-latest

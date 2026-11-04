@@ -182,6 +182,22 @@ server {
 
 ## 4. 配置建议
 
+### 4.0 哪些配置改完要重启
+
+改配置前先看这张表：**大部分字段保存即生效**，只有启动时读一次的才要重启。
+
+| 类别 | 字段 | 生效方式 |
+|---|---|---|
+| 保存即生效 | `min_api_version`、`min_ver_msg`、`sig_secure`、`sig_replay`、`sig_replay_min`、`api_secret`、`swarm_group_keys`、`max_devices`、`metrics_*`、`credit_same_ip`、`upload_reset_days`、`memory_cleanup_*`、`event_max`、`admin_password`、`enforce_group_exist`、`group_create_key`、`trusted_proxies` | 保存后下一个请求即按新值处理 |
+| 需重启 | `port`、`web_port`、`web_enabled`、`tls_cert`、`tls_key`、`group_db`、`tcp_observe`、`ip2`、`swarm_max_files`、`swarm_max_chunks` | 只在启动路径读一次 |
+
+管理台保存后会直接显示「已生效 / 需重启」两组字段清单（
+`/api/config/save` 的 `apply` 字段，见 [05 §3.6](05-api-surface.md)）。
+
+**为什么这条重要**：`min_api_version` 是热生效的。改了它之后客户端**立刻**
+开始被拒，不需要等重启；反过来，改 `port` 不重启则完全没变化。
+把这两类混为一谈会导致误判——要么白重启，要么以为变更还没生效。
+
 ### 4.1 生产基线
 
 ```json

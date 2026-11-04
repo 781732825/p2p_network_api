@@ -295,7 +295,7 @@ python scripts/check-abi.py    # 比对 exports_stdcall.c 公开 wrapper 与 p2p
 | `/api/swarm/delete` | POST | ✔ | `{file_key}` |
 | `/api/swarm/clear` | POST | ✔ | 清空全部登记 |
 | `/api/config` | GET | ✔ | 读取当前配置 |
-| `/api/config/save` | POST | ✔ | 保存（需重启生效） |
+| `/api/config/save` | POST | ✔ | 保存配置；返回 `apply` 报告（见下） |
 | `/api/cleanup` | POST | ✔ | 立即清理内存 + GC |
 | `/api/restart` | POST | ✔ | 触发按新配置重启 |
 
@@ -391,6 +391,42 @@ python scripts/check-abi.py    # 比对 exports_stdcall.c 公开 wrapper 与 p2p
 ```
 
 用 426 而非 403：语义是"需要升级"，且不会触发前端 `api.ts` 的 401 清凭据逻辑。
+
+### 3.6 `/api/config/save` 的 `apply` 报告
+
+配置字段分两类，**保存即生效**与**需要重启**取决于服务端运行期是否读取它：
+
+| 类别 | 判据 | 字段 |
+|---|---|---|
+| 保存即生效 | 运行期每次 `s.conf().X` 读取（原子指针） | `min_api_version`、`min_ver_msg`、`sig_secure`、`sig_replay`、`sig_replay_min`、`api_secret`、`swarm_group_keys`、`max_devices`、`metrics_enabled`、`metrics_interval_min`、`metrics_max`、`credit_same_ip`、`upload_reset_days`、`memory_cleanup_enabled`、`memory_cleanup_hours`、`event_max`、`admin_password`、`enforce_group_exist`、`group_create_key`、`trusted_proxies` |
+| 需要重启 | 只在启动路径读一次（监听/打开/建表） | `port`、`web_port`、`web_enabled`、`tls_cert`、`tls_key`、`group_db`、`tcp_observe`、`ip2`、`swarm_max_files`、`swarm_max_chunks` |
+
+响应里的 `apply` 字段告诉调用方本次保存的实际效果：
+
+```json
+{
+  "ok": true,
+  "apply": {
+    "applied": ["min_api_version"],
+    "need_restart": ["port"],
+    "groups": [
+      { "label": "保存后立即生效", "fields": ["..."] },
+      { "label": "需要重启才生效", "fields": ["..."] }
+    ]
+  }
+}
+```
+
+- `applied` / `need_restart` 只列**本次实际变更**的字段（什么都没改时两者皆空）
+- `groups` 是完整的两组字段清单，供前端渲染说明文字
+
+**为什么由服务端判定**：哪类字段热生效是"实现是否在运行期读它"的后果，
+会随代码演进变化。放在服务端才能保证提示与实际行为一致；硬编码在前端必然漂移。
+
+维护约定：新增配置字段必须在 `pkg/server/config_hot.go` 的
+`hotConfigFields` 或 `restartConfigFields` 里登记，
+`TestConfigHotSemanticsCoverAllFields` 会反射比对 `FileConfig` 的 json tag，
+漏登记直接失败——这张表不会随字段增加而腐烂。
 
 ## 4. CLI
 

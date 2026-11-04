@@ -14,6 +14,21 @@ const swarmKeys = ref('')
 
 const dangerous = ref(false)
 
+/**
+ * 上一次保存的应用效果（服务端返回）。
+ *
+ * 为什么需要：服务端 `conf()` 每次读都取最新原子指针，所以大部分字段
+ * **保存即生效**（min_api_version / sig_replay / swarm_group_keys …），
+ * 只有端口、TLS、库路径这类启动时读一次的才要重启。
+ * 此前界面一律说"需要重启"，改 min_api_version 的人会以为没生效。
+ */
+type ApplyReport = {
+  applied?: string[]
+  need_restart?: string[]
+  groups?: { label: string; fields: string[] }[]
+}
+const apply = ref<ApplyReport | null>(null)
+
 const boolFields = [
   ['tcp_observe', 'TCP 观测'],
   ['web_enabled', 'Web 管理台'],
@@ -83,7 +98,7 @@ const tlsState = computed(() => {
 })
 
 async function save() {
-  if (!confirm('保存后需要重启服务器才能生效，确认保存？')) return
+  if (!confirm('保存配置？\n\n部分字段立即生效，部分需要重启——保存后会告诉你具体哪些。')) return
   try {
     const body = { ...cfg.value }
     body.swarm_group_keys = swarmKeys.value
@@ -94,9 +109,14 @@ async function save() {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean)
-    await post('system', '/api/config/save', body)
-    msg.value = '已保存。重启服务器后生效。'
-    window.setTimeout(() => (msg.value = ''), 5000)
+    const r = await post<{ ok: boolean; apply?: ApplyReport }>('system', '/api/config/save', body)
+    apply.value = r?.apply ?? null
+    const nr = apply.value?.need_restart ?? []
+    msg.value = nr.length === 0
+      ? '已保存，全部字段立即生效。'
+      : `已保存。${nr.length} 项需重启后生效：${nr.join('、')}`
+    // 有需重启项时不自动清空，让用户看清是哪几项
+    if (nr.length === 0) window.setTimeout(() => (msg.value = ''), 5000)
   } catch (e: any) {
     err.value = e?.message ?? '保存失败'
   }
@@ -133,6 +153,37 @@ async function restart() {
   <div class="max-w-3xl space-y-4">
     <div v-if="err" class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-950/40 dark:text-red-400">{{ err }}</div>
     <div v-if="msg" class="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400">{{ msg }}</div>
+
+    <!-- 上次保存的应用效果：哪些已生效、哪些要重启。
+         放在这里而不是塞进 msg，是因为需要分组展示字段清单。 -->
+    <div v-if="apply" class="card card-pad text-sm">
+      <div class="mb-2 flex items-center justify-between">
+        <h3 class="font-medium">上次保存的应用效果</h3>
+        <button class="btn-ghost !px-2 !py-1 !text-xs" @click="apply = null">关闭</button>
+      </div>
+      <div v-if="(apply.applied?.length ?? 0) > 0" class="mb-2">
+        <div class="text-emerald-600 dark:text-emerald-400">✓ 已立即生效（{{ apply.applied!.length }} 项）</div>
+        <div class="mt-1 flex flex-wrap gap-1">
+          <code v-for="f in apply.applied" :key="f"
+                class="rounded bg-emerald-50 px-1.5 py-0.5 text-xs dark:bg-emerald-950/40">{{ f }}</code>
+        </div>
+      </div>
+      <div v-if="(apply.need_restart?.length ?? 0) > 0">
+        <div class="text-amber-600 dark:text-amber-400">⏳ 需重启后生效（{{ apply.need_restart!.length }} 项）</div>
+        <div class="mt-1 flex flex-wrap gap-1">
+          <code v-for="f in apply.need_restart" :key="f"
+                class="rounded bg-amber-50 px-1.5 py-0.5 text-xs dark:bg-amber-950/40">{{ f }}</code>
+        </div>
+      </div>
+      <div v-if="!apply.applied?.length && !apply.need_restart?.length"
+           class="text-slate-500">配置没有变化。</div>
+      <p v-if="apply.groups?.length" class="mt-3 border-t border-slate-100 pt-2 text-xs text-slate-500 dark:border-slate-800">
+        判定依据：服务端运行期是否每次读取该配置。
+        <span v-for="g in apply.groups" :key="g.label">
+          「{{ g.label }}」共 {{ g.fields.length }} 项。
+        </span>
+      </p>
+    </div>
 
     <div class="card card-pad">
       <div class="flex items-center justify-between">

@@ -1,10 +1,10 @@
 {
   "pkg/endpoint": 85,
   "pkg/groupstore": 56,
-  "pkg/rudp": 90,
+  "pkg/rudp": 89,
   "pkg/secure": 94,
   "pkg/session": 73,
-  "pkg/signaling": 49,
+  "pkg/signaling": 56,
   "pkg/swarm": 70,
   "pkg/tcpunch": 67,
   "pkg/wire": 79

@@ -989,6 +989,10 @@ func (s *Server) apiConfigSave(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
+	// 保存前的配置快照：用于算出"本次改了哪些字段、哪些立刻生效"。
+	// 必须在 fcPtr.Store 之前取——之后读到的就已经是新值了。
+	prev := s.conf()
+
 	// 先写盘后生效：写盘失败（磁盘满/权限）时保持旧配置，避免"内存已换、
 	// 重启后静默回滚"的不一致。磁盘 I/O 不在 s.mu 内——那会阻塞全部 UDP 信令。
 	// 保存互斥：并发保存各自基于旧配置归一化，无互斥时"写盘+生效"可能交错
@@ -1006,8 +1010,22 @@ func (s *Server) apiConfigSave(w http.ResponseWriter, r *http.Request) {
 	s.events.SetMax(fc.EventMax) // 立即按新上限裁剪/放行事件环形缓冲
 	// 上传清零周期以保存时刻为新锚点：从设置生效时开始统计
 	ResetUploadCycleAnchor()
-	s.addEvent(Event{Kind: "manage", Text: "配置已更新，等待重启生效", Status: "completed", Result: "config_updated"})
-	writeJSON(w, map[string]bool{"ok": true})
+
+	// 报告哪些字段已生效、哪些要重启。
+	//
+	// 此前统一提示"需要重启"，但 conf() 每次读都取最新原子指针——大部分字段
+	// 保存即生效。改 min_api_version 的人以为没生效就去重启；反过来以为
+	// 重启前不改行为，实际客户端已开始被拒。两种都是主动误导。
+	rep := applyReport(prev, &fc)
+	if len(rep.NeedRestart) == 0 {
+		s.addEvent(Event{Kind: "manage", Text: "配置已更新并全部生效",
+			Status: "completed", Result: "config_updated"})
+	} else {
+		s.addEvent(Event{Kind: "manage",
+			Text:   "配置已更新（" + strings.Join(rep.NeedRestart, "、") + " 需重启后生效）",
+			Status: "completed", Result: "config_updated"})
+	}
+	writeJSON(w, map[string]any{"ok": true, "apply": rep})
 }
 
 func (s *Server) apiCleanup(w http.ResponseWriter, r *http.Request) {

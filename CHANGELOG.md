@@ -75,7 +75,48 @@
   现在自动重试而非跳过，成功时打印"非缺陷"。
 - CI 的 `lib` 作业补上 musl 矩阵项与对应的产物命名。
 
+### 修复（配置生效语义）
+
+- **管理台把所有配置都说成"需要重启"**。`apiConfigSave` 结尾是
+  `s.fcPtr.Store(&fc)`，而 `conf()` 每次读都取这个原子指针——所以
+  `min_api_version`、`sig_replay`、`swarm_group_keys`、`max_devices` 等
+  **保存即生效**，只有端口/TLS/库路径这类启动时读一次的要重启。
+  两种方向都误导：改 `min_api_version` 的人以为没生效就去重启；
+  或以为重启前不改行为，而客户端已开始被拒。
+  现在 `/api/config/save` 返回 `apply` 报告（`applied` / `need_restart` /
+  `groups`），管理台按两组展示实际变更的字段。
+  新增 `pkg/server/config_hot.go` 作为唯一真源，`TestConfigHotSemanticsCoverAllFields`
+  反射比对 `FileConfig` 的 json tag——新增字段漏登记直接失败。
+- **`SecurityView` 静默吞掉群组信息加载失败**：`catch(() => {})` 让页面
+  照常渲染、字段全空，管理员会以为"这个群组没有数据"而不是"请求失败了"。
+  现在显示错误并说明"群组统计不可信，但下面的操作仍可用"。
+- 两处登出 `catch` 保持静默，但补注释说明**这是刻意的**（用户明确要离开，
+  服务端吊销失败也必须清本地凭据并跳走；弹提示反而把人卡在已登录界面）。
+
 ### 测试
+
+- **补 `pkg/server` 信令入口测试**（此前 `onLogin`/`onHeartbeat`/`onNatTest`/
+  `onConnectChal`/`onConnectReq`/`onConnectReport`/`allowRate`/`handle` 的
+  panic 兜底全部 0% 覆盖，只被 `pkg/api` 的 e2e 间接触发）。
+  新文件 `signaling_entry_test.go`：限流按 (IP, 类型) 分桶、同 IP 不同端口共用、
+  IPv4-mapped 归一化、未知类型仍有限值、nil 地址不 panic、`handle` 对六类畸形
+  载荷不 panic、`onNatTest` 五路分支、地址二进制往返（IPv4 + IPv6）。
+  覆盖率 59.3% → 60.1%。
+- **补 `pkg/signaling` 错误分支**（此前集中在成功路径）：
+  `ConnectChallenge` 的 status 越界必须报错（而非当成"不在线"）、
+  截断载荷不 panic、`SetSigner` 返回 0/1/63/64/128 字节都不崩、
+  `ReportConnect` 未配置身份时返回明确错误。覆盖率 49.5% → 56.8%。
+
+### CI
+
+- 新增 **`smoke` 作业**：`scripts/smoke.sh` 用真实编译产物走完整业务流
+  （服务器启动→双节点上线→群组共享→会话→消息→P2P 下载→SHA256 校验）。
+  这是唯一验证"编译出来的程序真能跑通"的检查——单元测试全绿但二进制
+  跑不起来不会被 `test` 作业拦住。
+  为此把 smoke.sh 的产物名从硬编码 `windows-amd64` 改为按宿主推导
+  （`<os>-<arch>`），Linux runner 直接可用；失败时上传 `.smoke/` 日志。
+
+
 
 - **`pkg/session` 覆盖率 49.2% → 73.9%**。此前文件传输的发送路径
   （`SendFile` 9.1%、`sendFileSession`/`sendFileLoop`/`readFile`/`progress` 全 0%）

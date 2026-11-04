@@ -29,7 +29,10 @@ async function logout() {
   try {
     await post('group', '/api/group/logout')
   } catch {
-    /* 网络异常也要退出 */
+    // 刻意静默，不是疏漏：登出是**用户明确的离开意图**，
+    // 服务端吊销失败（网络断/服务器已停）也必须清本地凭据并跳走。
+    // 在这里弹提示只会让用户卡在已登录界面，反而更不安全。
+    // 服务端会话有 TTL 兜底，且 token 已从 localStorage 移除。
   }
   clearToken('group')
   router.replace('/login')
