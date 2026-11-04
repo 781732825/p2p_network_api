@@ -532,6 +532,18 @@ cat /proc/net/tcp | grep -i $(printf '%04X' <port>)
 | 只有 `groups.db` | 配置回默认（密码 `admin123`、端口 9000）——**安全风险** |
 | 两者不同步 | 群组库中可能有已禁用的群组仍被白名单放行（见 [10-upgrade-migration.md](10-upgrade-migration.md)） |
 
+**库形态版本**：`groups.db` 里有 `schema_version` 表，记录数据库结构代数。
+排障时可以先看一眼，避免"以为库是新的/旧的"这类误判：
+
+```bash
+sqlite3 groups.db 'SELECT version FROM schema_version'
+```
+
+程序启动时会把这张表纠正为**当前形态**（不只是首次建库时写一次）。
+如果库的版本**高于**程序支持的版本（用旧二进制回滚部署时会发生），
+启动日志会报 `库形态版本 N 高于程序支持的 M（是否回滚了旧版本？）`
+并降级到内存库——不阻断启动，但群组数据不持久，需要升级回新版本。
+
 ---
 
 ## 9. 升级流程

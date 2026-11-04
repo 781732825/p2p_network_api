@@ -18,6 +18,34 @@
 低于它的客户端会在四个入口被拒绝——信令注册、P2P 握手、swarm 写端点、
 以及客户端对服务器的反向校验。
 
+## [1.2.3]
+
+协议版本仍为 `1`，无协议变更。
+
+### 修复（缺口 1–5）
+
+- **`schema_version` 只在插入时写一次**：v1 建的库永远显示 `version=1`，
+  即使已被 `ALTER` 补全到 v2。将来写破坏性迁移时依据它会判断错。
+  现在迁移结束时纠正为当前形态；"库比程序新"（回滚部署）时报错并降级内存库。
+- **`pkg/server` 信令 handler 本体仍是 0%**：上一轮补的是 `allowRate`、
+  `handle` panic 兜底、`observedPayload`，但 `onLogin`/`onNatTest` 自己没测。
+  补齐错误分支（bad payload / unknown id / bad signature / banned / bad sub）
+  与 `readFull` 的短读处理。
+- **`signaling.OnPunchReq` 是死代码**：被 `OnPunchReqWithNonce` 取代后没删。
+  不带 nonce 无法把 PUNCH_ACK 与具体挑战关联，属设计缺陷而非"简化版"。
+- **前端 12 个视图零行为测试**：引入 `@vue/test-utils` + `happy-dom`，
+  补 ConfigView（热生效文案）、GroupsView（建群校验）、LoginView（双角色
+  登录 + 恢复后必须清 token）。46 用例。
+- **覆盖率数字误导**：`pkg/groupstore` 包内 58% 看着差，加 e2e 后是 82%。
+  新增 `scripts/cross-coverage.py` 给跨包真实数字。
+- **空文件传输竞态**：`TestSendFileEmptyFile` 约 1/15 概率超时 20s。
+  根因是 `pendingResult` 在发完数据之后才注册，而空文件时接收方没有数据要等，
+  在断点协商阶段就完成校验并回 `CtrlFileResult` —— 成功结果被丢弃，发送方
+  干等到 5 分钟超时。修复：结果通道与断点通道同时、且在发 header 之前注册。
+  连带修 `CtrlFileResult` 的分发：命中 `pendingResult` 后不能直接 return，
+  因为发送方此刻可能仍在等 `resumeCh`（拒绝路径），否则拒绝结果被吞掉、
+  发送方重发 header 到 3 次上限（`TestE2EFileReject` 100% 超时）。
+
 ## [1.0.1]
 
 协议版本仍为 `1`，无协议变更（HS1/HS2 格式未动）。
@@ -119,7 +147,29 @@
   并在结尾用它输出统计/诊断——这个"负值 = 所需缓冲大小"的约定是宿主最
   容易踩的坑之一，示例应该正确演示。
 
+### 修复（缺口 1–5）
+
+- **`schema_version` 只在插入时写一次**：v1 建的库永远显示 `version=1`，
+  即使已被 `ALTER` 补全到 v2。将来写破坏性迁移时依据它会判断错。
+  现在迁移结束时纠正为当前形态，并对"库比程序新"（回滚部署）报错并降级内存库。
+- **`pkg/server` 信令 handler 本体仍是 0%**：上一轮补的是 `allowRate`、
+  `handle` 兜底、`observedPayload`，但 `onLogin`/`onNatTest` 自己没测。
+  现在补上错误分支（bad payload / unknown id / bad signature / banned /
+  bad sub）与 `readFull` 的短读处理。
+- **`signaling.OnPunchReq` 是死代码**：被 `OnPunchReqWithNonce` 取代后没删。
+  不带 nonce 就无法把 PUNCH_ACK 与具体挑战关联，属设计缺陷而非简化版。
+  已删除，并在新方法注释里说明为什么它是唯一入口。
+- **前端只有 2 个纯逻辑测试文件**：12 个视图零行为测试。引入
+  `@vue/test-utils` + `happy-dom`，补 ConfigView（热生效文案）、
+  GroupsView（建群校验：双密码不能相同/两次不一致/短于 8 位/验证码）、
+  LoginView（双角色登录 + 恢复后必须清 token）。46 用例。
+- **覆盖率数字误导**：`pkg/groupstore` 包内 58% 看着很差，加 e2e 后是 82%。
+  新增 `scripts/cross-coverage.py` 给出跨包真实数字，`docs/06 §3.2` 说明
+  两套数字各自的用途与盲点。
+
 ### 测试
+
+
 
 
 

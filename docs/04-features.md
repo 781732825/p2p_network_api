@@ -120,6 +120,9 @@
 | F-106 | 共享库运行时加载核对 | ✅ | `scripts/abi_load_check.c`（跨平台 dlopen/LoadLibrary） | `scripts/build-all.sh` 末尾 + CI `lib`/`dll` 作业 | 已用坏产物验证能检出（exit 1） |
 | F-108 | 配置热生效语义报告 | ✅ | `/api/config/save` 返回 `apply`：`applied`/`need_restart`/`groups`，只列本次实际变更的字段；管理台按两组展示 | `server/config_hot.go`、`views/admin/ConfigView.vue` | `server/config_hot_test.go`（8 个，含反射比对覆盖所有字段） |
 | F-109 | 真产物端到端冒烟入 CI | ✅ | `scripts/smoke.sh` 改为按宿主推导产物名（原硬编码 `windows-amd64`），接入 CI `smoke` 作业：服务器启动→双节点上线→群组共享→会话→消息→P2P 下载→SHA256 校验 | `scripts/smoke.sh`、`.github/workflows/test.yml` | 本地实测 PASS=11 FAIL=0 |
+| F-111 | 库形态版本可信 | ✅ | `schema_version` 启动时纠正为当前形态（空表插入 / 老库 UPDATE / 库比程序新时告警并降级内存库） | `groupstore.recordSchemaVersion` | `groupstore/schema_version_test.go` |
+| F-112 | 跨包覆盖率报告 | ✅ | `scripts/cross-coverage.py` 合并多个测试入口的 profile，给出包的**真实**覆盖（groupstore 58%→82%、server 61%→76%） | `scripts/cross-coverage.py`、`docs/06 §3.2` | 脚本自身即工具，数字见 docs/06 |
+| F-113 | 前端视图行为测试 | ✅ | `vitest` + `@vue/test-utils`：ConfigView 的热生效文案、GroupsView 建群校验（双密码/验证码）、LoginView 双角色与恢复后清 token | `web/test/*.test.ts` | `npm test`（46 用例） |
 | F-110 | 示例真实编译 + 链接验证 | ✅ | `check-examples.py` 从 `-fsyntax-only` 升级为**真链接**（`gcc -L dist -lp2p`）+ C# 用 Framework 4.0 的 csc（语言上限 C# 5）编译 + 易语言 txt 纳入覆盖率要求（33/33） | `scripts/check-examples.py`、`scripts/build-all.sh`（生成 .def + libp2p.a） | 无 dist 产物时跳过并说明；有产物时 C/C++/Linux 三示例全部链接通过 |
 | F-107 | 真机验证流程（instabox MCP） | ✅ | `docs/12-real-machine-verification.md` | MCP 配置 + 三个实测坑 + 验证清单 | macOS dylib 尚未真机验证 |
 

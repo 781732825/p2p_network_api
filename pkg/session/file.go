@@ -119,14 +119,31 @@ func (s *Session) sendFileSession(ch uint16, conn *rudp.Conn, f *os.File, abs st
 
 	// 先注册断点等待再发 header：否则接收方的 CtrlResumeAt 可能先于注册
 	// 到达被丢弃，发送方按 offset=0 重发而接收方已 Seek——数据整体错位
+	// 结果通道必须与断点通道**同时、且在发 header 之前**注册。
+	//
+	// 为什么不能等到发完数据再注册：空文件（size=0）时接收方没有数据可读，
+	// 它在断点协商阶段就会走完校验并发出 CtrlFileResult。若发送方此时还没
+	// 注册 pendingResult，control.go 的 CtrlFileResult 分支只在 `!ok` 时
+	// 降级走 resumeCh，**成功结果被直接丢弃**——发送方随后干等到 5 分钟超时，
+	// 报"空文件完成回调超时"。
+	//
+	// 实测：`TestSendFileEmptyFile` 约 1/15 概率失败；非空文件不受影响
+	//（接收方必然要等数据，注册总是先完成）。
 	var offset int64
 	rch := make(chan resumeResp, 1)
+	rres := make(chan FileResult, 1)
 	s.fmu.Lock()
 	s.resumeCh[ch] = rch
+	s.pendingResult[ch] = rres
 	s.fmu.Unlock()
+
 	defer func() {
 		s.fmu.Lock()
 		delete(s.resumeCh, ch)
+		// 结果到达时 control.go 已删过一次；这里只兜底未到达的情况
+		if s.pendingResult[ch] == rres {
+			delete(s.pendingResult, ch)
+		}
 		s.fmu.Unlock()
 	}()
 
@@ -189,7 +206,7 @@ func (s *Session) sendFileSession(ch uint16, conn *rudp.Conn, f *os.File, abs st
 	s.sendFiles[ch] = sf
 	s.fmu.Unlock()
 
-	s.sendFileLoop(sf, conn, f, sum)
+	s.sendFileLoop(sf, conn, f, sum, rres)
 }
 
 type fileSend struct {
@@ -209,7 +226,7 @@ type resumeResp struct {
 	rejectMsg string
 }
 
-func (s *Session) sendFileLoop(sf *fileSend, conn *rudp.Conn, f *os.File, sum string) {
+func (s *Session) sendFileLoop(sf *fileSend, conn *rudp.Conn, f *os.File, sum string, rres <-chan FileResult) {
 	defer func() { _ = f.Close() }()
 	// 终端态（成功/失败/超时/会话关闭）统一回收通道：此前连接与发送泵
 	// 协程随会话存活，64 通道上限触顶后 SendFile 永久失败。
@@ -270,10 +287,6 @@ func (s *Session) sendFileLoop(sf *fileSend, conn *rudp.Conn, f *os.File, sum st
 	// 等待接收方校验结果（按大小伸缩：5 分钟基础 + 每 GB 2 分钟，
 	// 覆盖大文件接收端的写盘与整包哈希耗时）
 	wait := 5*time.Minute + time.Duration(sf.size/(512<<20))*(2*time.Minute)
-	rres := make(chan FileResult, 1)
-	s.fmu.Lock()
-	s.pendingResult[sf.id] = rres
-	s.fmu.Unlock()
 	select {
 	case res := <-rres:
 		finish(res.OK, res.Err)

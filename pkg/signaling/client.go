@@ -40,7 +40,6 @@ type Client struct {
 
 	serverIP2 net.IP
 
-	onPunchReq          func(ctrlID uint32, ctrlPublic *net.UDPAddr, ctrlNAT uint8, cands []wire.Cand, isSwarm bool)
 	onPunchReqWithNonce func(ctrlID uint32, ctrlPublic *net.UDPAddr, ctrlNAT uint8, chalNonce []byte, cands []wire.Cand, isSwarm bool)
 	candFn              func() []wire.Cand
 
@@ -114,13 +113,6 @@ func decodeConnectResponse(p []byte) (uint8, []wire.Cand, error) {
 	return devNAT, cands, nil
 }
 
-// OnPunchReq 注册"服务器通知有授权连接进来"的回调（应答方向）。
-func (c *Client) OnPunchReq(fn func(ctrlID uint32, ctrlPublic *net.UDPAddr, ctrlNAT uint8, cands []wire.Cand, isSwarm bool)) {
-	c.mu.Lock()
-	c.onPunchReq = fn
-	c.mu.Unlock()
-}
-
 func (c *Client) route(sf *wire.SignFrame, addr net.Addr) {
 	c.mu.Lock()
 	p, ok := c.pending[sf.ReqID]
@@ -143,24 +135,25 @@ func (c *Client) route(sf *wire.SignFrame, addr net.Addr) {
 	switch sf.Type {
 	case wire.SigPunchReq:
 		c.mu.Lock()
-		punchReq, punchReqNonce := c.onPunchReq, c.onPunchReqWithNonce
+		punchReqNonce := c.onPunchReqWithNonce
 		c.mu.Unlock()
-		if punchReq != nil || punchReqNonce != nil {
+		if punchReqNonce != nil {
 			ctrlID, ctrlPublic, ctrlNAT, chalNonce, isSwarm, cands, err := decodePunchReq(sf.Payload)
 			if err == nil {
 				go c.notify(wire.SigPunchAck, chalNonce)
-				if punchReqNonce != nil {
-					punchReqNonce(ctrlID, ctrlPublic, ctrlNAT, chalNonce, cands, isSwarm)
-				} else {
-					punchReq(ctrlID, ctrlPublic, ctrlNAT, cands, isSwarm)
-				}
+				punchReqNonce(ctrlID, ctrlPublic, ctrlNAT, chalNonce, cands, isSwarm)
 			}
 			// malformed unsolicited PUNCH_REQ is ignored; diagnostics are intentionally omitted
 		}
 	}
 }
 
-// OnPunchReqWithNonce 注册带连接挑战 nonce 的入站连接回调。
+// OnPunchReqWithNonce 注册带连接挑战 nonce 的入站连接回调（应答方向）。
+//
+// **这是唯一入站回调入口**。早先还有一个不带 nonce 的 `OnPunchReq`，
+// 已被本方法取代并删除：不带 nonce 就无法把 PUNCH_ACK 与具体挑战关联，
+// 属于设计缺陷而非"简化版"。保留两个会让调用方不知道选哪个，
+// 而选错的那个会在并发连接下静默丢 ACK。
 func (c *Client) OnPunchReqWithNonce(fn func(ctrlID uint32, ctrlPublic *net.UDPAddr, ctrlNAT uint8, chalNonce []byte, cands []wire.Cand, isSwarm bool)) {
 	c.mu.Lock()
 	c.onPunchReqWithNonce = fn

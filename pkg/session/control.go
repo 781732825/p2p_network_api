@@ -241,27 +241,31 @@ func (s *Session) dispatchCtrl(f *FrameCtrl) {
 		if exists {
 			delete(s.pendingResult, ch)
 		}
+		// 断点协商阶段的通道也要通知：发送方**可能同时在等这两个**。
+		//
+		// 为什么不能"命中 pendingResult 就 return"：pendingResult 现在在发
+		// header 之前就注册了（否则空文件的成功结果会被丢弃，见 file.go 的
+		// 注释）。于是拒绝结果到达时 exists 为真，但发送方此刻还在
+		// 断点协商循环里等 resumeCh——只 feed pendingResult 会让它一直重发
+		// header 直到 3 次上限，实测 TestE2EFileReject 100% 超时。
+		rch, rExists := s.resumeCh[ch]
 		s.fmu.Unlock()
+
 		if exists {
 			select {
 			case wait <- FileResult{FileID: ch, OK: ok, Err: msg}:
 			default:
 			}
-			return
 		}
-		// 发送方仍在断点协商阶段（pendingResult 尚未注册）：接收方拒绝/
-		// 失败的结果改经 resumeCh 唤醒，否则发送方按无应答重发 header
-		// 空等 3×30s，文件句柄与协程一直挂着。
-		if !ok {
-			s.fmu.Lock()
-			rch, rExists := s.resumeCh[ch]
-			s.fmu.Unlock()
-			if rExists {
-				select {
-				case rch <- resumeResp{rejectMsg: msg}:
-				default:
-				}
+		// 拒绝/失败必须唤醒协商循环；成功不需要（发送方此时已在等 pendingResult）
+		if !ok && rExists {
+			select {
+			case rch <- resumeResp{rejectMsg: msg}:
+			default:
 			}
+		}
+		if exists || (rExists && !ok) {
+			return
 		}
 	case CtrlResumeAt:
 		if len(f.Payload) >= 10 {

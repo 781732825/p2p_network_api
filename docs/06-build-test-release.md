@@ -192,8 +192,11 @@ go test -run='$^' -fuzz=FuzzXxx -fuzztime=30s ./pkg/wire/
 # 死代码与可疑表达式（CI 已接入，固定 2026.2.2）
 staticcheck ./...
 
-# 前端纯逻辑测试（31 个用例；CI 在 build 之前跑）
+# 前端测试（46 个用例；纯逻辑 + 视图行为；CI 在 build 之前跑）
 cd web && npm test
+
+# 跨包覆盖率（回答"这个包真的被测到没有"）
+python3 scripts/cross-coverage.py
 
 # 一致性校验器
 python scripts/check-docs.py       # 导出/路由/命令/配置/版本/链接
@@ -318,6 +321,29 @@ E2E 测试使用**确定性端口段**（而非随机临时端口），避免与
 TCP 回退监听 `EADDRINUSE`。新增 E2E 测试请沿用同一约定，见 `pkg/api/e2e_test.go` 顶部。
 
 ---
+
+### 3.2 覆盖率有两套数字，用途不同
+
+`scripts/check-coverage.py` 用**包内**覆盖率做门槛（`go test ./pkg/X/ -cover`），
+它只统计"由 X 自己的测试触发的代码"。但本项目的分层是**上层测下层**：
+
+| 包 | 包内 | 跨包合并 | 差距来源 |
+|---|---|---|---|
+| `pkg/server` | 61.5% | **76.5%** | `apiDevices`/`apiEvents` 等 HTTP handler 全由 `pkg/api` e2e 跑 |
+| `pkg/groupstore` | 58.2% | **81.8%** | `List`/`SetDisabled`/`StatsOf` 包内 0%，但管理台 e2e 全走它们 |
+| `pkg/signaling` | 57.6% | **77.2%** | `ConnectChallenge`/`ConnectReq` 由 e2e 触发 |
+| `pkg/session` | 74.0% | **83.7%** | 文件传输在 e2e 里 |
+| `pkg/swarm` | 72.3% | **78.7%** | 同上 |
+
+**只看包内数字会做两个错误判断**：以为 groupstore 覆盖很差（其实 81.8%），
+以及以为补包内测试是唯一出路（有时 e2e 已经在覆盖，缺的只是统计方式）。
+
+`scripts/cross-coverage.py` 把多个入口的 profile 合并后给出真实数字。
+两套数字都要看：包内门槛防止"新增代码没人测"，跨包数字回答"这个包整体够不够"。
+
+**它也有盲点**：合并的是不同测试的**并集**，不是同一进程。所以它回答的
+是"这块代码是否被任何测试跑到"，而不是"一起跑时是否有问题"——后者靠
+`-race` 全量跑与 `smoke.sh` 的真实产物验证。
 
 ## 4. CI 作业（`.github/workflows/test.yml`）
 

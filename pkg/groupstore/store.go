@@ -150,13 +150,19 @@ func (s *Store) migrate() error {
 	return s.migrateColumns()
 }
 
-// migrateColumns 补齐历史库缺失的列。
+// migrateColumns 补齐历史库缺失的列，并把 schema_version 更新到当前形态。
 //
-// 用"尝试 ALTER 并忽略 duplicate column 错误"而不是读 schema_version：
-// SQLite 的 ALTER TABLE ADD COLUMN 本身幂等可判，多一个版本表反而多一处
-// 需要维护的一致性来源。版本表仅记录当前形态，供未来破坏性迁移使用。
+// 为什么用"尝试 ALTER 并忽略 duplicate column"而不是按版本号分支：
+// SQLite 的 ALTER TABLE ADD COLUMN 本身幂等可判，多一个版本分支反而多一处
+// 需要维护的一致性来源。**但版本号仍然要写对**——它唯一的用途是让运维
+// 或未来的破坏性迁移知道这个库是哪一代形态。
+//
+// 曾经的缺陷：只在表为空时 INSERT 一次，之后再无 UPDATE。于是一个 v1 时期
+// 建的库永远显示 version=1，即使它已被 ALTER 补全到 v2。当真的要写破坏性
+// 迁移时，依据这张表就会做出错误判断。
 func (s *Store) migrateColumns() error {
 	alter := []string{
+		// v2：安全密码哈希（后加的列，老库需要 ALTER）
 		`ALTER TABLE groups ADD COLUMN security_hash TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, q := range alter {
@@ -164,15 +170,49 @@ func (s *Store) migrateColumns() error {
 			return fmt.Errorf("groupstore: 迁移失败: %w", err)
 		}
 	}
+	return s.recordSchemaVersion()
+}
+
+// recordSchemaVersion 把库的实际形态写入 schema_version。
+//
+// 不变量：migrateColumns 里每加一条 ALTER，schemaVersion 就必须 +1。
+// 两条路径都覆盖：空表插入、老版本更新。
+func (s *Store) recordSchemaVersion() error {
 	var n int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM schema_version`).Scan(&n)
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM schema_version`).Scan(&n); err != nil {
+		return fmt.Errorf("groupstore: 读版本表: %w", err)
+	}
 	if n == 0 {
-		_, _ = s.db.Exec(`INSERT INTO schema_version(version) VALUES(?)`, schemaVersion)
+		_, err := s.db.Exec(`INSERT INTO schema_version(version) VALUES(?)`, schemaVersion)
+		if err != nil {
+			return fmt.Errorf("groupstore: 初始化版本表: %w", err)
+		}
+		return nil
+	}
+	// 只在需要时 UPDATE：避免每次启动都写一次（WAL 下会产生无谓的写事务）
+	var cur int
+	if err := s.db.QueryRow(`SELECT version FROM schema_version LIMIT 1`).Scan(&cur); err != nil {
+		return fmt.Errorf("groupstore: 读版本号: %w", err)
+	}
+	if cur == schemaVersion {
+		return nil
+	}
+	if cur > schemaVersion {
+		// 库比本程序新（用旧二进制回滚部署时会发生）。
+		// 不阻断：多出来的列不影响读写，但必须让运维看见。
+		return fmt.Errorf("groupstore: 库形态版本 %d 高于程序支持的 %d（是否回滚了旧版本？）", cur, schemaVersion)
+	}
+	if _, err := s.db.Exec(`UPDATE schema_version SET version = ?`, schemaVersion); err != nil {
+		return fmt.Errorf("groupstore: 更新版本号: %w", err)
 	}
 	return nil
 }
 
 // schemaVersion 当前数据库形态版本。
+//
+// **不变量：migrateColumns 里每加一条 ALTER，这里必须 +1。**
+// 这个数字只是形态标签（供运维判断与未来破坏性迁移分支），
+// 迁移本身靠 ALTER 的幂等性，不靠它分支。
 const schemaVersion = 2
 
 // DB 返回底层连接（供系统管理员会话复用同一数据库文件）。

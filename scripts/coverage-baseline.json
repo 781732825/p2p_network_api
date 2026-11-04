@@ -1,6 +1,6 @@
 {
   "pkg/endpoint": 85,
-  "pkg/groupstore": 55,
+  "pkg/groupstore": 56,
   "pkg/rudp": 89,
   "pkg/secure": 94,
   "pkg/session": 73,
