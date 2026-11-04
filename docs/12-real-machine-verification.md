@@ -216,6 +216,69 @@ mkdir -p pkg/server/web/dist && echo '<html></html>' > pkg/server/web/dist/index
 
 ---
 
+### 4.1 示例逐语言接入实测（2026-11，Debian 13 x86_64）
+
+这一轮把**每个语言的示例都真编译 + 真链接 + 真连到对端**，不是只看语法。
+框架 v1.2.1 / 协议 1。
+
+```bash
+# 产物
+go build -buildmode=c-shared -ldflags "-s -w -X p2p/pkg/buildinfo.Version=v1.2.1"     -o dist/libp2p.so ./cgo
+go build -o /tmp/p2pserver ./cmd/p2pserver
+go build -o /tmp/p2pnode   ./cmd/p2pnode
+
+# 起服务器 + 一个对端
+mkdir -p /tmp/srv && cd /tmp/srv && nohup /tmp/p2pserver & 
+mkdir -p /tmp/pA && cd /tmp/pA && printf 'wait
+' | nohup /tmp/p2pnode -server 127.0.0.1:19900 -name peerA &
+# 从 /tmp/pA.log 取 ID/KEY
+
+# 逐语言
+gcc -Wall -Wextra examples/c/demo.c -o /tmp/c_demo -I cgo -Ldist -lp2p
+g++ -std=c++17 examples/cpp/demo.cpp -o /tmp/cpp_demo -I cgo -Ldist -lp2p
+gcc examples/linux/demo_linux.c -o /tmp/lx_demo -I cgo -Ldist -lp2p
+javac -cp /usr/share/java/jna.jar -d /tmp/jout examples/java/Demo.java
+LIBP2P_SO=$PWD/dist/libp2p.so python3 examples/python/dll_demo.py 127.0.0.1:19900 <ID> <KEY>
+go build -o /tmp/go_demo ./examples/go/demo.go
+
+# 运行（都要给库路径）
+export LD_LIBRARY_PATH=$PWD/dist
+```
+
+| 语言 | 编译 | 链接/加载 | 真实连到对端 |
+|---|---|---|---|
+| C | ✓ | ✓ `-lp2p` | 连接/确认消息/群发/断开重连/轮换 KEY/统计 |
+| C++ | ✓ | ✓ `-lp2p` | 同上（RAII 封装） |
+| Java | ✓ javac 21 + JNA 5.15 | ✓ | 连接/群发/统计 |
+| Python | ✓ | ✓ ctypes | 连接/群发/统计 |
+| Go | ✓ | 原生 | 连接 |
+| Linux | ✓ | ✓ `-lp2p` | 注册/上线/轮询 |
+
+**两个坑值得记住**：
+
+1. **`LD_LIBRARY_PATH` 必须有**。`libp2p.so` 没有 RPATH，运行时按
+   `LD_LIBRARY_PATH` → `ldconfig` 缓存找。不设时 `dlopen` 报
+   "cannot open shared object file"，但 `ldd` 看起来一切正常。
+2. **`stdbuf -o0` 才看得到输出**。C 示例在管道/重定向下 stdout 是全缓冲，
+   进程被 `timeout` 杀掉时缓冲区丢失 —— 现象是"跑完什么都没打印"，
+   极易误判成崩溃。用 `stdbuf -o0 ./demo` 或先 `setvbuf(stdout, NULL, _IONBF, 0)`。
+
+### 4.2 真机暴露的三个缺陷（Windows 上测不出）
+
+| 缺陷 | 症状 | 根因 |
+|---|---|---|
+| `check-examples.py` 的 `find_lib()` 只认带平台后缀的库名 | Linux 上"有库却跳过链接检查" | 只列了 `libp2p-linux-amd64.so`，而 `docs/06` 让用户直接建 `libp2p.so` |
+| `TestMemoryDegradation` 用 `Z:\...` 触发降级 | Linux 上该路径合法，降级分支走不到 → 覆盖率 54.0% < 基线 56 | 硬编码 Windows 盘符 |
+| `pkg/groupstore` 基线卡在 Windows 实测值 | Linux CI 判覆盖率不足 | 见下 |
+
+`TestMemoryDegradation` 的修法：用**已存在的普通文件**当父目录
+（`filepath.Join(t.TempDir(), "not-a-dir")`），任何系统都无法在其下建库。
+改成这样后 Linux 57.1%、Windows 56.5%，都比原来更稳。
+
+**基线要取所有目标平台的实测下界**，不能取单平台值。这与"时序抖动"
+是两类不同的不稳定来源：前者是平台差异（errno、打开顺序），
+后者是并发竞态。两者都要求基线留余量。
+
 ## 5. 已知的环境限制
 
 | 限制 | 影响 | 应对 |

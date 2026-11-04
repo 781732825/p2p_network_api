@@ -174,8 +174,20 @@ func TestDeleteRemovesGroup(t *testing.T) {
 
 // TestMemoryDegradation 数据库路径不可写时降级为内存模式，不阻断启动。
 func TestMemoryDegradation(t *testing.T) {
-	// Windows 下用非法路径触发打开失败
-	s, err := Open("Z:\\nonexistent\\dir\\groups.db")
+	// 用**跨平台都非法**的路径触发打开失败。
+	//
+	// 此前写的是硬编码 "Z:\nonexistent\dir\groups.db"——Windows 的不存在盘符。
+	// 在 Linux 上它只是一个普通的相对文件名（含反斜杠与冒号），完全合法，
+	// 于是降级分支根本走不到：Windows 上 Open 覆盖率 69.2%、Linux 仅 38.5%，
+	// 整包 56.5% → 54.0%，CI 在 Linux 上会判覆盖率不足。
+	//
+	// 跨平台可靠的"打不开"：用一个**已存在的普通文件**当父目录——
+	// 任何系统都无法在文件下面建目录/库。
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("准备阻塞文件失败: %v", err)
+	}
+	s, err := Open(filepath.Join(blocker, "groups.db"))
 	if err != nil {
 		t.Logf("降级并返回错误（允许）: %v", err)
 	}

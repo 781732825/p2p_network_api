@@ -213,7 +213,12 @@ def find_lib() -> Path | None:
     dist = ROOT / "dist"
     if not dist.is_dir():
         return None
-    for pat in ("p2p-windows-amd64.dll", "libp2p-linux-amd64.so", "libp2p-*.so"):
+    # 顺序：先找 build-all.sh 的产物（带平台后缀），再找手工构建的短名。
+    # 短名一定要列：docs/06 §2.2 让用户直接 `go build -o libp2p.so`，
+    # 那种产物没有平台后缀，漏了会导致"明明有库却跳过链接检查"。
+    for pat in ("p2p-windows-amd64.dll", "p2p.dll",
+                "libp2p-linux-amd64.so", "libp2p.so",
+                "libp2p-*.so", "libp2p.dylib", "libp2p-*.dylib"):
         hits = sorted(dist.glob(pat))
         if hits:
             return hits[0]
