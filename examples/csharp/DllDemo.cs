@@ -2,7 +2,9 @@
 // 覆盖：节点启动（含 DeviceKey 固定身份）、群发、连接、双向消息、确认消息、
 //       文件收发进度（P2P/HTTP 分块）、统计/诊断 JSON、事件轮询线程。
 //
-// 编译: csc DllDemo.cs   （或放入任意 C# 工程；.NET Framework 4.x / .NET 6+ 均可）
+// 编译: csc DllDemo.cs   （或放入任意 C# 工程）
+//       语言版本要求 C# 5 及以上（.NET Framework 4.0 自带的 csc.exe 即可编译）；
+//       刻意不用插值字符串 / 表达式体 / PtrToStringUTF8，以兼容 4.0 的 BCL。
 // 运行: DllDemo.exe <服务器地址> <对端ID> <对端KEY>
 //       注意 p2p-windows-amd64.dll（64 位）或 p2p-windows-386.dll（32 位）
 //       均需改名为 p2p.dll、与本程序位数一致并放在同目录。
@@ -87,7 +89,9 @@ class DllDemo
         int actualNum4 = Marshal.OffsetOf(typeof(P2PEvent), "num4").ToInt32();
         int actualSize = Marshal.SizeOf(typeof(P2PEvent));
         if (actualNum3 != expectedNum3 || actualNum4 != expectedNum4 || actualSize != expectedSize)
-            throw new TypeLoadException($"p2p_event ABI mismatch: num3@{actualNum3} num4@{actualNum4} size={actualSize}");
+            throw new TypeLoadException(string.Format(
+                    "p2p_event ABI mismatch: num3@{0} num4@{1} size={2}",
+                    actualNum3, actualNum4, actualSize));
     }
 
     const int EV_MESSAGE = 1, EV_SESSION_STATE = 2, EV_FILE_PROGRESS = 3, EV_FILE_DONE = 4;
@@ -99,7 +103,10 @@ class DllDemo
         return n < 0 ? "(error)" : Encoding.UTF8.GetString(buf, 0, n);
     }
 
-    static byte[] Utf8(string s) => s == null ? null : Encoding.UTF8.GetBytes(s);
+    static byte[] Utf8(string s)
+    {
+        return s == null ? null : Encoding.UTF8.GetBytes(s);
+    }
 
     static string PtrToUtf8(IntPtr p, int len)
     {
@@ -110,8 +117,29 @@ class DllDemo
     }
 
     /// ev.text 是 C 字符串（NUL 结尾，按实际长度分配）。按 256 固定拷贝会读过
-    /// 分配末尾（堆越界读）；PtrToStringUTF8 以 NUL 为界精确读取。
-    static string TextOf(IntPtr p) => p == IntPtr.Zero ? "" : Marshal.PtrToStringUTF8(p);
+    /// 分配末尾（堆越界读）；这里以 NUL 为界精确读取。
+    ///
+    /// 不用 Marshal.PtrToStringUTF8：它要求 .NET Framework 4.7.1+ / .NET Core，
+    /// 而示例的目标是"Framework 4.x 也能编"（4.0 自带的 csc 就没有这个 API）。
+    static string TextOf(IntPtr p)
+    {
+        if (p == IntPtr.Zero) return "";
+        return Utf8ToString(p);
+    }
+
+    /// 从非托管内存读 NUL 结尾的 UTF-8 字符串。
+    /// 先按字节找 NUL（不信任长度），再整体解码——避免越界读与截断多字节序列。
+    static string Utf8ToString(IntPtr p)
+    {
+        // 逐字节 ReadByte 找 NUL（不要求 /unsafe，代价是多次 P/Invoke 读一字节；
+        // 事件文本只有几十字节，可接受）。
+        int n = 0;
+        while (Marshal.ReadByte(p, n) != 0) n++;
+        if (n == 0) return "";
+        var buf = new byte[n];
+        Marshal.Copy(p, buf, 0, n);
+        return Encoding.UTF8.GetString(buf);
+    }
 
     /// 读取统计/诊断 JSON；DLL 返回负值 = 所需缓冲大小，自动扩容重取。
     static string ReadJson(long node, bool stats)
@@ -135,7 +163,7 @@ class DllDemo
             return;
         }
         string server = args[0];
-        Console.WriteLine("P2P 框架版本: " + p2p_version() + " " + Marshal.PtrToStringUTF8(p2p_version_string()));
+        Console.WriteLine("P2P 框架版本: " + p2p_version() + " " + TextOf(p2p_version_string()));
 
         // 固定身份：同 deviceKey 永远得到同一 ID/KEY；改用 p2p_node_start 则每次启动新身份
         string deviceKey = Environment.GetEnvironmentVariable("P2P_DEVICE_KEY") ?? "csharp-demo-stable-key";
@@ -163,7 +191,7 @@ class DllDemo
             long bps = long.Parse(limitEnv) * 1024;
             p2p_set_upload_limit(node, bps);
             p2p_set_download_limit(node, bps);
-            Console.WriteLine($"已限速: {limitEnv} KB/s（上下行各一）");
+            Console.WriteLine(string.Format("已限速: {0} KB/s（上下行各一）", limitEnv));
         }
 
         // 群组准入前置校验（可选）：设了环境变量才跑
@@ -180,7 +208,8 @@ class DllDemo
             {
                 int n = Array.IndexOf(gerr, (byte)0);
                 if (n < 0) n = gerr.Length;
-                Console.WriteLine($"群组准入: 被拒（{rc}）- {System.Text.Encoding.UTF8.GetString(gerr, 0, n)}");
+                Console.WriteLine(string.Format("群组准入: 被拒（{0}）- {1}",
+                    rc, System.Text.Encoding.UTF8.GetString(gerr, 0, n)));
             }
         }
 
@@ -191,7 +220,7 @@ class DllDemo
         {
             long task = p2p_download_file(node, Utf8(dlURL), Utf8(dlGroup), Utf8("downloads/demo.bin"));
             if (task >= 0)
-                Console.WriteLine($"下载任务已提交（句柄 {task}），进度见事件循环");
+                Console.WriteLine(string.Format("下载任务已提交（句柄 {0}），进度见事件循环", task));
             else
                 Console.WriteLine("提交下载失败: " + LastError());
             // 取消在途任务：p2p_download_cancel(task);

@@ -48,11 +48,16 @@ EY = ROOT / "易语言示例"
 
 # 示例里合法出现、但不是导出函数的符号（结构体 / 类型前缀 / 宏）
 NON_FUNC_SYMBOLS = {
-    "p2p_event",   # 结构体
-    "p2p_cb_",     # 回调 typedef 前缀（p2p_cb_message 等），注释里常写成 p2p_cb_*
+    "p2p_event",        # 结构体
+    "p2p_cb_message",   # 回调 typedef（不是导出函数，是函数指针类型）
+    "p2p_cb_state",
+    "p2p_cb_progress",
+    "p2p_cb_done",
 }
 
-SOURCE_SUFFIXES = {".c", ".cpp", ".cs", ".java", ".py", ".go"}
+# .txt 也在内：易语言示例的源码是文本形式（.DLL命令 声明集合），
+# 不是 .e 工程文件。此前漏掉它导致 3 个导出长期无示例。
+SOURCE_SUFFIXES = {".c", ".cpp", ".cs", ".java", ".py", ".go", ".txt"}
 
 # 每个「主示例」至少覆盖多少比例导出。
 #
@@ -75,6 +80,10 @@ MIN_COVERAGE = {
     "examples/linux/demo_linux.c": 0.2,   # 最小加载示例（当前 7/33 = 21%）
     "examples/python/callbacks_demo.py": 0.0,  # 只演示回调模式
     "examples/go/demo.go": 0.0,               # Go 原生 API，不涉及 C ABI
+    # 易语言示例是文本形式的 .DLL命令 声明集合，给人抄的完整清单。
+    # 此前被排除在覆盖率要求外（路径含空格/中文），结果 p2p_broadcast_message、
+    # p2p_ensure_group、p2p_set_callbacks 三个导出长期缺失而无人发现。
+    "易语言示例/易语言P2P示例源码.txt": 1.0,
 }
 
 
@@ -199,6 +208,104 @@ def check_c(files: list[Path]) -> list[str]:
     return problems
 
 
+def find_lib() -> Path | None:
+    """找一个可用的 c-shared 产物做链接检查。"""
+    dist = ROOT / "dist"
+    if not dist.is_dir():
+        return None
+    for pat in ("p2p-windows-amd64.dll", "libp2p-linux-amd64.so", "libp2p-*.so"):
+        hits = sorted(dist.glob(pat))
+        if hits:
+            return hits[0]
+    return None
+
+
+def check_link(files: list[Path]) -> list[str]:
+    """真实编译 + 链接：比 -fsyntax-only 多抓链接期错误。
+
+    为什么需要：语法检查看不到"符号名写错 / 调用约定不符 / 库缺失"。
+    gcc -fsyntax-only 在有原型时也会放过隐式声明，只有真链接一次才暴露。
+
+    没有 dist 产物就跳过，并说明原因（不静默跳过）。
+    """
+    lib = find_lib()
+    if lib is None:
+        print("  （跳过链接检查：dist/ 下没有 c-shared 产物）", file=sys.stderr)
+        return []
+
+    cc = shutil.which("gcc") or shutil.which("cc")
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    problems = []
+    tmp = Path(tempfile.mkdtemp(prefix="example-link-"))
+    try:
+        for f in files:
+            suf = f.suffix.lower()
+            if suf not in (".c", ".cpp"):
+                continue
+            cc_bin = cxx if suf == ".cpp" else cc
+            if not cc_bin:
+                continue
+            out = tmp / (f.stem + (".exe" if sys.platform == "win32" else ""))
+            cmd = [cc_bin, str(f), "-o", str(out),
+                   "-I", str(HEADER.parent), "-L", str(lib.parent), "-lp2p"]
+            if suf == ".cpp":
+                cmd.insert(1, "-std=c++17")
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                errs = [ln for ln in (r.stderr or "").splitlines()
+                        if "error" in ln.lower()]
+                problems.append(
+                    f"{rel_key(f)}: 链接失败: "
+                    + (errs[0].strip() if errs else "unknown"))
+        if not problems:
+            print(f"  （链接检查通过，库：{lib.name}）", file=sys.stderr)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return problems
+
+
+def check_csharp_syntax(files: list[Path]) -> list[str]:
+    """用系统自带 csc（.NET Framework 4.x，语言上限 C# 5）编译。
+
+    为什么用最老的那个 csc：示例头注释承诺"Framework 4.x 也能编"。
+    用新编译器检查等于没检查——4.0 的 csc 不支持插值字符串、表达式体成员、
+    Marshal.PtrToStringUTF8。实测过一次：示例写着"4.x 均可"但实际用了
+    C# 6 语法与 .NET 4.7.1 的 API，完全编不过。
+    """
+    cs = [f for f in files if f.suffix.lower() == ".cs"]
+    if not cs:
+        return []
+    cands = [
+        Path("C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe"),
+        Path("C:/Windows/Microsoft.NET/Framework/v4.0.30319/csc.exe"),
+    ]
+    csc = next((c for c in cands if c.exists()), None)
+    if csc is None:
+        if shutil.which("dotnet") or shutil.which("mcs"):
+            print("  （C# 检查跳过：只有 dotnet/mono，不覆盖 Framework 4.x 语言版本）",
+                  file=sys.stderr)
+        else:
+            print("  （C# 检查跳过：找不到 csc.exe）", file=sys.stderr)
+        return []
+    problems = []
+    tmp = Path(tempfile.mkdtemp(prefix="example-cs-"))
+    try:
+        for f in cs:
+            r = subprocess.run(
+                [str(csc), "-nologo", "-target:exe",
+                 "-out:" + str(tmp / "out.exe"), str(f)],
+                capture_output=True, text=True)
+            if r.returncode != 0:
+                errs = [ln for ln in ((r.stdout or "") + (r.stderr or "")).splitlines()
+                        if "error" in ln.lower()]
+                problems.append(
+                    f"{rel_key(f)}: C# 5 编译失败（示例承诺 Framework 4.x 可用）: "
+                    + (errs[0].strip() if errs else "unknown"))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return problems
+
+
 def main() -> int:
     exports = load_exports()
     files = iter_example_files()
@@ -209,6 +316,8 @@ def main() -> int:
     problems += check_py_syntax(files)
     problems += check_go(files)
     problems += check_c(files)
+    problems += check_csharp_syntax(files)
+    problems += check_link(files)
 
     # 反向（全局）：哪些导出没有任何示例
     never_exampled = [e for e in exports if e not in used]

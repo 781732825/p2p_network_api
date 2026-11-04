@@ -45,7 +45,8 @@ tmptest/
 *.generated.h
 p2p-server.log
 
-# 本地构建产物目录（scripts/build-dll.sh / build-all.sh 输出）
+# 本地构建产物目录（scripts/build-dll.sh / build-all.sh 输出）。
+# 含 DLL / .so / .def / libp2p.a（导入库）与两个可执行文件。
 # 注意：pkg/server/web/dist/ 必须提交，不要在这里拦它，
 # 因此用前导斜杠限定为仓库根目录。
 /dist/
@@ -79,7 +80,11 @@ hostB.c
 易语言示例/*.dll
 易语言示例/*.exe
 易语言示例/downloads/
-易语言示例/*.txt
+# 【曾经的一个错误】这里原本有 `易语言示例/*.txt`——它把**源码**排除了。
+# 易语言示例的文本形式源码就是 .txt（.DLL命令 声明集合），是给人抄的完整
+# 导出清单；被忽略后它既不入库、也不被 check-examples.py 扫描，导致
+# p2p_broadcast_message / p2p_ensure_group / p2p_set_callbacks 三个导出
+# 长期缺失而无人发现（30/33）。只忽略 IDE 备份，不忽略源码。
 __pycache__/
 *.pyc
 

@@ -139,6 +139,42 @@ if [ -n "$WIN64_CC" ]; then
         -o "$OUT/p2p-windows-amd64.dll" ./cgo
     mv "$OUT/p2p-windows-amd64.h" "$OUT/p2p-windows-amd64.generated.h"
     cp cgo/p2p.h "$OUT/p2p-windows-amd64.h"
+
+    # 生成 .def + 导入库：给"用 -lp2p 链接"的宿主（C/C++ 示例、Makefile）。
+    #
+    # 为什么必须有：MinGW 链接 DLL 需要导入库 .a，没有它 `gcc demo.c -L. -lp2p`
+    # 会报 `undefined reference to p2p_last_error`——而示例头注释正是这么写的。
+    # 只有走运行时 LoadLibrary/dlopen 的宿主（Python ctypes / Java JNA /
+    # C# P/Invoke / 易语言）不需要导入库，所以这个缺口长期没被发现。
+    #
+    # .def 从 DLL 导出表反推（objdump），再经 dlltool 生成 .a。
+    # 用 objdump 而不是手工维护导出清单：清单会随导出增删而腐烂。
+    if command -v dlltool >/dev/null 2>&1 && command -v objdump >/dev/null 2>&1; then
+        if objdump -p "$OUT/p2p-windows-amd64.dll" 2>/dev/null \
+            | grep -oE '\] p2p_[A-Za-z0-9_]+$' \
+            | sed 's/^] //' | grep -v '_impl$' > "$OUT/.exports.tmp" 2>/dev/null \
+            && [ -s "$OUT/.exports.tmp" ]; then
+            {
+                echo "LIBRARY p2p.dll"
+                echo "EXPORTS"
+                cat "$OUT/.exports.tmp"
+            } > "$OUT/p2p-windows-amd64.def"
+            # 文件名必须是 libp2p.a：GNU ld 的 `-l<name>` 只找 lib<name>.a，
+            # 生成 libp2p-windows-amd64.a 时 `gcc demo.c -L. -lp2p` 依然找不到
+            # （实测过一次：导入库生成了，链接还是 undefined reference）。
+            dlltool -d "$OUT/p2p-windows-amd64.def" \
+                    -l "$OUT/libp2p.a" --dllname p2p.dll 2>/dev/null \
+                && echo "    导入库：libp2p.a（$(wc -l < "$OUT/.exports.tmp") 个导出）" \
+                || echo "    警告：dlltool 生成导入库失败，用 -lp2p 链接的宿主将无法构建"
+            # 运行时也按短名找：宿主写的是 "p2p.dll"，带平台后缀的名字加载不到。
+            cp -f "$OUT/p2p-windows-amd64.dll" "$OUT/p2p.dll" 2>/dev/null || true
+            rm -f "$OUT/.exports.tmp"
+        else
+            echo "    警告：无法从 DLL 导出表生成 .def"
+        fi
+    else
+        echo "    跳过导入库：未找到 dlltool/objdump（-lp2p 链接将不可用）"
+    fi
 else
     echo "跳过 DLL：未找到 64 位 gcc（MinGW-w64）"
 fi

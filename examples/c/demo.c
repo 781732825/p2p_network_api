@@ -31,13 +31,34 @@ _Static_assert(sizeof(p2p_event) == 88, "p2p_event size");
 
 static int64_t g_node = 0;
 
-/* 读 DLL 返回的 JSON：缓冲不足时返回负值=所需大小，自动扩容重取 */
+/* 读 DLL 返回的 JSON，按"负值 = 所需缓冲大小"的约定扩容重取。
+ *
+ * 这个约定对所有"写入调用方缓冲"的导出都成立（get_stats / diagnose /
+ * node_key / group_members / rotate_key …）：返回负值时取 -n 作为所需容量
+ * 再调一次。**不能**把负值当错误直接放弃——那会在大 JSON 上静默丢数据。
+ *
+ * 返回实际写入长度；<0 表示失败（此时 err 缓冲里是原因）。
+ */
 static int read_json(int64_t node, char *buf, int cap, int use_stats) {
-    int n = use_stats ? p2p_get_stats(node, buf, cap) : p2p_diagnose(node, buf, cap);
-    if (n < 0 && -n > cap && -n <= (1 << 20)) { /* 扩容一次重取（上限 1MB） */
-        return -2; /* 简化演示：固定 64KB 足够，标记溢出即可 */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int n = use_stats ? p2p_get_stats(node, buf, cap) : p2p_diagnose(node, buf, cap);
+        if (n >= 0) return n;
+        int need = -n;
+        /* 只在"需求值合理且当前缓冲确实不够"时重试一次，避免死循环 */
+        if (need <= cap || need > (1 << 20)) return -1;
+        char *bigger = (char *)realloc(NULL, (size_t)need); /* 用堆缓冲，不撑爆栈 */
+        if (!bigger) return -1;
+        int m = use_stats ? p2p_get_stats(node, bigger, need) : p2p_diagnose(node, bigger, need);
+        if (m > 0) {
+            /* 调用方的 buf 装不下，直接打印（演示里不返回值给上层用） */
+            printf("%.*s\n", m, bigger);
+            free(bigger);
+            return 0;
+        }
+        free(bigger);
+        return -1;
     }
-    return n;
+    return -1;
 }
 
 int main(int argc, char **argv) {
@@ -287,12 +308,19 @@ int main(int argc, char **argv) {
 #endif
     }
 
-    /* ── 8. 统计 / 诊断 JSON ── */
+    /* ── 8. 统计 / 诊断 JSON（演示"负值 = 所需大小"的扩容约定） ── */
     char buf[65536];
-    int n = p2p_get_stats(node, buf, sizeof(buf));
-    if (n > 0) printf("── 统计 ──\n%.*s\n", n, buf);
-    n = p2p_diagnose(node, buf, sizeof(buf));
-    if (n > 0) printf("── 诊断 ──\n%.*s\n", n, buf);
+    printf("── 统计 ──\n");
+    int n = read_json(node, buf, (int)sizeof(buf), 1);
+    if (n > 0) printf("%.*s\n", n, buf);
+    else if (n == 0) { /* 已由 read_json 用堆缓冲打印 */ }
+    else printf("(读取统计失败)\n");
+
+    printf("── 诊断 ──\n");
+    n = read_json(node, buf, (int)sizeof(buf), 0);
+    if (n > 0) printf("%.*s\n", n, buf);
+    else if (n == 0) { }
+    else printf("(读取诊断失败)\n");
 
     p2p_close_session(sess);
     p2p_node_stop(node);

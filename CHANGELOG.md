@@ -93,7 +93,35 @@
 - 两处登出 `catch` 保持静默，但补注释说明**这是刻意的**（用户明确要离开，
   服务端吊销失败也必须清本地凭据并跳走；弹提示反而把人卡在已登录界面）。
 
+### 修复（示例与新版本框架的接入一致性）
+
+按"示例必须能接入当前版本框架、并能按文档方式编译"逐语言实测了一遍，
+发现并修掉 4 个真实缺陷：
+
+- **`build-all.sh` 从不生成导入库**。C/C++/Linux 示例的头注释都写着
+  `gcc demo.c -L. -lp2p`，但 `-lp2p` 需要 `libp2p.a`，脚本只产出 DLL 与
+  头文件——真机上必然 `undefined reference`。只有走运行时加载的宿主
+  （Python/Java/C#/易语言）不受影响，所以缺口长期没被发现。
+  现在从 DLL 导出表反推 `.def`，经 `dlltool` 生成 `libp2p.a`，
+  并复制短名 `p2p.dll`（Windows 按文件名加载，带平台后缀的加载不到）。
+  **导入库文件名必须是 `libp2p.a`**：GNU ld 的 `-l<name>` 只查
+  `lib<name>.a`，生成 `libp2p-windows-amd64.a` 时链接依旧失败（实测过）。
+- **C# 示例承诺 ".NET Framework 4.x 均可" 但完全编不过**。它用了 C# 6 的
+  插值字符串、表达式体成员，以及 .NET 4.7.1 才有的
+  `Marshal.PtrToStringUTF8`。Framework 4.0 自带的 `csc`（语言上限 C# 5）
+  一条都过不了。已降到 C# 5：`$"{x}"` → `string.Format`、表达式体 →
+  完整方法体、`PtrToStringUTF8` → 按 NUL 为界手写 UTF-8 解码（不越界读）。
+- **易语言示例缺 3 个导出**：`p2p_broadcast_message`、`p2p_ensure_group`、
+  `p2p_set_callbacks`。此前 `.txt` 示例被排除在覆盖率检查外（路径含空格/
+  中文），所以 30/33 长期无人发现。已补齐到 33/33 并纳入要求。
+- **`examples/c/demo.c` 的 `read_json` 是坏桩且没被调用**（`-Wunused-function`）。
+  注释说"自动扩容重取"，实际是 `return -2` 直接放弃。改成真正的按需扩容，
+  并在结尾用它输出统计/诊断——这个"负值 = 所需缓冲大小"的约定是宿主最
+  容易踩的坑之一，示例应该正确演示。
+
 ### 测试
+
+
 
 - **补 `pkg/server` 信令入口测试**（此前 `onLogin`/`onHeartbeat`/`onNatTest`/
   `onConnectChal`/`onConnectReq`/`onConnectReport`/`allowRate`/`handle` 的

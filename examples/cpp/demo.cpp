@@ -276,7 +276,7 @@ int main(int argc, char** argv) {
     /* 事件两种消费方式二选一：
      *   1) 轮询 p2p_poll_event（本示例采用，演示事件结构）
      *   2) 回调 p2p_set_callbacks(node, msgCB, stateCB, progCB, doneCB)
-     *      —— 由 SDK 内部协程直接调用，typedef 见 cgo/p2p.h 的 p2p_cb_*；
+     *      —— 由 SDK 内部协程直接调用，typedef 见 cgo/p2p.h（p2p_cb_message 等四个）；
      *      回调中禁止长时间阻塞。完整示例见 examples/python/callbacks_demo.py。 */
 
     /* 事件轮询线程 */

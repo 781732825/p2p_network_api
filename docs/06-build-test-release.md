@@ -61,6 +61,38 @@ CC=i686-w64-mingw32-gcc GOOS=windows GOARCH=386 \
   go build -buildmode=c-shared -ldflags "-s -w -Wl,--kill-at" -o p2p-windows-386.dll ./cgo
 ```
 
+#### 2.2.1 导入库（`.a`）与 `.def`：`-lp2p` 链接的必要条件
+
+**这是曾经的一个真实缺口**：`build-all.sh` 早期只产出 DLL 与头文件，
+不生成 `.def` 和导入库。后果是 examples 里所有用 `-lp2p` 链接的示例
+（`c/demo.c`、`cpp/demo.cpp`、`linux/Makefile`）在真机上**根本链接不上**：
+
+```
+undefined reference to `p2p_last_error'
+```
+
+而示例的头注释正写着 `gcc demo.c -o demo.exe -L. -lp2p`。
+只有走运行时加载的宿主（Python ctypes / Java JNA / C# P/Invoke / 易语言）
+不需要导入库，所以这个缺口长期没被发现——**示例能跑 ≠ 示例能按文档方式编译**。
+
+现在 `build-all.sh` 会从 DLL 导出表反推 `.def`，再经 `dlltool` 生成
+`libp2p.a`，并复制一份短名 `p2p.dll`：
+
+| 产物 | 用途 |
+|---|---|
+| `p2p-windows-amd64.dll` | 带平台后缀，便于分发时区分 |
+| `p2p.dll` | **短名**：宿主代码里写的是 `"p2p.dll"`，Windows 按文件名加载 |
+| `p2p-windows-amd64.def` | 导出清单（从 DLL 反推，不手工维护） |
+| `libp2p.a` | **导入库**：`gcc demo.c -L. -lp2p` 才能链接成功 |
+
+**文件名必须是 `libp2p.a`**：GNU ld 的 `-l<name>` 只查 `lib<name>.a` /
+`lib<name>.dll.a`。生成 `libp2p-windows-amd64.a` 时链接依然失败——
+实测过，导入库明明生成了却还是 `undefined reference`。
+
+`scripts/check-examples.py` 现在会做**真实编译 + 链接**（有 `dist/` 产物时），
+不只是 `-fsyntax-only`：后者在函数有原型时会放过拼错的调用，只有真的链接
+一次才暴露导入库缺失、符号名不符、调用约定不匹配。
+
 ### 2.3 一键全平台
 
 ```bash
