@@ -54,7 +54,7 @@ go build -buildmode=c-shared -ldflags "-s -w" -o libp2p.so ./cgo
 go build -buildmode=c-shared -ldflags "-s -w" -o libp2p.dylib ./cgo
 ```
 
-32 位 Windows 交叉编译（`__stdcall` 去装饰）：
+32 位 Windows 交叉编译（仅 Windows 目标；`__stdcall` 去装饰）：
 
 ```bash
 CC=i686-w64-mingw32-gcc GOOS=windows GOARCH=386 \
@@ -189,7 +189,7 @@ gofmt -l .            # 有输出即不合格
 go test -bench=. -benchtime=1x -run='^$' ./pkg/rudp/ ./pkg/swarm/
 go test -run='$^' -fuzz=FuzzXxx -fuzztime=30s ./pkg/wire/
 
-# 死代码与可疑表达式（CI 已接入，固定 2026.2.2）
+# 死代码与可疑表达式（CI 已接入，固定 2026.2.2；可选工具，未安装时跳过）
 staticcheck ./...
 
 # 前端测试（46 个用例；纯逻辑 + 视图行为；CI 在 build 之前跑）

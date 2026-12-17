@@ -229,8 +229,7 @@ go build -o /tmp/p2pnode   ./cmd/p2pnode
 
 # 起服务器 + 一个对端
 mkdir -p /tmp/srv && cd /tmp/srv && nohup /tmp/p2pserver & 
-mkdir -p /tmp/pA && cd /tmp/pA && printf 'wait
-' | nohup /tmp/p2pnode -server 127.0.0.1:19900 -name peerA &
+mkdir -p /tmp/pA && cd /tmp/pA && printf 'wait\n' | nohup /tmp/p2pnode -server 127.0.0.1:19900 -name peerA &
 # 从 /tmp/pA.log 取 ID/KEY
 
 # 逐语言

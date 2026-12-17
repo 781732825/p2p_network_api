@@ -455,11 +455,18 @@ curl -s -H "X-Auth-Token: $TOKEN" http://server:9100/api/metrics    | jq '.[-1]'
 若仍出现，排查是否有同机其他进程监听同号 TCP 端口：
 
 ```bash
+# 仅 Linux（Windows 上不可用）
 ss -tanp | grep ':<port> '
 cat /proc/net/tcp | grep -i $(printf '%04X' <port>)
 ```
 
 `tcpunch.dumpPortHolders` 提供了同类诊断（仅 Linux 有效，排障时可用）。
+
+Windows 上查看端口占用用 PowerShell（`ss`/`/proc` 都不存在）：
+
+```powershell
+Get-NetTCPConnection -LocalPort <port> | Select-Object LocalAddress,LocalPort,State,OwningProcess
+```
 
 ### 7.4 会话反复断开
 

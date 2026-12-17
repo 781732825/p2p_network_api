@@ -39,7 +39,7 @@ bin/p2pnode.exe -server 服务器IP:9000
 #   本机 KEY: v82vxedy
 #   本机 NAT: 端口受限锥形NAT (Port-Restricted Cone)   ← 自动检测
 
-# 4. 在另一个客户端的交互命令行里
+# 4. 在另一个客户端的交互命令行里（以下是 p2pnode 的交互命令，不是 shell 命令）
 connect 841247632 v82vxedy     # 验证 + 打洞 + 加密握手
 send 你好                         # 传输级可靠消息
 ack 需要回执的消息                 # 应用级确认（对方收到才返回）
