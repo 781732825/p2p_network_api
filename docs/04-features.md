@@ -136,7 +136,7 @@
 - **确定性身份**：`DeviceKey` 非空 → `seed = SHA256("p2p-identity|"+text)`，
   Ed25519 由 seed 重建，KEY/Salt 由 `SHA256("p2p-key|"/"p2p-salt|"+text)` 派生。
 - **ID 稳定性**：服务器 `deriveID(pub)` = `SHA256(pub‖n)` 映射进 4~8 位段；同公钥跨服务器重启取回同 ID。
-- **KEY 长度**：`Config.KeyLength`（库默认 8，CLI `-keylen` 默认 6，范围 4~8）。
+- **KEY 长度**：`Config.KeyLength`（库与 CLI 默认均为 8，范围 4~8）。
   6 位熵约 29.7 bit，8 位约 40 bit——降低长度会削弱离线爆破成本。
 
 > 变更检查点：改派生字符串 → **所有已有 DeviceKey 身份失效**（协议不兼容），必须同步

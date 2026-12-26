@@ -633,7 +633,7 @@ func httpDownloadAndRegister(ctx context.Context, task *DownloadTask, expectSHA 
 		_ = tc.RegisterManifest(&manifest)
 		full := make([]byte, (totalChunks+7)/8)
 		for j := 0; j < totalChunks; j++ {
-			SetBitmapBit(full, j)
+			full = SetBitmapBit(full, j)
 		}
 		_ = tc.AnnounceEx(wholeSHA, nodeID, full, 0, uint64(size), 0, totalChunks)
 	}
@@ -848,7 +848,7 @@ func httpDownloadWhole(ctx context.Context, task *DownloadTask, nodeID uint32, l
 		_ = tc.RegisterManifest(&m)
 		full := make([]byte, (len(hashes)+7)/8)
 		for j := 0; j < len(hashes); j++ {
-			SetBitmapBit(full, j)
+			full = SetBitmapBit(full, j)
 		}
 		_ = tc.AnnounceEx(wholeSHA, nodeID, full, 0, uint64(doneBytes), 0, len(hashes))
 	}

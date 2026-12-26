@@ -105,6 +105,7 @@ type cgoNode struct {
 	cbDone    C.p2p_cb_done
 	stopped   bool // node_stop 已发起：emit 停止入队/回调（防宿主侧 use-after-free）
 	stoppedMu sync.Mutex
+	cbWG      sync.WaitGroup // 在途 emit 计数：node_stop 必须等其归零后再删句柄
 	sessions  map[int64]*cgoSession
 }
 
@@ -165,14 +166,16 @@ func (n *cgoNode) emit(ev *evData) {
 	// 事件在任意网络/分发协程触发：Go panic 会直接中止宿主进程（易语言/
 	// Python/C# 等无法感知）。锁内无 panic 路径（C 调用前已 Unlock），就地吞掉。
 	defer func() { _ = recover() }()
-	// node_stop 已发起后停止入队/回调：迟到的 SESSION_STATE 会
-	// 触发宿主侧对象释放后的 use-after-free（closeOnce 防重复）
+	// 同步屏障：node_stop 会先等待所有在途 emit 结束，再释放句柄并删表，
+	// 杜绝回调执行期间宿主侧释放对象造成的 use-after-free。
 	n.stoppedMu.Lock()
 	if n.stopped {
 		n.stoppedMu.Unlock()
 		return
 	}
+	n.cbWG.Add(1)
 	n.stoppedMu.Unlock()
+	defer n.cbWG.Done()
 	n.mu.Lock()
 	switch ev.typ {
 	case C.P2P_EV_MESSAGE:
@@ -308,7 +311,7 @@ func p2p_node_id_impl(h C.longlong) (ret C.longlong) {
 	n := nodes[int64(h)]
 	regMu.Unlock()
 	if n == nil {
-		return -1
+		return C.longlong(setErr(fmt.Errorf("bad node handle")))
 	}
 	return C.longlong(n.node.ID())
 }
@@ -328,7 +331,7 @@ func p2p_node_key_impl(h C.longlong, buf *C.char, cap0 C.int) (ret C.int) {
 	n := nodes[int64(h)]
 	regMu.Unlock()
 	if n == nil {
-		return -1
+		return C.int(setErr(fmt.Errorf("bad node handle")))
 	}
 	k := n.node.Key()
 	if len(k)+1 > int(cap0) {
@@ -434,11 +437,11 @@ func p2p_send_impl(sessH C.longlong, data *C.char, length C.int) (ret C.int) {
 	cs := sessions[int64(sessH)]
 	regMu.Unlock()
 	if cs == nil {
-		return -1
+		return C.int(setErr(fmt.Errorf("bad session handle")))
 	}
 	payload := C.GoBytes(unsafe.Pointer(data), length)
 	if err := cs.sess.SendMessage(payload); err != nil {
-		return -1
+		return C.int(setErr(err))
 	}
 	return C.int(len(payload))
 }
@@ -458,7 +461,7 @@ func p2p_send_file_impl(sessH C.longlong, path *C.char) (ret C.longlong) {
 	cs := sessions[int64(sessH)]
 	regMu.Unlock()
 	if cs == nil {
-		return -1
+		return C.longlong(setErr(fmt.Errorf("bad session handle")))
 	}
 	fid, err := cs.sess.SendFile(C.GoString(path))
 	if err != nil {
@@ -501,11 +504,11 @@ func p2p_close_peer_impl(h C.longlong, peerID *C.char) (ret C.int) {
 	n := nodes[int64(h)]
 	regMu.Unlock()
 	if n == nil || peerID == nil {
-		return -1
+		return C.int(setErr(fmt.Errorf("bad node handle or peer id")))
 	}
 	var id uint64
 	if _, err := fmt.Sscanf(C.GoString(peerID), "%d", &id); err != nil {
-		return -1
+		return C.int(setErr(err))
 	}
 	return C.int(n.node.DisconnectPeer(uint32(id)))
 }
@@ -589,9 +592,10 @@ func p2p_node_stop_impl(h C.longlong) {
 		n.cbDone = nil
 		n.mu.Unlock()
 		// 2. 关节点（内部会触发最后一批 SESSION_STATE 事件，但回调已清空，
-		//    事件只会进 evCh 被丢弃；给 dispatch 协程一点排空时间）
+		//    事件只会进 evCh 被丢弃）；随后等待所有在途 emit 返回（同步屏障，
+		//    替代此前不可靠的 300ms sleep，杜绝回调 use-after-free）。
 		n.node.Close()
-		time.Sleep(300 * time.Millisecond)
+		n.cbWG.Wait()
 		// 3. 释放 poll 指针契约内的内存并从注册表移除
 		n.mu.Lock()
 		if n.lastText != nil {
@@ -687,7 +691,7 @@ func p2p_set_callbacks_impl(h C.longlong, msgCB C.p2p_cb_message, stateCB C.p2p_
 	n := nodes[int64(h)]
 	regMu.Unlock()
 	if n == nil {
-		return -1
+		return C.int(setErr(fmt.Errorf("bad node handle")))
 	}
 	n.mu.Lock()
 	n.cbMsg = msgCB
@@ -758,11 +762,11 @@ func p2p_send_with_ack_impl(h C.longlong, data *C.char, length C.int, timeoutMs 
 	cs := sessions[int64(h)]
 	regMu.Unlock()
 	if cs == nil {
-		return -1
+		return C.int(setErr(fmt.Errorf("bad session handle")))
 	}
 	payload := C.GoBytes(unsafe.Pointer(data), length)
 	if err := cs.sess.SendMessageWithAck(payload, time.Duration(timeoutMs)*time.Millisecond); err != nil {
-		return -1
+		return C.int(setErr(err))
 	}
 	return 0
 }
@@ -783,12 +787,12 @@ func p2p_broadcast_message_impl(nodeH C.longlong, data *C.char, length C.int) (r
 	n := nodes[int64(nodeH)]
 	regMu.Unlock()
 	if n == nil || n.node == nil {
-		return -1
+		return C.int(setErr(fmt.Errorf("bad node handle")))
 	}
 	payload := C.GoBytes(unsafe.Pointer(data), length)
 	sent, err := n.node.BroadcastMessage(payload)
 	if err != nil {
-		return -1
+		return C.int(setErr(err))
 	}
 	return C.int(sent)
 }
@@ -1043,11 +1047,11 @@ func p2p_set_swarm_keys_impl(h C.longlong, keysJSON *C.char) (ret C.int) {
 	n := nodes[int64(h)]
 	regMu.Unlock()
 	if n == nil {
-		return -1
+		return C.int(setErr(fmt.Errorf("bad node handle")))
 	}
 	var keys []string
 	if err := json.Unmarshal([]byte(C.GoString(keysJSON)), &keys); err != nil {
-		return -1
+		return C.int(setErr(err))
 	}
 	n.node.SetSwarmGroupKeys(keys)
 	return 0
@@ -1093,25 +1097,46 @@ func p2p_group_members_impl(h C.longlong, group *C.char, page C.int, size C.int,
 // 返回 0 = 已登记可加入；负数 = 错误码已写入 errBuf；正数 = 无法判定（放行）。
 //
 //export p2p_ensure_group_impl
-func p2p_ensure_group_impl(h C.longlong, group *C.char, errBuf *C.char, cap0 C.int) C.int {
+func p2p_ensure_group_impl(h C.longlong, group *C.char, errBuf *C.char, cap0 C.int) (ret C.int) {
 	defer func() {
 		if r := recover(); r != nil {
+			writeErrBuf(errBuf, cap0, fmt.Sprintf("internal panic: %v", r))
 			_ = setErr(fmt.Errorf("internal panic: %v", r))
+			ret = -1
 		}
 	}()
 	regMu.Lock()
 	n := nodes[int64(h)]
 	regMu.Unlock()
 	if n == nil {
-		return C.int(setErr(fmt.Errorf("invalid node handle")))
-	}
-	if err := n.node.EnsureGroup(C.GoString(group)); err != nil {
+		err := fmt.Errorf("invalid node handle")
+		writeErrBuf(errBuf, cap0, err.Error())
 		return C.int(setErr(err))
 	}
+	if err := n.node.EnsureGroup(C.GoString(group)); err != nil {
+		writeErrBuf(errBuf, cap0, err.Error())
+		return C.int(setErr(err))
+	}
+	setErr(nil)
 	if errBuf != nil && cap0 > 0 {
 		*errBuf = 0
 	}
 	return 0
+}
+
+// writeErrBuf 按 p2p.h 契约把错误文本写入调用方 errBuf（截断且保证 NUL 结尾）。
+func writeErrBuf(buf *C.char, cap0 C.int, msg string) {
+	if buf == nil || cap0 <= 0 {
+		return
+	}
+	n := int(cap0) - 1
+	if len(msg) > n {
+		msg = msg[:n]
+	}
+	if len(msg) > 0 {
+		C.memcpy(unsafe.Pointer(buf), unsafe.Pointer(unsafe.StringData(msg)), C.size_t(len(msg)))
+	}
+	*(*byte)(unsafe.Add(unsafe.Pointer(buf), len(msg))) = 0
 }
 
 // p2p_set_download_workers 设置 P2P 下载默认并发拉取协程数（1~64，0 = 恢复默认 4）。

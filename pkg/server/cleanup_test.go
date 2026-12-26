@@ -23,6 +23,7 @@ func newOpsTestServer(fc *FileConfig) *Server {
 		rl:            newRateLimiter(),
 		webRL:         newRateLimiter(),
 		punchAcks:     make(map[string]chan struct{}),
+		punchAckAt:    make(map[string]time.Time),
 		closed:        make(chan struct{}),
 		replaySeen:    make(map[string]time.Time),
 		connectAuth:   make(map[string]*connectAuth),
@@ -37,8 +38,8 @@ func newOpsTestServer(fc *FileConfig) *Server {
 	return s
 }
 
-// TestCleanupMemoryClearsStaleCachesOnly 清理内存：punchAcks/限流桶全量清空，
-// 重放 nonce/挑战/连接授权按过期值清理（在途状态不得被误杀），
+// TestCleanupMemoryClearsStaleCachesOnly 清理内存：punchAcks 只清过期项，
+// 限流桶全量清空，重放 nonce/挑战/连接授权按过期值清理（在途状态不得被误杀），
 // swarm 清单与 presence 保留（客户端无自愈重申报路径）。
 func TestCleanupMemoryClearsStaleCachesOnly(t *testing.T) {
 	s := newOpsTestServer(defaultConfig()) // SigReplayMin 默认 1440 分钟
@@ -47,8 +48,10 @@ func TestCleanupMemoryClearsStaleCachesOnly(t *testing.T) {
 
 	s.replaySeen["old"] = now.Add(-25 * time.Hour) // 超出重放窗口
 	s.replaySeen["fresh"] = now
-	s.punchAcks["n1"] = make(chan struct{})
-	s.punchAcks["n2"] = make(chan struct{})
+	s.punchAcks["stale"] = make(chan struct{})
+	s.punchAckAt["stale"] = now.Add(-10 * time.Second)
+	s.punchAcks["live"] = make(chan struct{})
+	s.punchAckAt["live"] = now
 	s.chalsByKey["expired"] = &challenge{expire: now.Add(-time.Minute)}
 	s.chalsByKey["live"] = &challenge{expire: now.Add(time.Hour)}
 	s.connectAuth["expired"] = &connectAuth{expire: now.Add(-time.Minute)}
@@ -76,8 +79,11 @@ func TestCleanupMemoryClearsStaleCachesOnly(t *testing.T) {
 	if _, ok := s.replaySeen["fresh"]; !ok {
 		t.Fatal("窗口内 nonce 不得被清除（全量清空会放行重放）")
 	}
-	if len(s.punchAcks) != 0 {
-		t.Fatalf("punchAcks 应全量清空，仍有 %d 条", len(s.punchAcks))
+	if _, ok := s.punchAcks["stale"]; ok {
+		t.Fatal("过期的 punchAck 应被清除")
+	}
+	if _, ok := s.punchAcks["live"]; !ok {
+		t.Fatal("在途 punchAck 不得被清除（否则在途 PUNCH_ACK 无法唤醒）")
 	}
 	if _, ok := s.chalsByKey["expired"]; ok {
 		t.Fatal("过期挑战应被清除")
@@ -144,6 +150,7 @@ func TestApiCleanupRequiresAuth(t *testing.T) {
 	mux.HandleFunc("/api/cleanup", s.auth(s.apiCleanup))
 
 	s.punchAcks["x"] = make(chan struct{})
+	s.punchAckAt["x"] = time.Now().Add(-10 * time.Second)
 	unauth := httptest.NewRecorder()
 	mux.ServeHTTP(unauth, httptest.NewRequest(http.MethodPost, "/api/cleanup", nil))
 	if unauth.Code != http.StatusUnauthorized {
@@ -160,7 +167,7 @@ func TestApiCleanupRequiresAuth(t *testing.T) {
 	if ok.Code != http.StatusOK {
 		t.Fatalf("认证后状态=%d，应 200: %s", ok.Code, ok.Body.String())
 	}
-	if len(s.punchAcks) != 0 {
+	if len(s.punchAcks) != 0 || len(s.punchAckAt) != 0 {
 		t.Fatal("清理未生效")
 	}
 

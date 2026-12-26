@@ -54,8 +54,8 @@ func TestPartFileResume(t *testing.T) {
 	if _, err := f.WriteAt(content[256*1024:512*1024], 256*1024); err != nil {
 		t.Fatal(err)
 	}
-	SetBitmapBit(bitmap, 0)
-	SetBitmapBit(bitmap, 1)
+	bitmap = SetBitmapBit(bitmap, 0)
+	bitmap = SetBitmapBit(bitmap, 1)
 	meta.Bitmap = append([]byte(nil), bitmap...)
 	_, metaPath := partPaths(out)
 	savePartMeta(metaPath, meta)
@@ -207,7 +207,7 @@ func TestPreparePartFileDiscardsStaleMeta(t *testing.T) {
 		t.Fatal(err)
 	}
 	bitmap := make([]byte, 1)
-	SetBitmapBit(bitmap, 0)
+	bitmap = SetBitmapBit(bitmap, 0)
 	meta.Bitmap = bitmap
 	_, mp := partPaths(out)
 	savePartMeta(mp, meta)

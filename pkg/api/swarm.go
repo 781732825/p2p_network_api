@@ -213,7 +213,7 @@ func fullBitmap(total int) []byte {
 	}
 	b := make([]byte, (total+7)/8)
 	for i := 0; i < total; i++ {
-		swarm.SetBitmapBit(b, i)
+		b = swarm.SetBitmapBit(b, i)
 	}
 	return b
 }

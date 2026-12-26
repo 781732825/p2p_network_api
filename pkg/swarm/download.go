@@ -824,7 +824,7 @@ func (d *SwarmDownloader) Run() error {
 				}
 				doneBytes += int64(len(data))
 				doneCount++
-				SetBitmapBit(bitmap, i)
+				bitmap = SetBitmapBit(bitmap, i)
 				snap := DownloadProgress{
 					FileKey: fk, TotalBytes: size, DoneBytes: doneBytes,
 					ChunkDone: doneCount, ChunkTotal: total,

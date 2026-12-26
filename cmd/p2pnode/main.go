@@ -73,6 +73,7 @@ var (
 	dlMu   sync.Mutex
 	dlList []*dlEntry
 	dlNext int
+	outMu  sync.Mutex // 串行化标准输出（进度/完成回调与交互循环共享）
 )
 
 func findDL(id int) *dlEntry {
@@ -84,6 +85,77 @@ func findDL(id int) *dlEntry {
 		}
 	}
 	return nil
+}
+
+// startDownload 登记任务到 dlList，接线进度/完成回调，并按交互性异步或阻塞执行。
+// download 与 group download 共用此路径，保证两者都有进度、状态与取消能力。
+func startDownload(node *api.Node, task *api.DownloadTask, name string, interactive bool) {
+	dlMu.Lock()
+	dlNext++
+	id := dlNext
+	entry := &dlEntry{id: id, task: task, name: name, state: "运行中"}
+	dlList = append(dlList, entry)
+	dlMu.Unlock()
+	task.OnProgress = func(p api.DownloadProgress) {
+		dlMu.Lock()
+		if entry.state != "运行中" {
+			dlMu.Unlock()
+			return
+		}
+		printIt := time.Since(entry.lastPrint) >= time.Second
+		if printIt {
+			entry.lastPrint = time.Now()
+		}
+		dlMu.Unlock()
+		if !printIt {
+			return
+		}
+		outMu.Lock()
+		fmt.Printf("[下载#%d] %s  %d/%d 块  %s  P2P:%d HTTP:%d\n",
+			id, name, p.ChunkDone, p.ChunkTotal,
+			fmtSpeed(p.Speed), p.P2PChunks, p.HTTPChunks)
+		outMu.Unlock()
+	}
+	task.OnComplete = func(err error) {
+		dlMu.Lock()
+		if entry.state == "已取消" {
+			dlMu.Unlock()
+			return
+		}
+		if err != nil {
+			entry.state, entry.err = "失败", err
+		} else {
+			entry.state = "已完成"
+		}
+		dlMu.Unlock()
+		outMu.Lock()
+		if err != nil {
+			fmt.Printf("[下载#%d] %s 失败: %v\n", id, name, err)
+		} else {
+			fmt.Printf("[下载#%d] %s 完成（已自动做种，其他节点可从本机 P2P 拉块）\n", id, name)
+		}
+		outMu.Unlock()
+	}
+	// -exec 非交互模式：download 必须阻塞到完成。否则脚本里
+	// "download ...; quit" 会在下载启动瞬间 quit，节点关闭把所有在途
+	// 请求以 context canceled 取消（实测必现），脚本化下载完全不可用。
+	runDownload := func() {
+		if err := node.DownloadFile(task); err != nil {
+			outMu.Lock()
+			if p := task.Progress(); p.DoneBytes > 0 {
+				fmt.Printf("[下载#%d] 下载失败（已完成 %d/%d 字节）: %v\n", id, p.DoneBytes, p.TotalBytes, err)
+			} else {
+				fmt.Printf("[下载#%d] 启动失败: %v\n", id, err)
+			}
+			outMu.Unlock()
+		}
+	}
+	if !interactive {
+		runDownload()
+		return
+	}
+	go runDownload()
+	fmt.Printf("下载任务 #%d 已启动 → %s\n", id, task.OutputPath)
 }
 
 func main() {
@@ -137,7 +209,6 @@ func main() {
 		}
 	}
 
-	var outMu sync.Mutex
 	logf := func(f string, a ...any) {
 		outMu.Lock()
 		defer outMu.Unlock()
@@ -416,27 +487,9 @@ func main() {
 				}
 				outMu.Unlock()
 			}
-			// -exec 非交互模式：download 必须阻塞到完成。否则脚本里
-			// "download ...; quit" 会在下载启动瞬间 quit，节点关闭把所有在途
-			// 请求以 context canceled 取消（实测必现），脚本化下载完全不可用。
-			blockDownload := !interactive
-			runDownload := func() {
-				if err := node.DownloadFile(task); err != nil {
-					outMu.Lock()
-					if p := task.Progress(); p.DoneBytes > 0 {
-						fmt.Printf("[下载#%d] 下载失败（已完成 %d/%d 字节）: %v\n", id, p.DoneBytes, p.TotalBytes, err)
-					} else {
-						fmt.Printf("[下载#%d] 启动失败: %v\n", id, err)
-					}
-					outMu.Unlock()
-				}
-			}
-			if blockDownload {
-				runDownload()
-			} else {
-				go runDownload()
-			}
-			fmt.Printf("下载任务 #%d 已启动 → %s\n", id, task.OutputPath)
+			// 统一走 startDownload：交互模式异步启动（可 downloads 查看进度 / cancel 取消），
+			// -exec 非交互模式阻塞到完成（脚本化命令依赖此语义）。
+			startDownload(node, task, name, interactive)
 		case "downloads":
 			dlMu.Lock()
 			list := append([]*dlEntry(nil), dlList...)
@@ -446,11 +499,14 @@ func main() {
 				break
 			}
 			for _, e := range list {
-				line := fmt.Sprintf("#%d [%s] %s", e.id, e.state, e.name)
-				if e.state == "失败" && e.err != nil {
-					line += "（" + fmt.Sprintf("%v", e.err) + "）"
+				dlMu.Lock()
+				state, err := e.state, e.err
+				dlMu.Unlock()
+				line := fmt.Sprintf("#%d [%s] %s", e.id, state, e.name)
+				if state == "失败" && err != nil {
+					line += "（" + fmt.Sprintf("%v", err) + "）"
 				}
-				if e.state == "运行中" {
+				if state == "运行中" {
 					p := e.task.Progress()
 					line += fmt.Sprintf("  %d/%d 块  %s  P2P:%d HTTP:%d",
 						p.ChunkDone, p.ChunkTotal, fmtSpeed(p.Speed), p.P2PChunks, p.HTTPChunks)
@@ -472,12 +528,14 @@ func main() {
 				fmt.Println("任务不存在:", cid)
 				break
 			}
+			dlMu.Lock()
 			if e.state != "运行中" {
-				fmt.Printf("任务 #%d 状态为 %s，无需取消\n", e.id, e.state)
+				state := e.state
+				dlMu.Unlock()
+				fmt.Printf("任务 #%d 状态为 %s，无需取消\n", e.id, state)
 				break
 			}
 			e.task.Cancel()
-			dlMu.Lock()
 			e.state = "已取消"
 			dlMu.Unlock()
 			fmt.Printf("任务 #%d 已请求取消\n", e.id)
@@ -568,11 +626,7 @@ func main() {
 				if len(fields) >= 5 {
 					task.SHA256 = strings.ToLower(fields[4])
 				}
-				if err := node.DownloadFile(task); err != nil {
-					fmt.Println("下载失败:", err)
-				} else {
-					fmt.Println("下载完成:", task.OutputPath)
-				}
+				startDownload(node, task, name, interactive)
 			case "login":
 				// 只验证凭据并打印可用信息：CLI 不持久化群组 token，
 				// 每次操作都带密码更简单，也避免在磁盘上留凭据。

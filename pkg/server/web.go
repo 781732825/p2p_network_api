@@ -600,7 +600,12 @@ func (s *Server) apiDeviceKick(w http.ResponseWriter, r *http.Request) {
 	d, ok := s.devices[req.ID]
 	if ok {
 		d.banned = true
-		d.addr = nil
+		if d.addr != nil {
+			if s.addrIdx[addrKey(d.addr)] == req.ID { // 同步清理地址索引，否则旧地址重连仍被归因到封禁设备
+				delete(s.addrIdx, addrKey(d.addr))
+			}
+			d.addr = nil
+		}
 		d.lastSeen = time.Time{}
 	}
 	s.mu.Unlock()

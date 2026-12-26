@@ -488,15 +488,43 @@ func (s *Session) readFile(ch uint16) {
 		return
 	}
 
-	// 续传时把已有前缀纳入哈希
+	// 续传时把已有前缀纳入哈希；若 .p2ppart 被外部截断/删除，
+	// 不能把读不足当作有效前缀（否则算出错误 SHA-256 而整包重传）。
 	hash := sha256.New()
 	if offset > 0 {
 		if rd, err := os.Open(partial); err == nil {
-			_, _ = io.CopyN(hash, rd, offset)
+			n, cerr := io.CopyN(hash, rd, offset)
 			_ = rd.Close()
+			if cerr != nil || n != offset {
+				s.logf("续传前缀不完整 (%d/%d)：从头接收", n, offset)
+				offset = 0
+				rf.done = 0
+				hash.Reset()
+				if _, err := pfRaw.Seek(0, io.SeekStart); err != nil {
+					_ = pfRaw.Close()
+					fail("seek: " + err.Error())
+					return
+				}
+				if err := pfRaw.Truncate(0); err != nil {
+					_ = pfRaw.Close()
+					fail("truncate: " + err.Error())
+					return
+				}
+				// 同步下发新的断点 0，避免发送方仍按旧 offset 发送
+				rp0 := wire.NewBuf(12).U16(ch).U64(0).Bytes()
+				select {
+				case s.ctrlSend <- marshalCtrl(&FrameCtrl{Type: CtrlResumeAt, Payload: rp0}):
+				default:
+				}
+			}
+		} else {
+			offset = 0
+			rf.done = 0
 		}
 	}
-	rf.done = offset
+	if offset > 0 {
+		rf.done = offset
+	}
 	s.logf("接收文件: %s (%d 字节, 断点 %d)", rf.name, rf.size, offset)
 
 	// 供流中重复 header 识别：重发帧的 payload 与首帧 header JSON 完全一致

@@ -93,9 +93,9 @@ if [ -s "$DATA" ]; then ok "测试文件 3MB 就绪（SHA256 ${EXPECT_SHA:0:12}�
 
 HTTP_PORT=$((WEB_PORT+1))
 PYTHON=python3
-command -v "$PYTHON" >/dev/null 2>&1 || PYTHON=python
-if ! command -v "$PYTHON" >/dev/null 2>&1; then
-    bad "缺少 Python，无法启动本地 HTTP 源"
+"$PYTHON" -c 'print(1)' >/dev/null 2>&1 || PYTHON=python
+if ! "$PYTHON" -c 'print(1)' >/dev/null 2>&1; then
+    bad "缺少可用的 Python（python3/python 均不可执行），无法启动本地 HTTP 源"
     exit 1
 fi
 (cd "$WORK" && "$PYTHON" -m http.server "$HTTP_PORT" --bind 127.0.0.1) > "$WORK/http.log" 2>&1 & HTTP_PID=$!

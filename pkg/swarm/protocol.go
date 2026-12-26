@@ -92,12 +92,18 @@ func TotalChunks(size, chunkSize int64) int {
 const DefaultChunkSize = 256 * 1024
 
 // SetBitmapBit 设置位图中第 idx 块。
-func SetBitmapBit(bitmap []byte, idx int) {
+// 返回值：可能的扩容后切片（调用方必须用返回值覆盖原切片；Go 无法在函数内
+// 修改调用方的 slice header，旧版对短切片 append 只改局部参数，置位会丢失）。
+func SetBitmapBit(bitmap []byte, idx int) []byte {
+	if idx < 0 {
+		return bitmap
+	}
 	byteIdx := idx / 8
 	for len(bitmap) <= byteIdx {
 		bitmap = append(bitmap, 0)
 	}
 	bitmap[byteIdx] |= 1 << uint(idx%8)
+	return bitmap
 }
 
 // GetBitmapBit 读取位图中第 idx 块。

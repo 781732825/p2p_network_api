@@ -151,8 +151,11 @@ type Server struct {
 	webRL      *rateLimiter // Web 公开端点独立限流：与 UDP 信令分表，防单面泛洪跨面拒绝服务
 	// 打洞通知的确认等待表：键 = 挑战 nonce 的十六进制串
 	punchAcks map[string]chan struct{}
-	rng       *rand.Rand
-	closed    chan struct{}
+	// 打洞 ACK 等待表的创建时间：cleanupMemory 只清过期项，
+	// 否则整体替换 map 会让在途 sendPunchReq 持有的 ch 永远收不到 ACK。
+	punchAckAt map[string]time.Time
+	rng        *rand.Rand
+	closed     chan struct{}
 	// 信令防重放：nonce → 首见时间（超窗口清理）
 	replayMu    sync.Mutex
 	replaySeen  map[string]time.Time
@@ -272,6 +275,7 @@ func Run(cfg Config) error {
 			rl:          newRateLimiter(),
 			webRL:       newRateLimiter(),
 			punchAcks:   make(map[string]chan struct{}),
+			punchAckAt:  make(map[string]time.Time),
 			rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
 			closed:      make(chan struct{}),
 			replaySeen:  make(map[string]time.Time),
@@ -1808,6 +1812,7 @@ func (s *Server) waitPunchAck(key string) chan struct{} {
 	if !ok {
 		ch = make(chan struct{}, 1)
 		s.punchAcks[key] = ch
+		s.punchAckAt[key] = time.Now()
 	}
 	return ch
 }
@@ -1815,6 +1820,7 @@ func (s *Server) waitPunchAck(key string) chan struct{} {
 func (s *Server) dropPunchAck(key string) {
 	s.mu.Lock()
 	delete(s.punchAcks, key)
+	delete(s.punchAckAt, key)
 	s.mu.Unlock()
 }
 
@@ -1905,9 +1911,16 @@ func (s *Server) cleanupMemory() {
 		}
 	}
 	s.replayMu.Unlock()
-	// 清理打洞 ACK 等待表
+	// 清理打洞 ACK 等待表：只清超过单轮 PUNCH_REQ 重传窗口（5×400ms）的项，
+	// 全量替换会让在途 sendPunchReq 持有的 ch 永远收不到 ACK。
 	s.mu.Lock()
-	s.punchAcks = make(map[string]chan struct{})
+	cancelCutoff := now.Add(-3 * time.Second)
+	for k, at := range s.punchAckAt {
+		if at.Before(cancelCutoff) {
+			delete(s.punchAcks, k)
+			delete(s.punchAckAt, k)
+		}
+	}
 	// 只清已过期的挑战：全量清空会让在途连接的 ConnectReq 被"invalid or expired challenge"拒绝
 	for k, ch := range s.chalsByKey {
 		if now.After(ch.expire) {
