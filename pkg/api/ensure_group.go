@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 )
 
 // 客户端侧群组准入校验。
@@ -23,10 +22,6 @@ import (
 
 // ErrGroupNotRegistered 群组未在服务器登记（需先由作者创建）。
 var ErrGroupNotRegistered = errors.New("群组未登记：请先由作者在服务器创建该群组")
-
-// groupCheckClient 专用短超时客户端：这是交互路径上的前置检查，
-// 不应让调用方在一个无响应的服务器上卡满默认超时。
-var groupCheckClient = &http.Client{Timeout: 10 * time.Second}
 
 // EnsureGroup 确认群组已在服务器登记。
 //
@@ -44,8 +39,9 @@ func (n *Node) EnsureGroup(groupKey string) error {
 	}
 	// 专用存在性端点：/api/group?qz= 对任何群组名都返回 200（它是公开查询页），
 	// 不能用来判断存在性。这里问的是权威答案，且响应体只有一个布尔值。
+	// 走 apiHTTP（含 protoRoundTripper）以携带 X-Protocol-Version 头。
 	u := fmt.Sprintf("%s/api/group/exists?qz=%s", base, url.QueryEscape(groupKey))
-	resp, err := groupCheckClient.Get(u)
+	resp, err := apiHTTP.Get(u)
 	if err != nil {
 		// 网络层失败：无法判定，放行（真正的校验在服务端）
 		n.logIf("ensure group: 无法确认群组 %q 是否存在（将交由服务端判定）: %v", groupKey, err)

@@ -108,6 +108,20 @@ func (e *StreamEndpoint) Close() error {
 	return e.conn.Close()
 }
 
+// CloseIfIdle 仅在尚无会话认领该流端点时关闭它。
+//
+// TCP 回退监听是节点级共享的，一条 HS1 事件可能属于并发进行的另一个 punch；
+// 失败方不能无条件 Close，否则会误伤归属方正在进行的握手。
+// 一旦会话建立（AddSink），本端点即被认领，此调用成为空操作。
+func (e *StreamEndpoint) CloseIfIdle() {
+	e.mu.Lock()
+	idle := len(e.sinks) == 0
+	e.mu.Unlock()
+	if idle {
+		_ = e.Close()
+	}
+}
+
 // Done 读循环退出信号。
 func (e *StreamEndpoint) Done() <-chan struct{} {
 	ch := make(chan struct{})

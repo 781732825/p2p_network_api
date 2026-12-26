@@ -286,8 +286,17 @@ func (s *Session) dispatchCtrl(f *FrameCtrl) {
 	case CtrlSwarmChunkReq:
 		if s.getSwarmProvider() != nil {
 			// 独立协程服务块请求：256KB 响应拆 ~217 帧，发送窗口满时会阻塞，
-			// 不能占住唯一的分发协程（否则用户回调全部停摆）
-			go s.serveSwarmChunk(f.Payload)
+			// 不能占住唯一的分发协程（否则用户回调全部停摆）。
+			// 有界并发闸门：槽满时丢弃请求（对端超时重试），不无界开协程。
+			select {
+			case s.swarmSem <- struct{}{}:
+				go func(payload []byte) {
+					defer func() { <-s.swarmSem }()
+					s.serveSwarmChunk(payload)
+				}(f.Payload)
+			default:
+				s.logf("swarm chunk req dropped: concurrency limit reached")
+			}
 		}
 	case CtrlSwarmChunkResp:
 		// 按请求前缀（fileKey32+idx4）投递给等待中的 RequestSwarmChunk

@@ -177,8 +177,10 @@ type Session struct {
 	dispCh        chan func()
 	dispMu        sync.Mutex // 保护 dispStopped 与 dispCh 的入队
 	dispStopped   bool       // 分发协程已退出：dispatch 改同步执行
-	badPkt        atomic.Uint64
-	msgID         atomic.Uint32
+	// swarm 块请求有界并发闸门：防止恶意/高频控制帧打爆协程与磁盘 I/O
+	swarmSem chan struct{}
+	badPkt   atomic.Uint64
+	msgID    atomic.Uint32
 }
 
 func newSession(id uint32, initiator bool, tr endpoint.PacketTransport, remote net.Addr,
@@ -214,7 +216,8 @@ func newSession(id uint32, initiator bool, tr endpoint.PacketTransport, remote n
 		ctrlSend:      make(chan []byte, 256),
 		// 分发队列容量：64×4MB 消息 = 256MB 最坏峰值。此前 512 缓冲 +
 		// 每条再拷贝一次可达 ~2GB；慢消费者靠 dispatch 阻塞背压而非堆内存。
-		dispCh: make(chan func(), 64),
+		dispCh:   make(chan func(), 64),
+		swarmSem: make(chan struct{}, 8),
 	}
 	s.group.Store(p.Group)
 	if initiator {

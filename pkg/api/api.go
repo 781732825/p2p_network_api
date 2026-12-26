@@ -240,7 +240,7 @@ func StartNode(cfg Config) (*Node, error) {
 	// 双栈监听（IPv6 + IPv4 映射同端口）；本机无 IPv6 栈时回退 udp4
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: cfg.LocalPort})
 	if err != nil {
-		conn, err = net.ListenUDP("udp4", &net.UDPAddr{})
+		conn, err = net.ListenUDP("udp4", &net.UDPAddr{Port: cfg.LocalPort})
 		if err != nil {
 			return nil, err
 		}
@@ -310,9 +310,12 @@ func StartNode(cfg Config) (*Node, error) {
 	n.refreshSecurity()
 	// 反向版本校验失败：在注册之前就失败，避免"连上了但处处不对劲"。
 	// 放在此处而非注册后，是为了让错误尽早暴露且不留下半初始化状态。
-	if n.serverProtoErr != nil {
+	n.serverProtoMu.RLock()
+	protoErr := n.serverProtoErr
+	n.serverProtoMu.RUnlock()
+	if protoErr != nil {
 		_ = n.ep.Close()
-		return nil, fmt.Errorf("p2p: 服务器版本不满足要求: %w", n.serverProtoErr)
+		return nil, fmt.Errorf("p2p: 服务器版本不满足要求: %w", protoErr)
 	}
 
 	// 注册（同公钥重复注册幂等沿用原 ID；服务器重启后重新注册即恢复身份）
@@ -412,10 +415,12 @@ func (n *Node) refreshSecurity() {
 	// 老服务器不返回 proto 字段 → 解出 0，视为"未声明"，一律通过
 	// （否则升级客户端会让所有老部署立刻不可用）。
 	if sec.Proto != 0 && n.cfg.MinServerProto != 0 && sec.Proto < n.cfg.MinServerProto {
+		n.serverProtoMu.Lock()
 		n.serverProtoErr = fmt.Errorf(
 			"版本过低，最低接入通信协议的版本是:%d，当前通信协议版本是:%d",
 			n.cfg.MinServerProto, sec.Proto)
 		n.protoMismatch = true
+		n.serverProtoMu.Unlock()
 		return
 	}
 	n.serverProtoMu.Lock()
@@ -604,10 +609,8 @@ func (n *Node) BroadcastMessage(data []byte) (int, error) {
 			}(s)
 		default:
 			// 并发槽满时本条退化为同步发送（保证不无界开协程）
-			go func(s *session.Session) {
-				err := s.SendMessage(data)
-				results <- result{err == nil, err}
-			}(s)
+			err := s.SendMessage(data)
+			results <- result{err == nil, err}
 		}
 	}
 	var sent int
@@ -733,11 +736,14 @@ func (n *Node) trackerURL() string {
 	// 默认：host + 9100（web_port）。**这是约定，不是协议保证**：
 	// 部署方改了 web_port 就必须通过 Config.TrackerURL 显式指定。
 	host := n.cfg.Server
-	for i, c := range host {
-		if c == ':' {
-			host = host[:i]
-			break
-		}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if i := strings.LastIndexByte(host, ':'); i >= 0 && strings.Count(host, ":") == 1 {
+		// 无端口的主机名（如 "127.0.0.1"），或形如 "host:" 的残缺输入
+		host = host[:i]
+	}
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]" // IPv6 字面量作为 URL host 必须用方括号包裹
 	}
 	return "http://" + host + ":9100"
 }
@@ -1322,11 +1328,12 @@ func (n *Node) handlePunchReqWithNonce(ctrlID uint32, ctrlPublic *net.UDPAddr, c
 					}
 				}
 				if err != nil {
-					// 全部密钥均不匹配：该 HS1 不属于本节点，关闭流连接——
-					// 共享监听下它可能是别的 punch 正在握手的对端，此处不
-					// 认领也不长期持有；本端点由其归属方（或对端）收尾。
+					// 全部密钥均不匹配：该 HS1 不属于本 punch。共享监听下
+					// 它可能是并发的另一个 punch 正在握手的对端（其 authKeys
+					// 与本 punch 不同），因此只在尚无会话认领时才关闭该流，
+					// 避免误伤归属方的握手。
 					if sep, ok := tr.(*endpoint.StreamEndpoint); ok {
-						_ = sep.Close()
+						sep.CloseIfIdle()
 					}
 					n.logf("握手失败（来自 %s）: %v", ev.Addr, err)
 					continue

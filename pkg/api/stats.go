@@ -110,15 +110,24 @@ func (n *Node) Diagnose() *DiagReport {
 	rep.ServerRTTs = rtts
 	rep.ServerOK = alive > 0
 	// 1.5 TCP 回退可行性：拨服务器 TCP 观测端口（与 UDP 主端口同号）
+	// 与 tcpObserve 一致：绑定本机 UDP 同号端口，写完身份后等服务器先发 FIN
+	// （被动关闭），否则本端主动 Close 会让该端口进入 60s TIME_WAIT，导致
+	// 后续 TCP 回退监听 EADDRINUSE（见 docs/08 §8）。
 	tcpStart := time.Now()
 	tcpDialer := net.Dialer{Timeout: 3 * time.Second}
+	if la, ok := n.ep.LocalAddr().(*net.UDPAddr); ok && la.Port > 0 {
+		tcpDialer.LocalAddr = &net.TCPAddr{Port: la.Port}
+	}
 	if conn, err := tcpDialer.Dial("tcp", n.cfg.Server); err == nil {
 		var buf [4]byte
 		binary.LittleEndian.PutUint32(buf[:], n.id.Load()) // 上报身份，顺带刷新本机 TCP 公网映射
-		_, _ = conn.Write(buf[:])
+		if _, err := conn.Write(buf[:]); err == nil {
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, _ = conn.Read(make([]byte, 16)) // 读到 EOF 即服务器已关闭
+			rep.TCPObserveOK = true
+			rep.TCPObserveRTT = time.Since(tcpStart)
+		}
 		_ = conn.Close()
-		rep.TCPObserveOK = true
-		rep.TCPObserveRTT = time.Since(tcpStart)
 	}
 	// 2. NAT 类型（复用已检测缓存，若从未检测过则现场再测一次）
 	rep.NATType = n.natType
